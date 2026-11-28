@@ -20,7 +20,8 @@ together. Only `feat`, `fix` and `perf` commits reach the changelog.
 
 ## What the tag starts
 
-[release.yml](../.github/workflows/release.yml) runs on a `v*` tag:
+[release.yml](../.github/workflows/release.yml) runs on a `v*` tag. **verify** and **formula** run
+in parallel; **publish** waits for both:
 
 1. **verify** checks that the tag is annotated, on `main` and equal to the project version, runs
    the static checks, the suite with coverage and the packaging test on the tagged source, builds

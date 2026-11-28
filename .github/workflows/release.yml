@@ -116,7 +116,6 @@ jobs:
           if-no-files-found: error
 
   formula:
-    needs: verify
     runs-on: macos-latest
     timeout-minutes: 30
     env:
