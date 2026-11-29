@@ -23,6 +23,9 @@ type Code = Literal[
     "not_a_member",
     "not_in_session",
     "schema_too_new",
+    "screening_input_too_large",
+    "screening_rejected",
+    "screening_unavailable",
     "store_unavailable",
     "unknown_handle",
     "usage",
@@ -48,6 +51,9 @@ INTERRUPTED: Code = "interrupted"
 INVALID_ENVIRONMENT: Code = "invalid_environment"
 NOT_IN_SESSION: Code = "not_in_session"
 SCHEMA_TOO_NEW: Code = "schema_too_new"
+SCREENING_INPUT_TOO_LARGE: Code = "screening_input_too_large"
+SCREENING_REJECTED: Code = "screening_rejected"
+SCREENING_UNAVAILABLE: Code = "screening_unavailable"
 STORE_UNAVAILABLE: Code = "store_unavailable"
 UNKNOWN_HANDLE: Code = "unknown_handle"
 USAGE: Code = "usage"
@@ -80,6 +86,9 @@ EXIT_CODES: Mapping[Code, int] = MappingProxyType(
         INVALID_ENVIRONMENT: FAILURE_EXIT,
         NOT_IN_SESSION: NOT_FOUND_EXIT,
         SCHEMA_TOO_NEW: FAILURE_EXIT,
+        SCREENING_INPUT_TOO_LARGE: FAILURE_EXIT,
+        SCREENING_REJECTED: FAILURE_EXIT,
+        SCREENING_UNAVAILABLE: FAILURE_EXIT,
         STORE_UNAVAILABLE: FAILURE_EXIT,
         UNKNOWN_HANDLE: NOT_FOUND_EXIT,
         USAGE: USAGE_EXIT,

@@ -86,6 +86,7 @@ def test_a_missing_store_lists_nothing_and_creates_nothing(cb: Callboard) -> Non
         "conversations": [],
     }
     assert cb("admin", "conversations") == (0, "no conversations\n", "")
+    assert cb("admin", "audit") == (0, "no screening events\n", "")
     assert Path(store()).exists() is False
 
 
@@ -106,7 +107,9 @@ def test_reading_leaves_the_store_file_untouched(cb: Callboard) -> None:
 
 
 @pytest.mark.usefixtures("scenario")
-@pytest.mark.parametrize("command", [("conversations",), ("history", "group:ops"), ("watch",)])
+@pytest.mark.parametrize(
+    "command", [("audit",), ("conversations",), ("history", "group:ops"), ("watch",)]
+)
 def test_a_newer_store_schema_is_refused(cb: Callboard, command: tuple[str, ...]) -> None:
     newer = str(len(MIGRATIONS) + 1)
     with closing(sqlite3.connect(store())) as conn, conn:
@@ -337,4 +340,4 @@ def test_admin_help_lists_its_actions(capsys: pytest.CaptureFixture[str]) -> Non
         for line in help_text(capsys, "admin", "--help").splitlines()
         if line[:4] == " " * 4
     ]
-    assert listed == ["conversations", "history", "watch"]
+    assert listed == ["audit", "conversations", "history", "watch"]

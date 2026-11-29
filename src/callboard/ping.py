@@ -23,7 +23,7 @@ from callboard.bellhop_client import (
     warnings_of,
 )
 from callboard.errors import CallboardError
-from callboard.models import BellhopMessage, PingState
+from callboard.models import SCREENING_WARNING, BellhopMessage, PingState
 from callboard.store import write
 from callboard.text import shortened, visible
 
@@ -67,7 +67,9 @@ def label(kind: str, name: str | None, subject: str | None) -> str:
     if kind == "group":
         return f"group {name}"
     if kind == "mail":
-        quoted = shortened(subject or "", SUBJECT_LIMIT).replace('"', '\\"')
+        if subject is None:
+            return "mail"
+        quoted = shortened(subject, SUBJECT_LIMIT).replace('"', '\\"')
         return f'mail "{quoted}"'
     return "dm"
 
@@ -87,6 +89,10 @@ def ping_text(
         f"callboard {message_id} {where} from {sender} ({size}{files});"
         f" read: callboard read {message_id}"
     )
+
+
+def _warning_ping(message_id: str) -> str:
+    return f"callboard {message_id}: {SCREENING_WARNING}; read: callboard read {message_id}"
 
 
 def wakes(ring: Ring) -> bool:
@@ -122,8 +128,8 @@ def send_arguments(ring: Ring, confirm: float = CONFIRM_SECONDS) -> list[str]:
 
 def pending_rings(conn: sqlite3.Connection, message_ids: Sequence[str] | None) -> list[Ring]:
     rows = conn.execute(
-        """SELECT r.message_id, r.recipient, r.ping, r.inline, p.route, m.sender, m.body,
-  c.kind, c.name, c.subject,
+        """SELECT r.message_id, r.recipient, r.ping, r.inline, p.route, m.sender, m.body, m.flagged,
+  c.kind, c.name, CASE WHEN c.subject_flagged = 0 THEN c.subject END AS subject,
   (SELECT count(*) FROM attachments a WHERE a.message_id = m.id) AS attachments
 FROM receipts r
 JOIN messages m ON m.id = r.message_id
@@ -142,7 +148,9 @@ ORDER BY m.seq, r.recipient""",
             row["route"],
             row["ping"],
             row["sender"],
-            ping_text(
+            _warning_ping(row["message_id"])
+            if row["flagged"]
+            else ping_text(
                 row["message_id"],
                 row["sender"],
                 label(row["kind"], row["name"], row["subject"]),

@@ -1,12 +1,19 @@
 import sqlite3
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import dataclass, replace
 
 from callboard.conversations import active_members, require_member, require_participants
 from callboard.errors import CallboardError
-from callboard.messages import insert_message, message, route_of_handle
-from callboard.models import Attachment, Conversation, MemberRole, Message, Ping
-from callboard.receipts import insert_receipts, ping_for
+from callboard.messages import insert_delivery, message, route_of_handle
+from callboard.models import Attachment, AuditOutcome, Conversation, MemberRole, Message, Ping
+from callboard.receipts import ping_for
 from callboard.store import write
+
+
+@dataclass(frozen=True)
+class MailEnvelope:
+    subject: str
+    roles: Mapping[str, MemberRole]
 
 
 def mail_level(*, urgent: bool) -> Ping:
@@ -21,52 +28,39 @@ def addressees(sender: str, to: Sequence[str], cc: Sequence[str]) -> dict[str, M
     return roles
 
 
-def _ring_all(
-    conn: sqlite3.Connection,
-    draft: Message,
-    recipients: Iterable[str],
-    *,
-    urgent: bool,
-    attached: bool,
-) -> None:
-    insert_receipts(
-        conn,
-        draft,
-        {
-            handle: ping_for(mail_level(urgent=urgent), route_of_handle(conn, handle))
-            for handle in recipients
-            if handle != draft.sender
-        },
-        attached=attached,
-    )
+def _pings(conn: sqlite3.Connection, recipients: Iterable[str], *, urgent: bool) -> dict[str, Ping]:
+    return {
+        handle: ping_for(mail_level(urgent=urgent), route_of_handle(conn, handle))
+        for handle in recipients
+    }
 
 
 def send_mail(
     conn: sqlite3.Connection,
     draft: Message,
-    subject: str,
-    roles: dict[str, MemberRole],
+    envelope: MailEnvelope,
     attachments: Sequence[Attachment] = (),
     *,
     urgent: bool,
+    flag: AuditOutcome | None = None,
 ) -> Message:
     with write(conn):
-        require_participants(conn, sorted(roles))
+        require_participants(conn, sorted(envelope.roles))
         conn.execute(
             "INSERT INTO conversations (id, kind, subject, created_by, created_at)"
             " VALUES (?, 'mail', ?, ?, ?)",
-            (draft.conversation_id, subject, draft.sender, draft.created_at),
+            (draft.conversation_id, envelope.subject, draft.sender, draft.created_at),
         )
         conn.executemany(
             "INSERT INTO members (conversation_id, handle, role, joined_at) VALUES (?, ?, ?, ?)",
             [
                 (draft.conversation_id, handle, role, draft.created_at)
-                for handle, role in {draft.sender: "from", **roles}.items()
+                for handle, role in {draft.sender: "from", **envelope.roles}.items()
             ],
         )
-        insert_message(conn, draft, attachments)
-        _ring_all(conn, draft, roles, urgent=urgent, attached=bool(attachments))
-    return draft
+        return insert_delivery(
+            conn, draft, attachments, _pings(conn, envelope.roles, urgent=urgent), flag
+        )
 
 
 def require_mail_thread(
@@ -90,11 +84,12 @@ def reply_mail(
     attachments: Sequence[Attachment] = (),
     *,
     urgent: bool,
+    flag: AuditOutcome | None = None,
 ) -> Message:
     parent_id = draft.parent_id or ""
     with write(conn):
         thread, recipients = require_mail_thread(conn, parent_id, draft.sender)
-        stored = Message(draft.id, thread.id, draft.sender, draft.body, parent_id, draft.created_at)
-        insert_message(conn, stored, attachments)
-        _ring_all(conn, stored, recipients, urgent=urgent, attached=bool(attachments))
-    return stored
+        reply = replace(draft, conversation_id=thread.id, parent_id=parent_id)
+        return insert_delivery(
+            conn, reply, attachments, _pings(conn, recipients, urgent=urgent), flag
+        )

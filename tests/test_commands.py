@@ -279,16 +279,14 @@ def test_who_with_an_unknown_as_handle_exits_3_with_the_json_envelope(
 
 def test_who_on_a_newer_schema_exits_1(capsys: pytest.CaptureFixture[str]) -> None:
     assert _callboard("join", "niels", "--human") == 0
+    current = len(MIGRATIONS)
     with closing(sqlite3.connect(store_path(os.environ))) as conn:
-        conn.execute(
-            "UPDATE meta SET value = ? WHERE key = 'schema_version'", (len(MIGRATIONS) + 1,)
-        )
+        conn.execute("UPDATE meta SET value = ? WHERE key = 'schema_version'", (current + 1,))
         conn.commit()
     capsys.readouterr()
     assert _callboard("who") == 1
     assert capsys.readouterr().err == (
-        f"callboard: store schema version {len(MIGRATIONS) + 1}"
-        f" is newer than this callboard supports ({len(MIGRATIONS)});"
+        f"callboard: store schema version {current + 1} is newer than this callboard supports ({current});"
         " upgrade callboard\n"
     )
 

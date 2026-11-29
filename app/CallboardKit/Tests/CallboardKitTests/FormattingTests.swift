@@ -66,4 +66,12 @@ struct FormattingTests {
         let reply = Make.chatMessage(Make.message(9, in: "group:ops", parent: "cb_3"))
         #expect(Formatting.replyQuote(for: reply, in: [reply]) == .unloaded(parentId: "cb_3"))
     }
+
+    @Test func replyQuotesAWarningForAFlaggedParent() {
+        var parent = Make.message(1, in: "group:ops", body: "private first line\nsecond line")
+        parent["flagged"] = true
+        let reply = Make.chatMessage(Make.message(2, in: "group:ops", parent: "cb_1"))
+        let quote = Formatting.replyQuote(for: reply, in: [Make.chatMessage(parent), reply])
+        #expect(quote == .parent(sender: "enki", line: Formatting.screeningWarning))
+    }
 }

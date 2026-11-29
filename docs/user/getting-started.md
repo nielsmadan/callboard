@@ -123,12 +123,12 @@ skills folder, for example `~/.claude/skills/callboard` for Claude Code or
 - Store: `$XDG_DATA_HOME/callboard/callboard.sqlite` (default `~/.local/share/callboard`).
 - Attachments: `attachments/<sha256>` next to the store, read-only (mode 0400).
 - Trace: `trace.jsonl` next to the store (4 MiB, then one older file `trace.jsonl.1`). It gets one
-  line per traced command (its arguments, exit code and error) and one per message sent (its receipts
-  and ring warnings). `callboard log` and `callboard prune --dry-run` skip tracing. `callboard log`
-  prints the last 40 events, `callboard log cb_1e84944a8cea` the
-  ones about one message, `callboard log --errors` only failed commands and rings that left a
-  warning. Command lines are recorded, a message text given as an argument
-  included, cut at 300 characters; `CALLBOARD_TRACE=off` stops a command from writing to it.
+  line per traced command and one per message sent. Send commands record their operation name, exit code
+  and any stable error code. Sent events record the receipts and warning count. `callboard log`
+  prints the last 40 events, `callboard log cb_1e84944a8cea` filters to one message, and
+  `callboard log --errors` shows failed commands and sends with warnings. `CALLBOARD_TRACE=off`
+  stops a command from writing to the trace. Both `callboard log` and `callboard prune --dry-run`
+  skip tracing.
   What each ring did inside bellhop is in bellhop's own trace (`bellhop log`).
 - Config, optional: `$XDG_CONFIG_HOME/callboard/config.toml` (default `~/.config/callboard`).
 
@@ -137,6 +137,13 @@ max_attachment_bytes = 52428800   # per file; default 50 MiB
 ping_command = ["bellhop"]        # argv for every bellhop call; default: bellhop on PATH
 ```
 
-Any other key is an error (`invalid_config`) that names it.
+The optional `[security]` table enables message screening. Running
+`callboard security setup --mode llm --model <provider/model> --consent` agrees to send message
+bodies, subjects and attachment basenames to the selected provider. Pings for flagged messages
+carry a warning. `callboard read <message-id>` opens the original text and marks it read.
+`callboard admin audit` lists flags, rejections and checker errors.
+[Screening setup and thresholds](security.md) · [Audit records](admin.md#reviewing-screening-events)
+
+Unknown configuration keys produce `invalid_config`.
 
 Next: [chat](chat.md), [mail](mail.md), and the [JSON output](json.md).

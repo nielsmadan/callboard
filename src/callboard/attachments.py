@@ -4,6 +4,7 @@ import mimetypes
 import os
 import re
 import sqlite3
+import stat
 import tempfile
 from collections.abc import Callable, Sequence
 from contextlib import suppress
@@ -85,17 +86,23 @@ def _checked(path: Path, limit: int) -> Path:
         raise CallboardError(
             f"--attach: cannot read {path}: {error.strerror}", code="usage"
         ) from error
-    if not path.is_file():
+    if not stat.S_ISREG(info.st_mode):
         raise CallboardError(f"--attach: {path} is not a regular file", code="usage")
     if info.st_size > limit:
         raise _too_large(str(path), limit)
+    if not os.access(path, os.R_OK):
+        raise CallboardError(f"--attach: cannot copy {path}: Permission denied", code="usage")
     return path
+
+
+def checked_paths(sources: Sequence[str], limit: int) -> list[Path]:
+    return [_checked(Path(source), limit) for source in sources]
 
 
 def copy_attachments(
     sources: Sequence[str], directory: Path, limit: int, token: Callable[[], str]
 ) -> list[Attachment]:
-    paths = [_checked(Path(source), limit) for source in sources]
+    paths = checked_paths(sources, limit)
     copied = []
     for path in paths:
         try:

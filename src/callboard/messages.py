@@ -1,16 +1,18 @@
 import sqlite3
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
+from dataclasses import replace
 
 from callboard.attachments import insert_attachments
 from callboard.conversations import active_members, ensure_dm, require_member, require_participants
 from callboard.errors import CallboardError
 from callboard.mentions import mentioned
-from callboard.models import Attachment, Message
+from callboard.models import Attachment, AuditOutcome, Conversation, Message, Ping
 from callboard.receipts import insert_receipts, mark_read, ping_for, ring_level
-from callboard.store import participant, write
+from callboard.store import insert_audit, participant, write
 
 
 def message_of(row: sqlite3.Row) -> Message:
+    columns = row.keys()
     return Message(
         row["id"],
         row["conversation_id"],
@@ -18,6 +20,7 @@ def message_of(row: sqlite3.Row) -> Message:
         row["body"],
         row["parent_id"],
         row["created_at"],
+        "flagged" in columns and bool(row["flagged"]),
     )
 
 
@@ -26,12 +29,13 @@ def message(conn: sqlite3.Connection, message_id: str) -> Message | None:
     return None if row is None else message_of(row)
 
 
-def require_message(conn: sqlite3.Connection, message_id: str, caller: str) -> Message:
+def require_message(
+    conn: sqlite3.Connection, message_id: str, caller: str
+) -> tuple[Conversation, Message]:
     found = message(conn, message_id)
     if found is None:
         raise CallboardError(f"no message {message_id}", code="message_not_found")
-    require_member(conn, found.conversation_id, caller)
-    return found
+    return require_member(conn, found.conversation_id, caller), found
 
 
 def check_parent(conn: sqlite3.Connection, parent_id: str | None, conversation_id: str) -> None:
@@ -47,22 +51,37 @@ def check_parent(conn: sqlite3.Connection, parent_id: str | None, conversation_i
         )
 
 
-def insert_message(
-    conn: sqlite3.Connection, draft: Message, attachments: Sequence[Attachment] = ()
-) -> None:
+def insert_delivery(
+    conn: sqlite3.Connection,
+    draft: Message,
+    attachments: Sequence[Attachment],
+    pings: Mapping[str, Ping],
+    flag: AuditOutcome | None,
+) -> Message:
+    stored = replace(draft, flagged=flag is not None)
     conn.execute(
-        "INSERT INTO messages (id, conversation_id, sender, body, parent_id, created_at)"
-        " VALUES (?, ?, ?, ?, ?, ?)",
+        "INSERT INTO messages (id, conversation_id, sender, body, parent_id, created_at, flagged)"
+        " VALUES (?, ?, ?, ?, ?, ?, ?)",
         (
-            draft.id,
-            draft.conversation_id,
-            draft.sender,
-            draft.body,
-            draft.parent_id,
-            draft.created_at,
+            stored.id,
+            stored.conversation_id,
+            stored.sender,
+            stored.body,
+            stored.parent_id,
+            stored.created_at,
+            stored.flagged,
         ),
     )
-    insert_attachments(conn, draft.id, attachments)
+    insert_attachments(conn, stored.id, attachments)
+    insert_receipts(conn, stored, pings, attached=bool(attachments))
+    if flag is not None:
+        conn.execute(
+            "UPDATE conversations SET subject_flagged = 1"
+            " WHERE id = ? AND kind = 'mail' AND subject_flagged = 0",
+            (stored.conversation_id,),
+        )
+        insert_audit(conn, stored, pings, flag)
+    return stored
 
 
 def send_direct(
@@ -71,25 +90,20 @@ def send_direct(
     recipient: str,
     attachments: Sequence[Attachment] = (),
     *,
-    rings: bool,
-    now: bool,
+    level: Ping,
+    flag: AuditOutcome | None = None,
 ) -> Message:
     with write(conn):
         require_participants(conn, [recipient])
         conversation_id = ensure_dm(conn, draft.sender, recipient, draft.created_at)
-        stored = Message(
-            draft.id, conversation_id, draft.sender, draft.body, draft.parent_id, draft.created_at
-        )
-        check_parent(conn, stored.parent_id, conversation_id)
-        insert_message(conn, stored, attachments)
-        level = ring_level(now=now) if rings else "none"
-        insert_receipts(
+        check_parent(conn, draft.parent_id, conversation_id)
+        return insert_delivery(
             conn,
-            stored,
+            replace(draft, conversation_id=conversation_id),
+            attachments,
             {recipient: ping_for(level, route_of_handle(conn, recipient))},
-            attached=bool(attachments),
+            flag,
         )
-    return stored
 
 
 def route_of_handle(conn: sqlite3.Connection, handle: str) -> str | None:
@@ -103,20 +117,17 @@ def send_group(
     attachments: Sequence[Attachment] = (),
     *,
     now: bool,
+    flag: AuditOutcome | None = None,
 ) -> tuple[Message, tuple[str, ...]]:
     with write(conn):
         require_member(conn, draft.conversation_id, draft.sender)
         check_parent(conn, draft.parent_id, draft.conversation_id)
         handles = active_members(conn, draft.conversation_id)
         tagged = mentioned(draft.body, handles, draft.sender)
-        insert_message(conn, draft, attachments)
-        conn.executemany(
-            "INSERT INTO mentions (message_id, handle) VALUES (?, ?)",
-            [(draft.id, handle) for handle in tagged],
-        )
-        insert_receipts(
+        stored = insert_delivery(
             conn,
             draft,
+            attachments,
             {
                 handle: ping_for(
                     ring_level(now=now) if handle in tagged else "none",
@@ -125,9 +136,13 @@ def send_group(
                 for handle in handles
                 if handle != draft.sender
             },
-            attached=bool(attachments),
+            flag,
         )
-    return draft, tagged
+        conn.executemany(
+            "INSERT INTO mentions (message_id, handle) VALUES (?, ?)",
+            [(stored.id, handle) for handle in tagged],
+        )
+    return stored, tagged
 
 
 def history(conn: sqlite3.Connection, conversation_id: str, limit: int) -> list[Message]:
@@ -141,9 +156,9 @@ def history(conn: sqlite3.Connection, conversation_id: str, limit: int) -> list[
 
 def read_conversation(
     conn: sqlite3.Connection, conversation_id: str, caller: str, now: str, *, peek: bool
-) -> list[Message]:
+) -> tuple[Conversation, list[Message]]:
     with write(conn):
-        require_member(conn, conversation_id, caller)
+        conversation = require_member(conn, conversation_id, caller)
         rows = conn.execute(
             "SELECT m.* FROM messages m JOIN receipts r ON r.message_id = m.id"
             " WHERE m.conversation_id = ? AND r.recipient = ? AND r.read_at IS NULL"
@@ -153,14 +168,14 @@ def read_conversation(
         unread = [message_of(row) for row in rows]
         if not peek:
             mark_read(conn, [item.id for item in unread], caller, now)
-    return unread
+    return conversation, unread
 
 
 def read_message(
     conn: sqlite3.Connection, message_id: str, caller: str, now: str, *, peek: bool
-) -> Message:
+) -> tuple[Conversation, Message]:
     with write(conn):
-        found = require_message(conn, message_id, caller)
+        conversation, found = require_message(conn, message_id, caller)
         if not peek:
             mark_read(conn, [found.id], caller, now)
-    return found
+    return conversation, found

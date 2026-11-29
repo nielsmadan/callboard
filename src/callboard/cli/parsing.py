@@ -14,6 +14,9 @@ class _Parser(argparse.ArgumentParser):
 
 
 AS_HELP = "act as this handle"
+SECURITY_CONSENT = (
+    "send message subjects, bodies and attachment filenames to the screening provider"
+)
 DASH_HINT = "; a TEXT that starts with '-' goes after --, as in: callboard dm nanna -- -x"
 
 
@@ -80,6 +83,7 @@ def build_parser() -> argparse.ArgumentParser:
     _add_chat(commands)
     _add_reading(commands)
     _add_admin(commands)
+    _add_security(commands)
     return parser
 
 
@@ -229,6 +233,17 @@ def _add_admin(commands: "argparse._SubParsersAction[_Parser]") -> None:
     )
     actions = admin.add_subparsers(dest="action", metavar="ACTION", parser_class=_Parser)
     actions.required = True
+    audit = actions.add_parser(
+        "audit", parents=[_rejected_as()], help="list recent message screening events"
+    )
+    audit.add_argument(
+        "--limit",
+        type=_within(MAX_ADMIN_LIMIT),
+        default=50,
+        metavar="N",
+        help=f"how many events, at most {MAX_ADMIN_LIMIT}",
+    )
+    audit.add_argument("--json", action="store_true", help="print one JSON object")
     conversations = actions.add_parser(
         "conversations",
         parents=[_rejected_as()],
@@ -263,6 +278,31 @@ def _add_admin(commands: "argparse._SubParsersAction[_Parser]") -> None:
     watch.add_argument("--json", action="store_true", help="print one JSON object per line")
 
 
+def _add_security(commands: "argparse._SubParsersAction[_Parser]") -> None:
+    security = commands.add_parser(
+        "security", parents=[_rejected_as()], help="configure message screening"
+    )
+    actions = security.add_subparsers(dest="action", metavar="ACTION", parser_class=_Parser)
+    actions.required = True
+    setup = actions.add_parser(
+        "setup", parents=[_rejected_as()], help="choose a provider and enable message screening"
+    )
+    setup.add_argument("--mode", choices=("llm", "decisions"), required=True)
+    setup.add_argument("--model", required=True, metavar="ID", help="specific screening model ID")
+    setup.add_argument("--consent", action="store_true", help=f"agree to {SECURITY_CONSENT}")
+    setup.add_argument(
+        "--helper", metavar="EXECUTABLE", help="screening helper path or command name"
+    )
+    setup.add_argument("--timeout", type=float, metavar="SECONDS", help="scoring deadline")
+    setup.add_argument(
+        "--flag-threshold", type=float, metavar="SCORE", help="minimum score to flag"
+    )
+    setup.add_argument(
+        "--reject-threshold", type=float, metavar="SCORE", help="minimum score to reject"
+    )
+    setup.add_argument("--json", action="store_true", help="print one JSON object")
+
+
 def _utf8(argument: str) -> bool:
     try:
         argument.encode("utf-8")
@@ -290,8 +330,14 @@ def _words(argv: Sequence[str]) -> list[str]:
 def _dash_text(argv: Sequence[str], message: str) -> bool:
     unknown = message.removeprefix("unrecognized arguments: ")
     single = unknown != message and unknown.startswith("-") and not unknown.startswith("--")
+    return single and text_operation(argv) is not None
+
+
+def text_operation(argv: Sequence[str]) -> tuple[str, ...] | None:
     words = _words(argv)
-    return single and any(tuple(words[: len(command)]) == command for command in TEXT_COMMANDS)
+    return next(
+        (command for command in TEXT_COMMANDS if tuple(words[: len(command)]) == command), None
+    )
 
 
 def parse(argv: Sequence[str]) -> argparse.Namespace:

@@ -6,6 +6,7 @@ public struct ConversationRow: Identifiable, Equatable, Sendable {
     public let title: String
     public let sender: String?
     public let preview: String?
+    public let flagged: Bool
     public let lastAt: Date?
     public let newCount: Int
 }
@@ -53,18 +54,22 @@ public enum ListArrangement {
             conversation.name.map { "#\($0)" } ?? conversation.id
         case .dm:
             conversation.members.joined(separator: " ↔ ")
+        case .mail where conversation.subjectFlagged == true:
+            "Mail subject flagged by screening"
         case .mail, .topic, .unknown:
             conversation.subject ?? conversation.name ?? conversation.id
         }
     }
 
     private static func row(for conversation: ConversationSummary, newCount: Int) -> ConversationRow {
-        ConversationRow(
+        let flagged = conversation.last?.flagged == true
+        return ConversationRow(
             id: conversation.id,
             kind: conversation.kind,
             title: title(of: conversation),
             sender: conversation.last?.sender,
-            preview: conversation.last?.preview,
+            preview: flagged ? Formatting.screeningWarning : conversation.last?.preview,
+            flagged: flagged,
             lastAt: conversation.last?.createdAt,
             newCount: newCount
         )

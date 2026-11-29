@@ -1,15 +1,16 @@
+import json
 import os
 import sqlite3
 import stat
 import time
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol
 
 from callboard.errors import CallboardError
-from callboard.models import JoinOutcome, Participant, ParticipantKind
+from callboard.models import AuditOutcome, JoinOutcome, Message, Participant, ParticipantKind
 
 BUSY_TIMEOUT_SECONDS = 30.0
 WAL_RETRY_SECONDS = 0.02
@@ -100,8 +101,59 @@ SCHEMA_V4: tuple[str, ...] = (
     f"{_LEGACY_ACTIVITY}\n{_ACTIVITY_BACKFILL}",
 )
 
-MIGRATIONS: tuple[tuple[str, ...], ...] = (SCHEMA_V1, SCHEMA_V2, SCHEMA_V3, SCHEMA_V4)
-PARTICIPANT_ACTIVITY_VERSION = 4
+SCHEMA_V5: tuple[str, ...] = (
+    "ALTER TABLE messages ADD COLUMN flagged INTEGER NOT NULL DEFAULT 0 CHECK (flagged IN (0, 1))",
+    (
+        "ALTER TABLE conversations ADD COLUMN subject_flagged INTEGER NOT NULL DEFAULT 0"
+        " CHECK (subject_flagged IN (0, 1))"
+    ),
+    """CREATE TABLE screening_audit (
+  seq INTEGER PRIMARY KEY,
+  attempt_id TEXT NOT NULL UNIQUE,
+  conversation_id TEXT NOT NULL,
+  sender TEXT NOT NULL,
+  recipients TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  action TEXT NOT NULL CHECK (action IN ('flag', 'reject', 'error')),
+  model TEXT,
+  score REAL,
+  category TEXT,
+  error_code TEXT
+)""",
+    "CREATE INDEX screening_audit_time ON screening_audit (created_at, seq)",
+)
+
+MIGRATIONS: tuple[tuple[str, ...], ...] = (SCHEMA_V1, SCHEMA_V2, SCHEMA_V3, SCHEMA_V4, SCHEMA_V5)
+
+
+def has_screening_audit(conn: sqlite3.Connection) -> bool:
+    return (
+        conn.execute(
+            "SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'screening_audit'"
+        ).fetchone()
+        is not None
+    )
+
+
+def insert_audit(
+    conn: sqlite3.Connection, message: Message, recipients: Iterable[str], outcome: AuditOutcome
+) -> None:
+    conn.execute(
+        "INSERT INTO screening_audit (attempt_id, conversation_id, sender, recipients, created_at,"
+        " action, model, score, category, error_code) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (
+            message.id,
+            message.conversation_id,
+            message.sender,
+            json.dumps(sorted(recipients)),
+            message.created_at,
+            outcome.action,
+            outcome.model,
+            outcome.score,
+            outcome.category,
+            outcome.error_code,
+        ),
+    )
 
 
 class _Executes(Protocol):
@@ -193,6 +245,9 @@ def _apply(conn: sqlite3.Connection, version: int, statements: Sequence[str]) ->
     with write(conn):
         if schema_version(conn) >= version:
             return
+        # Screening-only v4 stores already have the audit tables and need the activity migration.
+        if statements == SCHEMA_V5 and has_screening_audit(conn):
+            statements = SCHEMA_V4
         for statement in statements:
             conn.execute(statement)
         conn.execute(
@@ -343,7 +398,9 @@ def prune_candidates(conn: sqlite3.Connection, cutoff: str) -> list[PruneCandida
     with read_transaction(conn):
         query = (
             _PRUNE_CANDIDATES
-            if schema_version(conn) >= PARTICIPANT_ACTIVITY_VERSION
+            if conn.execute(
+                "SELECT 1 FROM pragma_table_info('participants') WHERE name = 'pruned_at'"
+            ).fetchone()
             else _LEGACY_PRUNE_CANDIDATES
         )
         rows = conn.execute(query, (cutoff,)).fetchall()

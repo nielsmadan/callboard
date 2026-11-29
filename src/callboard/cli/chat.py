@@ -2,13 +2,23 @@ import argparse
 import sqlite3
 import time
 from collections.abc import Sequence
-from dataclasses import replace
+from dataclasses import asdict, replace
 
 from callboard.bellhop_client import Caller, resumed
-from callboard.cli.context import as_caller, attach, bellhop, body_of, ring, settings
+from callboard.cli.context import (
+    Admitted,
+    Destination,
+    admit,
+    as_caller,
+    bellhop,
+    body_of,
+    ring,
+    settings,
+)
 from callboard.cli.presentation import diagnostic, emit
 from callboard.cli.rendering import receipt_json
 from callboard.conversations import (
+    active_members,
     add_member,
     create_group,
     join_group,
@@ -19,11 +29,13 @@ from callboard.conversations import (
 from callboard.errors import CallboardError
 from callboard.identity import validate_handle
 from callboard.jsonout import ok_payload
-from callboard.mail import addressees, reply_mail, require_mail_thread, send_mail
-from callboard.messages import send_direct, send_group
-from callboard.models import Attachment, Message, NewGroup, Receipt, Runtime
+from callboard.mail import MailEnvelope, addressees, reply_mail, require_mail_thread, send_mail
+from callboard.messages import check_parent, send_direct, send_group
+from callboard.models import SCREENING_WARNING, Attachment, Message, NewGroup, Receipt, Runtime
 from callboard.receipts import receipts as receipts_of
-from callboard.refs import ref_of
+from callboard.receipts import ring_level
+from callboard.refs import dm_id, ref_of
+from callboard.store import read_transaction
 
 
 def _draft(
@@ -43,6 +55,7 @@ def _sent_json(
         "sender": stored.sender,
         "created_at": stored.created_at,
         "parent_id": stored.parent_id,
+        **({"flagged": True} if stored.flagged else {}),
         "attachments": [
             {
                 "id": file.id,
@@ -71,8 +84,9 @@ def _after_commit(
             message=stored.id,
             conversation=stored.conversation_id,
             sender=stored.sender,
+            flagged=stored.flagged or None,
             receipts=[receipt_json(receipt) for receipt in receipts],
-            warnings=warnings or None,
+            warning_count=len(warnings) + stored.flagged or None,
         )
         return warnings, receipts
     except (sqlite3.Error, OSError) as error:
@@ -98,14 +112,19 @@ def _after_commit(
 def _report(
     args: argparse.Namespace,
     stored: Message,
-    files: Sequence[Attachment],
+    admitted: Admitted,
     receipts: Sequence[Receipt],
     warnings: Sequence[str],
     line: str,
 ) -> int:
+    if stored.flagged:
+        warnings = [SCREENING_WARNING, *warnings]
     for warning in warnings:
         diagnostic(warning)
-    payload = ok_payload({"message": _sent_json(stored, files, receipts)}, warnings)
+    fields: dict[str, object] = {"message": _sent_json(stored, admitted.files, receipts)}
+    if args.json and admitted.screening.model is not None:
+        fields["screening"] = asdict(admitted.screening)
+    payload = ok_payload(fields, warnings)
     emit(payload, [line], json_mode=args.json)
     return 0
 
@@ -120,12 +139,18 @@ def dm(args: argparse.Namespace, runtime: Runtime) -> int:
         if recipient == caller.handle:
             raise CallboardError("cannot send a direct message to yourself", code="usage")
         require_participants(conn, [recipient])
-        draft = _draft("", caller.handle, body, args.reply_to, runtime)
-        files = attach(args.attach, runtime, config)
-        stored = send_direct(conn, draft, recipient, files, rings=not args.no_ping, now=args.now)
-        warnings, receipts = _after_commit(conn, stored, files, resumed(bell, paused), runtime)
+        draft = _draft(dm_id(caller.handle, recipient), caller.handle, body, args.reply_to, runtime)
+        check_parent(conn, draft.parent_id, draft.conversation_id)
+        admitted = admit(conn, draft, Destination((recipient,)), args.attach, config, runtime)
+        level = "none" if args.no_ping else ring_level(now=args.now)
+        stored = send_direct(
+            conn, draft, recipient, admitted.files, level=level, flag=admitted.flag
+        )
+        warnings, receipts = _after_commit(
+            conn, stored, admitted.files, resumed(bell, paused), runtime
+        )
     line = f"sent {stored.id} to @{recipient}"
-    return _report(args, stored, files, receipts, warnings, line)
+    return _report(args, stored, admitted, receipts, warnings, line)
 
 
 def _group_send(args: argparse.Namespace, runtime: Runtime) -> int:
@@ -135,14 +160,23 @@ def _group_send(args: argparse.Namespace, runtime: Runtime) -> int:
     bell = bellhop(runtime, config)
     with as_caller(args, runtime, bell) as (conn, caller):
         paused = time.monotonic()
-        require_member(conn, f"group:{name}", caller.handle)
         draft = _draft(f"group:{name}", caller.handle, body, args.reply_to, runtime)
-        files = attach(args.attach, runtime, config)
-        stored, tagged = send_group(conn, draft, files, now=args.now)
-        warnings, receipts = _after_commit(conn, stored, files, resumed(bell, paused), runtime)
+        with read_transaction(conn):
+            require_member(conn, draft.conversation_id, caller.handle)
+            check_parent(conn, draft.parent_id, draft.conversation_id)
+            recipients = [
+                handle
+                for handle in active_members(conn, draft.conversation_id)
+                if handle != caller.handle
+            ]
+        admitted = admit(conn, draft, Destination(recipients), args.attach, config, runtime)
+        stored, tagged = send_group(conn, draft, admitted.files, now=args.now, flag=admitted.flag)
+        warnings, receipts = _after_commit(
+            conn, stored, admitted.files, resumed(bell, paused), runtime
+        )
     mentions = f" (mentions {', '.join(f'@{handle}' for handle in tagged)})" if tagged else ""
     line = f"sent {stored.id} to {ref_of(stored.conversation_id, caller.handle)}{mentions}"
-    return _report(args, stored, files, receipts, warnings, line)
+    return _report(args, stored, admitted, receipts, warnings, line)
 
 
 def _group_create(args: argparse.Namespace, runtime: Runtime) -> int:
@@ -232,12 +266,24 @@ def _mail_send(args: argparse.Namespace, runtime: Runtime) -> int:
         draft = _draft("", caller.handle, body, None, runtime)
         draft = replace(draft, conversation_id=f"mail:{runtime.token()}")
         roles = addressees(caller.handle, to, cc)
-        require_participants(conn, sorted(roles))
-        files = attach(args.attach, runtime, config)
-        stored = send_mail(conn, draft, subject, roles, files, urgent=args.urgent)
-        warnings, receipts = _after_commit(conn, stored, files, resumed(bell, paused), runtime)
+        recipients = sorted(roles)
+        require_participants(conn, recipients)
+        admitted = admit(
+            conn, draft, Destination(recipients, subject), args.attach, config, runtime
+        )
+        stored = send_mail(
+            conn,
+            draft,
+            MailEnvelope(subject, roles),
+            admitted.files,
+            urgent=args.urgent,
+            flag=admitted.flag,
+        )
+        warnings, receipts = _after_commit(
+            conn, stored, admitted.files, resumed(bell, paused), runtime
+        )
     line = f"sent {stored.id} to {stored.conversation_id}"
-    return _report(args, stored, files, receipts, warnings, line)
+    return _report(args, stored, admitted, receipts, warnings, line)
 
 
 def _mail_reply(args: argparse.Namespace, runtime: Runtime) -> int:
@@ -246,13 +292,18 @@ def _mail_reply(args: argparse.Namespace, runtime: Runtime) -> int:
     bell = bellhop(runtime, config)
     with as_caller(args, runtime, bell) as (conn, caller):
         paused = time.monotonic()
-        require_mail_thread(conn, args.message_id, caller.handle)
-        draft = _draft("", caller.handle, body, args.message_id, runtime)
-        files = attach(args.attach, runtime, config)
-        stored = reply_mail(conn, draft, files, urgent=args.urgent)
-        warnings, receipts = _after_commit(conn, stored, files, resumed(bell, paused), runtime)
+        with read_transaction(conn):
+            thread, recipients = require_mail_thread(conn, args.message_id, caller.handle)
+        draft = _draft(thread.id, caller.handle, body, args.message_id, runtime)
+        admitted = admit(
+            conn, draft, Destination(recipients, thread.subject), args.attach, config, runtime
+        )
+        stored = reply_mail(conn, draft, admitted.files, urgent=args.urgent, flag=admitted.flag)
+        warnings, receipts = _after_commit(
+            conn, stored, admitted.files, resumed(bell, paused), runtime
+        )
     line = f"sent {stored.id} to {stored.conversation_id}"
-    return _report(args, stored, files, receipts, warnings, line)
+    return _report(args, stored, admitted, receipts, warnings, line)
 
 
 MAIL_ACTIONS = {"reply": _mail_reply, "send": _mail_send}

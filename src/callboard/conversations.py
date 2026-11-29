@@ -8,6 +8,7 @@ from callboard.store import participant, write
 
 
 def conversation_of(row: sqlite3.Row) -> Conversation:
+    columns = row.keys()
     return Conversation(
         row["id"],
         row["kind"],
@@ -16,6 +17,7 @@ def conversation_of(row: sqlite3.Row) -> Conversation:
         row["project"],
         row["created_by"],
         row["created_at"],
+        "subject_flagged" in columns and bool(row["subject_flagged"]),
     )
 
 

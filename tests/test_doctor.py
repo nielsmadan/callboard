@@ -8,9 +8,10 @@ import pytest
 
 from callboard.cli.dispatch import run
 from callboard.cli.doctor import Check, check_data_dir, check_store
+from callboard.conversations import ensure_dm
 from callboard.paths import config_path, data_dir, store_path
-from callboard.store import MIGRATIONS, join_participant, open_store
-from helpers import FAKES, NEXT_WEEK, Callboard, FakeBellhop, runtime, seed
+from callboard.store import MIGRATIONS, connect, join_participant, migrate, open_store
+from helpers import CLOCK, FAKES, NEXT_WEEK, Callboard, FakeBellhop, rows, runtime, seed
 
 
 def _doctor(capsys: pytest.CaptureFixture[str]) -> tuple[int, dict[str, object]]:
@@ -208,6 +209,42 @@ def test_store_checks(tmp_path: Path) -> None:
     check, members = check_store(corrupt)
     assert (check.status, members) == ("fail", [])
     assert check.detail.startswith(f"cannot read {corrupt}: ")
+
+
+def test_reping_upgrades_a_legacy_store_and_rings_existing_receipts(
+    cb: Callboard,
+    ringing: FakeBellhop,
+) -> None:
+    path = store_path(os.environ)
+    path.parent.mkdir(parents=True)
+    with closing(connect(path)) as conn:
+        migrate(conn, MIGRATIONS[:-1])
+        join_participant(conn, "enki", "human", None, CLOCK)
+        join_participant(conn, "nanna", "agent", "sess-nanna", CLOCK)
+        conversation = ensure_dm(conn, "enki", "nanna", CLOCK)
+        conn.execute(
+            "INSERT INTO messages (id, conversation_id, sender, body, created_at)"
+            " VALUES ('cb_ffffffffffff', ?, 'enki', 'legacy body', ?)",
+            (conversation, CLOCK),
+        )
+        conn.execute(
+            "INSERT INTO receipts (message_id, recipient, ping, ping_state, inline)"
+            " VALUES ('cb_ffffffffffff', 'nanna', 'idle', 'pending', 1)"
+        )
+
+    assert cb("doctor", "--json").json()["checks"][1]["status"] == "warn"
+    assert rows("SELECT value FROM meta WHERE key = 'schema_version'") == [
+        (str(len(MIGRATIONS) - 1),)
+    ]
+    result = cb("doctor", "--reping", "--json")
+    assert (result.code, result.json()["checks"][1]["status"], result.json()["repinged"]) == (
+        0,
+        "ok",
+        1,
+    )
+    assert rows("SELECT value FROM meta WHERE key = 'schema_version'") == [(str(len(MIGRATIONS)),)]
+    [ping] = [entry for entry in ringing.entries() if entry["argv"][0] == "send"]
+    assert ping["stdin"] == "callboard cb_ffffffffffff dm from enki: legacy body"
 
 
 def test_an_inaccessible_data_dir_fails_cleanly(

@@ -1,0 +1,22 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "callboard-camlock"
+version = "0.1.0"
+description = "Optional Camlock screening helper for Callboard."
+readme = "README.md"
+requires-python = ">=3.13"
+license = "MIT"
+license-files = ["LICENSE"]
+dependencies = ["camlock[keyring]>=0.2.0,<1"]
+
+[project.scripts]
+callboard-camlock = "callboard_camlock.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/callboard_camlock"]
+
+[tool.hatch.build.targets.sdist]
+include = ["src", "LICENSE", "README.md", "pyproject.toml"]

@@ -14,6 +14,11 @@ struct MessageView: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
+            if message.flagged == true {
+                Label(Formatting.screeningWarning, systemImage: "exclamationmark.triangle")
+                    .font(.callout.weight(.semibold))
+                    .foregroundStyle(.orange)
+            }
             if let quote {
                 quoteView(quote)
             }

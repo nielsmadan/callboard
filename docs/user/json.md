@@ -35,7 +35,7 @@ in this envelope too, whenever `--json` appears on the command line.
 | Exit | Meaning | `error.code` values |
 |---|---|---|
 | 0 | ok | — |
-| 1 | failure | `attachment_missing`, `bellhop_failed`, `doctor_failed`, `group_closed`, `group_exists`, `handle_taken`, `internal_error`, `invalid_environment`, `no_active_recipients`, `schema_too_new`, `store_unavailable` |
+| 1 | failure | `attachment_missing`, `bellhop_failed`, `doctor_failed`, `group_closed`, `group_exists`, `handle_taken`, `internal_error`, `invalid_environment`, `no_active_recipients`, `schema_too_new`, `screening_input_too_large`, `screening_rejected`, `screening_unavailable`, `store_unavailable` |
 | 2 | usage | `invalid_config`, `usage` |
 | 3 | not found or ambiguous | `attachment_not_found`, `conversation_not_found`, `identity_ambiguous`, `identity_not_found`, `message_not_found`, `not_a_member`, `not_in_session`, `unknown_handle` |
 | 4 | no usable route | — (callboard rings with `--or-hold`, so bellhop's exit 4 becomes a warning) |
@@ -65,6 +65,10 @@ in this envelope too, whenever `--json` appears on the command line.
   (a live session or a configured agent; also when bellhop cannot say), or `join` from an agent
   session named a human's handle.
 - `attachment_missing`: an attachment row exists but its file is gone from `attachments/`.
+- `screening_rejected`: the score reached the rejection threshold.
+- `screening_unavailable`: screening could not complete. `screening_failure` identifies the
+  failure, for example `timeout`.
+- `screening_input_too_large`: the send exceeds the screening input limits.
 - An `--attach` path that is missing, not a regular file, unreadable or over the size limit is
   `usage` (exit 2), and nothing is stored.
 
@@ -98,6 +102,7 @@ A message:
 
 `attachments` lists the files sent with the message, in the order given; `path` is the stored
 copy, which `attachment get` also prints. `conversation_id` is `dm:<a>:<b>` (handles sorted), `group:<name>` or `mail:<id>`.
+Flagged messages include `flagged: true`.
 
 A conversation, as listed by `inbox`:
 
@@ -178,20 +183,21 @@ written to, or `null` without `--out`.
 {"schema_version": 1, "status": "ok", "warnings": [],
  "file": "/home/u/.local/share/callboard/trace.jsonl",
  "events": [
-   {"at": "2026-11-15T15:27:43.781Z", "pid": 59960, "event": "sent", "message": "cb_000000000001",
+   {"at": "2026-11-29T10:36:43.298Z", "pid": 49426, "event": "sent", "message": "cb_9e6cc0d37a7b",
     "conversation": "dm:enki:nanna", "sender": "enki",
-    "receipts": [{"recipient": "nanna", "ping": "idle", "ping_state": "pending",
-                  "bellhop_id": "bh_000000000001", "inline": true, "read_at": null}]},
-   {"at": "2026-11-15T15:27:43.782Z", "pid": 59960, "event": "command",
-    "argv": ["--as", "enki", "dm", "nanna", "hello", "--json"], "cwd": "/work", "exit": 0, "ms": 40}
+    "receipts": [{"recipient": "nanna", "ping": "none", "ping_state": null,
+                  "bellhop_id": null, "inline": false, "read_at": null}]},
+   {"at": "2026-11-29T10:36:43.300Z", "pid": 49426, "event": "command",
+    "argv": ["dm"], "exit": 0, "ms": 7}
  ]}
 ```
 
 `events` holds the last N (`-n`, default 40) trace events that contain every TEXT, oldest first.
-A `command` event has `argv`, `cwd`, `as` (`$CALLBOARD_AS` when set), `exit`, `code` and `error`
-when it failed, and `ms`. A `sent` event has `message`, `conversation`, `sender`, `receipts` (the
-shared receipt objects as they stood after the ring) and `warnings`. An empty field is left out.
-The fields are for people and may grow. `log` itself is not recorded.
+A `command` event has `exit`, `ms` and `code` when it failed. Send commands store just the canonical
+operation in `argv`. Other recognized commands also carry `argv`, `cwd`, `as` when set, and `error`
+when they fail. A `sent` event has `message`, `conversation`, `sender`, `receipts` (the shared
+receipt objects as they stood after the ring), `flagged` for flagged messages, and `warning_count`
+when a send has warnings. The fields are for people and may grow.
 
 ## `callboard doctor --json`
 
@@ -200,7 +206,7 @@ The fields are for people and may grow. `log` itself is not recorded.
   "schema_version": 1, "status": "ok", "warnings": [],
   "checks": [
     {"name": "data_dir", "status": "ok", "detail": "/home/u/.local/share/callboard"},
-    {"name": "store", "status": "ok", "detail": "schema version 4, 3 participants"},
+    {"name": "store", "status": "ok", "detail": "schema version 5, 3 participants"},
     {"name": "bellhop", "status": "ok", "detail": "/usr/local/bin/bellhop"},
     {"name": "routes", "status": "warn", "detail": "1 of 2 routes no longer resolve"},
     {"name": "config", "status": "ok", "detail": "/home/u/.config/callboard/config.toml"}
@@ -215,6 +221,7 @@ With `--prune`, the object also has
 `"repinged": 2`, the number of receipts bellhop accepted or refused when rung again. Retries use
 pending receipts with a ping level, an active recipient with a route, and no `bellhop_id`.
 The value is `null` when the store check prevents a retry. Ringing problems go to `warnings`.
+An explicit `--reping` upgrades a supported older store before retrying its receipts.
 
 Each check's `status` is `ok`, `warn` or `fail`. A `config` file that cannot be read or has an
 invalid value is a failed check; the other checks then run with the defaults. When any check fails, the object is the error
@@ -248,6 +255,13 @@ route always gets `none`. The receipts are read back after ringing: `bellhop_id`
 `ping_state` mirror what `bellhop send` answered, and `inline` is true when the ping carried the
 whole message (idle or now, 500 characters or less, no attachments). An inline ping bellhop
 `confirmed` already has `read_at` set.
+
+A successful check adds a top-level `screening` object with `action` (`allow` or `flag`), `model`
+(the actual model ID), `score`, `category`, `elapsed_seconds`, and `usage`. Usage is `null` when the
+provider supplies no usage data. Otherwise it has `prompt_tokens`, `completion_tokens`,
+`reasoning_tokens`, and `cost` in USD. A flagged message has `message.flagged: true` and a screening
+warning. Its pings carry the warning and message ID, so bellhop confirmation leaves it unread.
+Rejection and checker errors return `attempt_id`, which matches the audit event.
 
 Ringing never fails the command. Problems with a recipient's ping add strings to `warnings`
 (also printed to stderr), such as `"ping nanna for cb_000000000001: bellhop not found on PATH"`.
@@ -295,8 +309,9 @@ own warnings the same way, as `refreshing receipts: bellhop status: <warning>`, 
 There is one entry per conversation the caller is a member of and has unread messages in.
 Conversations with unread mentions come first, then the most recent activity first. `mentions`
 counts unread messages that mention the caller. `sender` is the sender of the newest unread
-message. Mail threads have `kind` `mail` and their `subject`; the text output lists them under a
-separate `mail:` heading.
+message. Entries include `flagged_unread` when at least one unread message is flagged. Mail
+threads appear under a separate `mail:` heading in the text output. A mail thread with a flagged
+subject carries `subject_flagged: true` and `subject: null`.
 
 ## `callboard read <ref> --json`
 
@@ -313,6 +328,9 @@ now marked read unless `peek` is true. For a message id, `messages` holds that o
 ```json
 {"schema_version": 1, "status": "ok", "warnings": [], "ref": "@enki", "messages": [message, ...]}
 ```
+
+When a member opens a flagged mail thread using `read` or `history`, the response includes the
+original `subject`, `subject_flagged: true`, and a screening warning in `warnings`.
 
 This returns the latest `--limit` messages (default 20) in `seq` order and marks nothing read. A
 message id selects that message's conversation.
@@ -334,6 +352,19 @@ There is one receipt per recipient, sorted by handle; the sender has none. `ping
 `hold`, `idle` or `now`. `ping_state` is `null` when `ping` is `none`; otherwise it starts as
 `pending` and later mirrors the bellhop message state, except for `hold` pings and pings older
 than 15 minutes, which are not refreshed and keep the state they had.
+For a flagged message, `warnings` includes a screening warning. Its `message` object carries
+`flagged: true`, an empty `body` and an empty `attachments` list. Open the message with
+`callboard read <message-id>` to see the original content.
+
+## `callboard admin audit --json`
+
+The object contains `store` and `events`. Events are ordered by `created_at`, with ties in the
+order they were stored. Each event has `attempt_id`, `message_id`, `conversation_id`, `sender`,
+`recipients`, `created_at`, `action`, `model`, `score`, `category`, and `error_code`.
+
+`recipients` holds recipient handles, including mail's To and Cc addresses. `action` is `flag`,
+`reject`, or `error`. The `message_id` is the attempt ID for a flag and `null` for a blocked send.
+`model`, `score`, and `category` are `null` for checker errors, which carry a stable `error_code`.
 
 ## `callboard admin conversations --json`
 
@@ -364,8 +395,10 @@ out (deleted messages included), or 0 for an empty or missing store; a missing s
 created. Each conversation summary has the conversation's fields, its sorted `members`, its
 message count `messages`, the `seq` of its first message `first_seq`, and its latest message
 `last`, both `null` without messages. `kind` is `dm`, `group`, `mail` or `topic`. `preview` is the
-body on one line (control characters escaped), cut to 140 characters. Conversations are ordered
-by their latest message, newest first, then those without messages by id.
+body on one line (control characters escaped), cut to 140 characters. A flagged latest message
+has `last.flagged: true` and a warning as its preview. Flagged mail subjects use the same
+`subject_flagged` and `subject` fields as the inbox. Conversations are ordered by their latest
+message, newest first, then those without messages by id.
 
 ## `callboard admin history <conversation-id> --json`
 

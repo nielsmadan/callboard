@@ -2,6 +2,8 @@ import argparse
 import os
 import shutil
 import sqlite3
+from collections.abc import Mapping, Sequence
+from dataclasses import replace
 from pathlib import Path
 from typing import Literal
 
@@ -25,12 +27,21 @@ from callboard.errors import CallboardError
 from callboard.jsonout import ok_payload
 from callboard.messages import history as history_of
 from callboard.messages import read_conversation, read_message, require_message
-from callboard.models import Attachment, Runtime
+from callboard.models import (
+    SCREENING_SUBJECT_WARNING,
+    SCREENING_WARNING,
+    Attachment,
+    Conversation,
+    Message,
+    Runtime,
+)
 from callboard.paths import attachments_dir
 from callboard.ping import refresh
 from callboard.receipts import inbox as inbox_of
 from callboard.receipts import receipts as receipts_of
 from callboard.refs import ConversationRef, parse_ref, ref_of
+from callboard.store import read_transaction
+from callboard.text import one_line
 
 
 def _refresh(
@@ -57,53 +68,79 @@ def inbox(args: argparse.Namespace, runtime: Runtime) -> int:
     return 0
 
 
+def _show_messages(
+    args: argparse.Namespace,
+    conversation: Conversation,
+    caller: str,
+    items: Sequence[Message],
+    files: Mapping[str, Sequence[Attachment]],
+    directory: Path,
+) -> int:
+    label = ref_of(conversation.id, caller)
+    fields: dict[str, object] = {"ref": label}
+    if args.command == "read":
+        fields["peek"] = args.peek
+    warnings: list[str] = []
+    lines: list[str] = []
+    if conversation.subject_flagged and conversation.subject is not None:
+        fields.update(subject_flagged=True, subject=conversation.subject)
+        warnings.append(SCREENING_SUBJECT_WARNING)
+        lines.extend((SCREENING_SUBJECT_WARNING, f"subject: {one_line(conversation.subject)}"))
+        if args.json:
+            diagnostic(SCREENING_SUBJECT_WARNING)
+    fields["messages"] = messages_json(items, files, directory)
+    empty = "no unread messages" if args.command == "read" else "no messages"
+    lines.extend(messages_lines(items, files, directory) or [f"{empty} in {label}"])
+    emit(ok_payload(fields, warnings), lines, json_mode=args.json)
+    return 0
+
+
 def read(args: argparse.Namespace, runtime: Runtime) -> int:
     bell = bellhop(runtime, settings(runtime))
     with as_caller(args, runtime, bell) as (conn, caller):
         ref = parse_ref(args.ref, caller.handle)
         now = runtime.clock()
         if isinstance(ref, ConversationRef):
-            conversation_id = ref.conversation_id
-            items = read_conversation(conn, conversation_id, caller.handle, now, peek=args.peek)
+            conversation, items = read_conversation(
+                conn, ref.conversation_id, caller.handle, now, peek=args.peek
+            )
         else:
-            found = read_message(conn, ref.message_id, caller.handle, now, peek=args.peek)
-            conversation_id, items = found.conversation_id, [found]
+            conversation, found = read_message(
+                conn, ref.message_id, caller.handle, now, peek=args.peek
+            )
+            items = [found]
         files = attachments_of(conn, [item.id for item in items])
-    label = ref_of(conversation_id, caller.handle)
-    directory = attachments_dir(runtime.env)
-    payload = ok_payload(
-        {"ref": label, "peek": args.peek, "messages": messages_json(items, files, directory)}
+    return _show_messages(
+        args, conversation, caller.handle, items, files, attachments_dir(runtime.env)
     )
-    lines = messages_lines(items, files, directory) or [f"no unread messages in {label}"]
-    emit(payload, lines, json_mode=args.json)
-    return 0
 
 
 def history(args: argparse.Namespace, runtime: Runtime) -> int:
     bell = bellhop(runtime, settings(runtime))
-    with as_caller(args, runtime, bell) as (conn, caller):
+    with as_caller(args, runtime, bell) as (conn, caller), read_transaction(conn):
         ref = parse_ref(args.ref, caller.handle)
         if isinstance(ref, ConversationRef):
-            conversation_id = require_member(conn, ref.conversation_id, caller.handle).id
+            conversation = require_member(conn, ref.conversation_id, caller.handle)
         else:
-            conversation_id = require_message(conn, ref.message_id, caller.handle).conversation_id
-        items = history_of(conn, conversation_id, args.limit)
+            conversation, _ = require_message(conn, ref.message_id, caller.handle)
+        items = history_of(conn, conversation.id, args.limit)
         files = attachments_of(conn, [item.id for item in items])
-    label = ref_of(conversation_id, caller.handle)
-    directory = attachments_dir(runtime.env)
-    payload = ok_payload({"ref": label, "messages": messages_json(items, files, directory)})
-    lines = messages_lines(items, files, directory) or [f"no messages in {label}"]
-    emit(payload, lines, json_mode=args.json)
-    return 0
+    return _show_messages(
+        args, conversation, caller.handle, items, files, attachments_dir(runtime.env)
+    )
 
 
 def receipts(args: argparse.Namespace, runtime: Runtime) -> int:
     bell = bellhop(runtime, settings(runtime))
     with as_caller(args, runtime, bell) as (conn, caller):
-        found = require_message(conn, args.message_id, caller.handle)
+        _, found = require_message(conn, args.message_id, caller.handle)
         warnings = _refresh(conn, "message", found.id, bell, runtime.clock())
         items = receipts_of(conn, found.id)
-        files = attachments_of(conn, [found.id])[found.id]
+        files = [] if found.flagged else attachments_of(conn, [found.id])[found.id]
+    if found.flagged:
+        diagnostic(SCREENING_WARNING)
+        warnings = [SCREENING_WARNING, *warnings]
+        found = replace(found, body="")
     directory = attachments_dir(runtime.env)
     payload = ok_payload(
         {

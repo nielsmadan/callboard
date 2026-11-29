@@ -3,7 +3,10 @@ from pathlib import Path
 
 from callboard.models import (
     ADMIN_BODY_LIMIT,
+    SCREENING_SUBJECT_WARNING,
+    SCREENING_WARNING,
     Attachment,
+    AuditEvent,
     Conversation,
     ConversationSummary,
     InboxEntry,
@@ -33,6 +36,7 @@ def message_json(item: Message, files: Sequence[Attachment], directory: Path) ->
         "id": item.id,
         "conversation_id": item.conversation_id,
         "sender": item.sender,
+        **({"flagged": True} if item.flagged else {}),
         "body": item.body,
         "parent_id": item.parent_id,
         "created_at": item.created_at,
@@ -49,7 +53,10 @@ def attachment_line(item: Attachment, directory: Path) -> str:
 
 def message_lines(item: Message, files: Sequence[Attachment], directory: Path) -> list[str]:
     reply = f" (reply to {item.parent_id})" if item.parent_id else ""
-    first, *rest = visible(item.body).split("\n")
+    body = visible(item.body).split("\n")
+    if item.flagged:
+        body.insert(0, SCREENING_WARNING)
+    first, *rest = body
     return [
         f"{item.id}  {item.created_at}  {item.sender}{reply}: {first}",
         *(f"  {line}" for line in rest),
@@ -77,7 +84,7 @@ def conversation_json(found: Conversation, caller: str) -> dict[str, object]:
         "id": found.id,
         "kind": found.kind,
         "name": found.name,
-        "subject": found.subject,
+        **_subject_fields(found),
         "project": found.project,
     }
 
@@ -88,19 +95,32 @@ def inbox_json(entry: InboxEntry, caller: str) -> dict[str, object]:
         "unread": entry.unread,
         "mentions": entry.mentions,
         "sender": entry.sender,
+        **({"flagged_unread": entry.flagged_unread} if entry.flagged_unread else {}),
     }
 
 
 def inbox_line(entry: InboxEntry, caller: str, width: int) -> str:
     mentions = entry.mentions
     tail = f", {mentions} mention{'s' if mentions > 1 else ''}" if mentions else ""
-    return f"{ref_of(entry.conversation.id, caller):<{width}}  {entry.unread} unread{tail}"
+    return (
+        f"{ref_of(entry.conversation.id, caller):<{width}}  {entry.unread} unread"
+        f"{tail}{_flagged_unread(entry)}"
+    )
+
+
+def _flagged_unread(entry: InboxEntry) -> str:
+    return f", {entry.flagged_unread} flagged by screening" if entry.flagged_unread else ""
 
 
 def mail_line(entry: InboxEntry, width: int) -> str:
-    subject = one_line(entry.conversation.subject or "")
+    subject = (
+        SCREENING_SUBJECT_WARNING
+        if entry.conversation.subject_flagged
+        else one_line(entry.conversation.subject or "")
+    )
     return (
-        f"{entry.conversation.id:<{width}}  {entry.unread} unread  from {entry.sender}: {subject}"
+        f"{entry.conversation.id:<{width}}  {entry.unread} unread{_flagged_unread(entry)}"
+        f"  from {entry.sender}: {subject}"
     )
 
 
@@ -146,8 +166,19 @@ def last_json(item: Sequenced) -> dict[str, object]:
         "id": item.message.id,
         "sender": item.message.sender,
         "created_at": item.message.created_at,
-        "preview": shortened(item.message.body, PREVIEW_LIMIT),
+        "preview": _preview(item.message),
+        **({"flagged": True} if item.message.flagged else {}),
     }
+
+
+def _preview(item: Message) -> str:
+    return SCREENING_WARNING if item.flagged else shortened(item.body, PREVIEW_LIMIT)
+
+
+def _subject_fields(found: Conversation) -> dict[str, object]:
+    if found.subject_flagged:
+        return {"subject": None, "subject_flagged": True}
+    return {"subject": found.subject}
 
 
 def summary_json(summary: ConversationSummary) -> dict[str, object]:
@@ -156,7 +187,7 @@ def summary_json(summary: ConversationSummary) -> dict[str, object]:
         "id": found.id,
         "kind": found.kind,
         "name": found.name,
-        "subject": found.subject,
+        **_subject_fields(found),
         "project": found.project,
         "created_by": found.created_by,
         "created_at": found.created_at,
@@ -194,7 +225,7 @@ def summary_line(summary: ConversationSummary, widths: tuple[int, int]) -> str:
     last = summary.last
     if last is None:
         return head.rstrip()
-    preview = shortened(last.message.body, PREVIEW_LIMIT)
+    preview = _preview(last.message)
     return f"{head}  {last.message.created_at} {last.message.sender}: {preview}"
 
 
@@ -229,5 +260,39 @@ def watch_snapshot_line(store: Path, found: Snapshot) -> str:
 
 def watch_message_line(item: Sequenced) -> str:
     message = item.message
+    head = f"#{item.seq}  {message.conversation_id}  {message.sender}"
+    if message.flagged:
+        return f"{head}  {message.id}  {SCREENING_WARNING}"
     first = visible(message.body).split("\n")[0]
-    return f"#{item.seq}  {message.conversation_id}  {message.sender}: {first}"
+    return f"{head}: {first}"
+
+
+def audit_json(event: AuditEvent) -> dict[str, object]:
+    outcome = event.outcome
+    return {
+        "attempt_id": event.attempt_id,
+        "message_id": event.attempt_id if outcome.action == "flag" else None,
+        "conversation_id": event.conversation_id,
+        "sender": event.sender,
+        "recipients": list(event.recipients),
+        "created_at": event.created_at,
+        "action": outcome.action,
+        "model": outcome.model,
+        "score": outcome.score,
+        "category": outcome.category,
+        "error_code": outcome.error_code,
+    }
+
+
+def audit_line(event: AuditEvent) -> str:
+    data = audit_json(event)
+    details = "".join(
+        f"  {name}={data[name]}"
+        for name in ("model", "score", "category", "error_code")
+        if data[name] is not None
+    )
+    recipients = f" [{', '.join(event.recipients)}]" if event.recipients else ""
+    return (
+        f"{event.created_at}  {event.outcome.action}  {event.attempt_id}"
+        f"  {event.sender} -> {event.conversation_id}{recipients}{details}"
+    )

@@ -6,6 +6,8 @@ public enum ReplyQuote: Equatable, Sendable {
 }
 
 public enum Formatting {
+    public static let screeningWarning = "Message flagged by screening"
+
     public static func relativeTime(_ date: Date, now: Date, calendar: Calendar) -> String {
         if calendar.isDate(date, inSameDayAs: now) {
             return date.formatted(style(date: .omitted, time: .shortened, calendar: calendar))
@@ -20,6 +22,7 @@ public enum Formatting {
     public static func replyQuote(for message: ChatMessage, in thread: [ChatMessage]) -> ReplyQuote? {
         guard let parentId = message.parentId else { return nil }
         guard let parent = thread.first(where: { $0.id == parentId }) else { return .unloaded(parentId: parentId) }
+        if parent.flagged == true { return .parent(sender: parent.sender, line: screeningWarning) }
         let line = parent.body.split(whereSeparator: \.isNewline).first.map(String.init) ?? ""
         return .parent(sender: parent.sender, line: line)
     }

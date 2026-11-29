@@ -56,6 +56,8 @@ callboard receipts <message-id> [--json]
 callboard attachment get <attachment-id> [--out PATH] [--json]   # print the stored path, or copy it
 callboard doctor [--reping] [--prune] [--json]    # check the store, data directory, bellhop, routes and config
 callboard log [TEXT...] [-n N] [--errors] [--json] # what callboard did lately, from its trace file
+callboard security setup --mode MODE --model MODEL --helper PATH --consent  # decisions or llm
+callboard admin audit [--limit N] [--json]        # flags, rejections and checker errors
 callboard --version
 ```
 
@@ -73,6 +75,14 @@ See [Prune inactive agents](docs/user/getting-started.md#prune-inactive-agents).
 `callboard admin conversations` and `callboard admin history <conversation-id>` read every
 conversation in the store, whoever its members are, and mark nothing read.
 `callboard admin watch` streams new messages as they arrive. See [Admin](docs/user/admin.md).
+
+## Message screening
+
+Callboard can check every new DM, group message, mail and mail reply through Camlock before
+delivery. You choose the model and two score thresholds. A flag delivers a warning and keeps
+the message unread. A rejection blocks delivery and leaves an audit record. Screening requires
+opt-in because message text and attachment names go to OpenRouter and the model provider.
+See the [setup and threshold guide](docs/user/security.md).
 
 ## The app
 

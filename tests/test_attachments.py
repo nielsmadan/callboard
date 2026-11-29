@@ -249,6 +249,35 @@ def _age(seconds: int) -> None:
         os.utime(entry, (then, then))
 
 
+@pytest.fixture
+def refuses_message_insert() -> None:
+    with closing(sqlite3.connect(store_path(os.environ))) as conn, conn:
+        conn.execute(
+            "CREATE TRIGGER refuse_insert BEFORE INSERT ON messages WHEN NEW.body = 'lost'"
+            " BEGIN SELECT RAISE(ABORT, 'message insert failed'); END"
+        )
+
+
+def test_an_invalid_parent_is_refused_before_copying_an_attachment(
+    cb: Callboard,
+    files: dict[str, Path],
+) -> None:
+    result = cb(
+        "--as",
+        "enki",
+        "dm",
+        "nanna",
+        "lost",
+        "--reply-to",
+        "cb_0000000000ff",
+        "--attach",
+        str(files["blob.bin"]),
+    )
+    assert result == (3, "", "callboard: --reply-to: no message cb_0000000000ff\n")
+    assert _blobs() == []
+
+
+@pytest.mark.usefixtures("refuses_message_insert")
 def test_a_failed_insert_leaves_a_blob_that_prune_removes(
     cb: Callboard, files: dict[str, Path], bellhop: FakeBellhop
 ) -> None:
@@ -260,12 +289,10 @@ def test_a_failed_insert_leaves_a_blob_that_prune_removes(
         "dm",
         "nanna",
         "lost",
-        "--reply-to",
-        "cb_0000000000ff",
         "--attach",
         str(files["blob.bin"]),
     )
-    assert failed == (3, "", "callboard: --reply-to: no message cb_0000000000ff\n")
+    assert failed == (1, "", "callboard: store error: message insert failed\n")
     orphan = hashlib.sha256(BINARY).hexdigest()
     assert _blobs() == sorted([hashlib.sha256(PNG).hexdigest(), orphan])
     assert rows("SELECT count(*) FROM messages") == [(1,)]
@@ -370,16 +397,13 @@ def test_out_into_a_directory_is_refused_clearly(
     )
 
 
+@pytest.mark.usefixtures("refuses_message_insert")
 def test_reusing_a_blob_refreshes_it_so_prune_keeps_it(
     cb: Callboard, files: dict[str, Path]
 ) -> None:
     png = str(files["pixel.png"])
-    assert (
-        cb(
-            "--as", "enki", "dm", "nanna", "x", "--reply-to", "cb_0000000000ff", "--attach", png
-        ).code
-        == 3
-    )
+    failed = cb("--as", "enki", "dm", "nanna", "lost", "--attach", png, "--json")
+    assert (failed.code, failed.json()["error"]["code"]) == (1, "store_unavailable")
     stored = attachments_dir(os.environ) / hashlib.sha256(PNG).hexdigest()
     os.utime(stored, (1_000_000_000, 1_000_000_000))
     assert cb("--as", "enki", "dm", "nanna", "kept", "--attach", png).code == 0

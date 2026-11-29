@@ -7,6 +7,7 @@ User guides:
   files and configuration.
 - [Chat](user/chat.md): direct messages, groups, reading, receipts, attachments, pings.
 - [Mail](user/mail.md): threads with a subject, to and cc.
+- [Message screening](user/security.md) covers setup, thresholds and checker failures.
 - [JSON output](user/json.md): the `--json` contract, exit codes and error codes.
 - [Admin](user/admin.md): `admin conversations`, `admin history` and `admin watch`, which
   read every conversation and mark nothing read.
@@ -30,8 +31,10 @@ For builders:
   times bellhop calls and the `--confirm` wait.
 - [0003 — The app observes through `callboard admin`](decisions/0003-observer-app.md): why the
   app reads JSON from the CLI and keeps its own view marks.
+- [Screening at admission](decisions/0004-message-screening.md) describes the local policy and storage boundary.
 - [Loadout snippets](handoff/loadout-snippets.md): installing the skill and allowing the commands
   through loadout; proposed, not applied.
 - [Live smoke](tests/smoke.md): the end-to-end run against real agents, and its record.
+- [Screening benchmark](tests/admission.md) compares three models on synthetic messages.
 - [bellhop fixtures](../tests/contract/SOURCE.md): bellhop's golden JSON that the tests replay,
   and the few cases derived from it.

@@ -3,6 +3,8 @@ from dataclasses import dataclass, field
 from typing import Literal, Protocol
 
 ADMIN_BODY_LIMIT = 65_536
+SCREENING_WARNING = "warning: message flagged by screening"
+SCREENING_SUBJECT_WARNING = "warning: mail subject flagged by screening"
 
 type ParticipantKind = Literal["agent", "human"]
 type ConversationKind = Literal["dm", "group", "mail", "topic"]
@@ -60,6 +62,7 @@ class Conversation:
     project: str | None
     created_by: str
     created_at: str
+    subject_flagged: bool = False
 
 
 @dataclass(frozen=True)
@@ -77,6 +80,26 @@ class Message:
     body: str
     parent_id: str | None
     created_at: str
+    flagged: bool = False
+
+
+@dataclass(frozen=True)
+class AuditOutcome:
+    action: Literal["flag", "reject", "error"]
+    model: str | None = None
+    score: float | None = None
+    category: str | None = None
+    error_code: str | None = None
+
+
+@dataclass(frozen=True)
+class AuditEvent:
+    attempt_id: str
+    conversation_id: str
+    sender: str
+    recipients: tuple[str, ...]
+    created_at: str
+    outcome: AuditOutcome
 
 
 @dataclass(frozen=True)
@@ -96,6 +119,7 @@ class InboxEntry:
     unread: int
     mentions: int
     sender: str
+    flagged_unread: int = 0
 
 
 @dataclass(frozen=True)

@@ -11,7 +11,7 @@ struct ConversationRowView: View {
                 Text(verbatim: row.title)
                     .fontWeight(row.newCount > 0 ? .bold : .regular)
                     .lineLimit(1)
-                if mode == .recent, let preview = previewLine {
+                if mode == .recent || row.flagged, let preview = previewLine {
                     Text(verbatim: preview)
                         .font(.callout)
                         .foregroundStyle(.secondary)

@@ -55,4 +55,24 @@ struct ListArrangementTests {
     @Test func otherKindsAreTitledBySubjectOrId() {
         #expect(ListArrangement.title(of: conversations[5]) == "mail:7")
     }
+
+    @Test func flaggedMessagesHaveASafePreviewInEveryMode() {
+        var conversation = Make.conversation("group:ops", name: "ops", seqs: [1], preview: "private first line")
+        var last = conversation["last"] as? JSONObject
+        last?["flagged"] = true
+        conversation["last"] = last
+        for mode in ListMode.allCases {
+            let rows = ListArrangement.sections([Make.summary(conversation)], newCounts: [:], mode: mode)
+                .flatMap(\.rows)
+            #expect(rows.map(\.flagged) == [true])
+            #expect(rows.map(\.preview) == [Formatting.screeningWarning])
+        }
+    }
+
+    @Test func flaggedMailTitlesShowAWarning() {
+        var conversation = Make.conversation("mail:7")
+        conversation["subject"] = "private subject"
+        conversation["subject_flagged"] = true
+        #expect(ListArrangement.title(of: Make.summary(conversation)) == "Mail subject flagged by screening")
+    }
 }

@@ -57,7 +57,7 @@ def check_data_dir(path: Path, uid: int) -> Check:
     return Check("data_dir", "ok", str(path))
 
 
-def check_store(path: Path) -> tuple[Check, list[Participant]]:
+def check_store(path: Path, *, upgrade: bool = False) -> tuple[Check, list[Participant]]:
     try:
         path.stat()
     except ABSENT:
@@ -69,6 +69,12 @@ def check_store(path: Path) -> tuple[Check, list[Participant]]:
         with closing(connect_readonly(path)) as conn:
             version = schema_version(conn)
             members = participants(conn) if version == current else []
+        if upgrade and 0 < version < current:
+            with closing(open_store(path)) as conn:
+                version = schema_version(conn)
+                members = participants(conn)
+    except CallboardError as error:
+        return Check("store", "fail", str(error)), []
     except sqlite3.Error as error:
         return Check("store", "fail", f"cannot read {path}: {error}"), []
     if version > current:
@@ -163,7 +169,7 @@ def doctor(args: argparse.Namespace, runtime: Runtime) -> int:
     env = runtime.env
     config, config_check = check_config(config_path(env))
     bell = caller_for(config.ping_command, env, runtime.deadline)
-    store_check, members = check_store(store_path(env))
+    store_check, members = check_store(store_path(env), upgrade=args.reping)
     bellhop_check = check_bellhop(bell)
     routes_check, unresolved = check_routes(members, lambda: live_routes(bell))
     checks = [

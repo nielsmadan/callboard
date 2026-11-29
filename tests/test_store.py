@@ -35,6 +35,7 @@ TABLES = [
     "meta",
     "participants",
     "receipts",
+    "screening_audit",
 ]
 
 
@@ -91,8 +92,9 @@ def test_a_later_migration_is_applied_forward_once(tmp_path: Path) -> None:
 
 def test_a_newer_schema_is_refused(tmp_path: Path) -> None:
     path = tmp_path / "callboard.sqlite"
+    newer = len(MIGRATIONS) + 1
     conn = open_store(path)
-    conn.execute("UPDATE meta SET value = '7' WHERE key = 'schema_version'")
+    conn.execute("UPDATE meta SET value = ? WHERE key = 'schema_version'", (newer,))
     conn.close()
     with pytest.raises(CallboardError) as caught:
         open_store(path)
@@ -100,7 +102,7 @@ def test_a_newer_schema_is_refused(tmp_path: Path) -> None:
         "schema_too_new",
         1,
         (
-            f"store schema version 7 is newer than this callboard supports ({len(MIGRATIONS)});"
+            f"store schema version {newer} is newer than this callboard supports ({len(MIGRATIONS)});"
             " upgrade callboard"
         ),
     )

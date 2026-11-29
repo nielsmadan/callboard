@@ -119,7 +119,12 @@ def parsed(line: str) -> dict[str, object] | None:
 
 
 def failed(event: Mapping[str, object]) -> bool:
-    return bool(event.get("error") or event.get("warnings") or event.get("exit") not in (None, 0))
+    return bool(
+        event.get("error")
+        or event.get("warnings")
+        or event.get("warning_count")
+        or event.get("exit") not in (None, 0)
+    )
 
 
 def read_events(

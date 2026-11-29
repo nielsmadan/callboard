@@ -20,6 +20,8 @@ sent cb_bceb9f8770c7 to mail:3d00fc950c05
   to 80 characters.
 - `--urgent` rings at `idle` instead, like a direct message. A short urgent mail arrives in full.
 - `--attach PATH` works as in [chat](chat.md#attachments).
+- With screening enabled, replies are checked with the thread subject. A flagged delivery
+  rings with a warning and message ID, including urgent mail. [Message screening](security.md)
 
 The texts callboard handed to bellhop for these two:
 
@@ -45,8 +47,10 @@ sent cb_23a151907e75 to mail:7967eeeda9cd
 ```
 
 `inbox` lists mail under its own heading, with the sender of the newest unread message and the
-subject. `mail reply` takes any message id in the thread. A thread with zero active recipients
-for a reply gives exit 1 (`no_active_recipients`).
+subject. When screening flags a delivery, the thread's subject is hidden in notification and
+inbox previews. Members can see the original subject after a warning with `callboard read <ref>`
+or `callboard history <ref>`. `mail reply` takes any message id in the thread.
+A thread with zero active recipients for a reply gives exit 1 (`no_active_recipients`).
 
 ## Back in enki's session
 

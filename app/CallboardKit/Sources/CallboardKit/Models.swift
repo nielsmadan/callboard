@@ -19,6 +19,7 @@ public struct LastMessage: Decodable, Sendable, Equatable {
     public let sender: String
     public let createdAt: Date
     public let preview: String
+    public let flagged: Bool?
 }
 
 public struct ConversationSummary: Decodable, Sendable, Equatable, Identifiable {
@@ -26,6 +27,7 @@ public struct ConversationSummary: Decodable, Sendable, Equatable, Identifiable 
     public let kind: ConversationKind
     public let name: String?
     public let subject: String?
+    public let subjectFlagged: Bool?
     public let project: String?
     public let createdBy: String
     public let createdAt: Date
@@ -49,6 +51,7 @@ public struct ChatMessage: Decodable, Sendable, Equatable, Identifiable {
     public let conversationId: String
     public let sender: String
     public let body: String
+    public let flagged: Bool?
     public let bodyTruncated: Bool
     public let parentId: String?
     public let createdAt: Date

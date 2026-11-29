@@ -96,6 +96,7 @@ packages = ["src/callboard"]
 [tool.hatch.build.targets.sdist]
 include = [
     "src/callboard",
+    "helpers/camlock",
     "skills",
     "docs",
     "tests",

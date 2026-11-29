@@ -9,9 +9,10 @@ from callboard.cli.chat import dm, group, mail
 from callboard.cli.commands import join, prune, who
 from callboard.cli.doctor import doctor
 from callboard.cli.log import log
-from callboard.cli.parsing import json_requested, parse
+from callboard.cli.parsing import TEXT_COMMANDS, json_requested, parse, text_operation
 from callboard.cli.presentation import report_error
 from callboard.cli.reading import attachment, history, inbox, read, receipts
+from callboard.cli.security import security
 from callboard.errors import CallboardError
 from callboard.models import Runtime
 from callboard.trace import working_directory
@@ -32,11 +33,12 @@ COMMANDS: Mapping[str, Command] = {
     "prune": prune,
     "read": read,
     "receipts": receipts,
+    "security": security,
     "who": who,
 }
 
 
-UNTRACED = frozenset({"log"})
+UNTRACED = frozenset({("log",)})
 
 
 def installed_version() -> str:
@@ -46,44 +48,56 @@ def installed_version() -> str:
         return "0+unknown"
 
 
-def _run(argv: Sequence[str], runtime: Runtime) -> tuple[str | None, int | CallboardError]:
-    command: str | None = None
+def _run(argv: Sequence[str], runtime: Runtime) -> tuple[tuple[str, ...], int | CallboardError]:
+    command: tuple[str, ...] = ()
     try:
         args = parse(argv)
-        command = args.command
+        name = args.command
+        if name is not None:
+            action = getattr(args, "action", None)
+            command = (name,) if action is None else (name, action)
         if args.version:
             print(f"callboard {installed_version()}")
             return command, 0
-        if command is None:
+        if name is None:
             raise CallboardError("missing command; see callboard --help", code="usage")
-        return command, COMMANDS[command](args, runtime)
+        return command, COMMANDS[name](args, runtime)
     except sqlite3.Error as error:
         return command, CallboardError(f"store error: {error}", code="store_unavailable")
     except CallboardError as error:
-        return command, error
+        return command or text_operation(argv) or (), error
 
 
 def command_fields(
-    argv: Sequence[str], env: Mapping[str, str], outcome: int | CallboardError, seconds: float
+    command: tuple[str, ...],
+    argv: Sequence[str],
+    env: Mapping[str, str],
+    outcome: int | CallboardError,
+    seconds: float,
 ) -> dict[str, object]:
     failure = outcome if isinstance(outcome, CallboardError) else None
+    result = {
+        "exit": failure.exit_code if failure else outcome,
+        "code": failure.code if failure else None,
+        "ms": round(seconds * 1000),
+    }
+    if command in TEXT_COMMANDS or (not command and failure is not None):
+        return {"argv": list(command) or None, **result}
     return {
         "argv": list(argv),
         "cwd": working_directory(),
         "as": env.get("CALLBOARD_AS") or None,
-        "exit": failure.exit_code if failure else outcome,
-        "code": failure.code if failure else None,
         "error": str(failure) if failure else None,
-        "ms": round(seconds * 1000),
+        **result,
     }
 
 
 def run(argv: Sequence[str], runtime: Runtime) -> int:
     started = time.monotonic()
     command, outcome = _run(argv, runtime)
-    preview = command == "prune" and "--dry-run" in argv
+    preview = command == ("prune",) and "--dry-run" in argv
     if argv and command not in UNTRACED and not preview:
-        fields = command_fields(argv, runtime.env, outcome, time.monotonic() - started)
+        fields = command_fields(command, argv, runtime.env, outcome, time.monotonic() - started)
         runtime.trace("command", **fields)
     if isinstance(outcome, CallboardError):
         report_error(outcome, json_mode=json_requested(argv))

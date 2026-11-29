@@ -32,7 +32,7 @@ def insert_receipts(
                 recipient,
                 ping,
                 None if ping == "none" else "pending",
-                int(is_inline(ping, message.body, attached=attached)),
+                int(not message.flagged and is_inline(ping, message.body, attached=attached)),
             )
             for recipient, ping in sorted(pings.items())
         ],
@@ -71,6 +71,7 @@ def inbox(conn: sqlite3.Connection, recipient: str) -> list[InboxEntry]:
     rows = conn.execute(
         """SELECT c.*, count(*) AS unread,
   sum(EXISTS (SELECT 1 FROM mentions x WHERE x.message_id = m.id AND x.handle = :me)) AS mentioned,
+  sum(m.flagged) AS flagged_unread,
   max(m.seq) AS latest,
   m.sender AS latest_sender
 FROM receipts r
@@ -83,6 +84,12 @@ ORDER BY mentioned > 0 DESC, latest DESC""",
         {"me": recipient},
     )
     return [
-        InboxEntry(conversation_of(row), row["unread"], row["mentioned"], row["latest_sender"])
+        InboxEntry(
+            conversation_of(row),
+            row["unread"],
+            row["mentioned"],
+            row["latest_sender"],
+            row["flagged_unread"],
+        )
         for row in rows
     ]

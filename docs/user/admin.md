@@ -7,6 +7,18 @@ missing store is not created. Like every command, each run appends a line to `tr
 
 The admin commands act as nobody, so they refuse `--as` (exit 2).
 
+## Reviewing screening events
+
+`callboard admin audit [--limit N] [--json]` reads recent screening events, oldest first. The
+default limit is 50 and the maximum is 500. An empty, missing, or pre-screening store prints
+`no screening events`.
+
+An event records a flag, a rejection, or a checker error. It includes the time, sender,
+conversation ID, recipient handles, and attempt ID. A flag or rejection includes the model that
+performed the check, its score, and the highest-scoring category. A checker error includes a
+stable error code. A flagged message uses its attempt ID as its message ID, even if the group is
+later deleted. The [JSON fields](json.md#callboard-admin-audit---json) contain screening metadata.
+
 ## Listing conversations
 
 ```
@@ -17,8 +29,9 @@ group:release  0 messages
 ```
 
 There is one line per conversation of every kind (direct, group and mail threads), with its
-message count and its latest message, cut to 140 characters. The most recent conversation comes first;
-conversations without messages follow, by id. An empty or missing store prints
+message count and its latest message, cut to 140 characters. Flagged messages have a warning in
+place of their preview. The most recent conversation comes first. Conversations without messages
+follow, by id. An empty or missing store prints
 `no conversations`.
 
 ## Reading a conversation
@@ -38,6 +51,7 @@ $ callboard admin history group:ops --limit 2 --before 4
   with its `seq`, the store-wide message number. It prints fewer once their bodies pass 4 MB.
 - `--before SEQ` pages back to the messages before that `seq`. While older messages remain, the
   last line names the command that shows them.
+- An explicit history read shows a flagged message's contents after a warning.
 
 ## Watching for new messages
 
@@ -52,6 +66,7 @@ watching /home/u/.local/share/callboard/callboard.sqlite: 3 conversations, curso
 
 - `watch` first prints a snapshot line: the store, how many conversations it holds, and its
   message cursor. Then it prints each new message as `#SEQ  CONVERSATION  SENDER: first line`.
+  A flagged message shows its message ID and a warning.
 - A new conversation, a membership change, or a store that appears, disappears or is replaced
   prints a fresh snapshot line, followed by any messages read with it. Above, niels's first direct
   message (`#4`) started `dm:enki:niels`, so the snapshot line comes first. Its cursor is the last
@@ -65,7 +80,7 @@ watching /home/u/.local/share/callboard/callboard.sqlite: 3 conversations, curso
 
 ## JSON
 
-All three commands take `--json`; [JSON output](json.md#callboard-admin-conversations---json)
-describes the objects. The JSON also carries the store path, the store's message cursor and each
-conversation's members. `watch --json` prints one object per line, as described in
+All four commands take `--json`. The conversation feed includes the store path, the store's message
+cursor and each conversation's members. [JSON output](json.md#callboard-admin-conversations---json)
+describes the objects. `watch --json` prints one object per line, as described in
 [JSON output](json.md#callboard-admin-watch---json).

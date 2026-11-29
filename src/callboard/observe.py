@@ -8,6 +8,8 @@ from callboard.conversations import conversation, conversation_of
 from callboard.messages import message_of
 from callboard.models import (
     ADMIN_BODY_LIMIT,
+    AuditEvent,
+    AuditOutcome,
     Batch,
     Conversation,
     ConversationSummary,
@@ -15,10 +17,34 @@ from callboard.models import (
     Sequenced,
     Snapshot,
 )
-from callboard.store import read_transaction
+from callboard.store import has_screening_audit, read_transaction
 
 MAX_BATCH = 200
 MAX_BODY_BYTES = 4_000_000
+
+
+def audit(conn: sqlite3.Connection, limit: int) -> list[AuditEvent]:
+    with read_transaction(conn):
+        if not has_screening_audit(conn):
+            return []
+        rows = conn.execute(
+            "SELECT * FROM (SELECT * FROM screening_audit ORDER BY created_at DESC, seq DESC"
+            " LIMIT ?) ORDER BY created_at, seq",
+            (limit,),
+        )
+        return [
+            AuditEvent(
+                row["attempt_id"],
+                row["conversation_id"],
+                row["sender"],
+                tuple(json.loads(row["recipients"])),
+                row["created_at"],
+                AuditOutcome(
+                    row["action"], row["model"], row["score"], row["category"], row["error_code"]
+                ),
+            )
+            for row in rows
+        ]
 
 
 def _cursor(conn: sqlite3.Connection) -> int:

@@ -14,6 +14,8 @@ from callboard.cli.presentation import emit
 from callboard.cli.rendering import (
     admin_messages_json,
     admin_messages_lines,
+    audit_json,
+    audit_line,
     summary_json,
     summary_lines,
     watch_message_line,
@@ -22,6 +24,7 @@ from callboard.cli.rendering import (
 from callboard.errors import CallboardError
 from callboard.jsonout import ok_payload, render
 from callboard.models import Batch, Page, Runtime, Snapshot
+from callboard.observe import audit as audit_of
 from callboard.observe import batch, page, snapshot, snapshot_with_fingerprint
 from callboard.paths import attachments_dir, store_path
 from callboard.store import open_readonly
@@ -33,6 +36,21 @@ def _snapshot_fields(path: Path, found: Snapshot) -> dict[str, object]:
         "cursor": found.cursor,
         "conversations": [summary_json(summary) for summary in found.conversations],
     }
+
+
+def audit(args: argparse.Namespace, runtime: Runtime) -> int:
+    path = store_path(runtime.env)
+    conn = open_readonly(path)
+    events = []
+    if conn is not None:
+        with closing(conn):
+            events = audit_of(conn, args.limit)
+    emit(
+        ok_payload({"store": str(path), "events": [audit_json(event) for event in events]}),
+        [audit_line(event) for event in events] or ["no screening events"],
+        json_mode=args.json,
+    )
+    return 0
 
 
 def conversations(args: argparse.Namespace, runtime: Runtime) -> int:
@@ -294,6 +312,7 @@ def watch(args: argparse.Namespace, runtime: Runtime) -> int:
 
 
 ACTIONS: Mapping[str, Callable[[argparse.Namespace, Runtime], int]] = {
+    "audit": audit,
     "conversations": conversations,
     "history": history,
     "watch": watch,

@@ -10,6 +10,7 @@ import pytest
 
 from callboard.cli.dispatch import run
 from callboard.models import Runtime
+from callboard.security import ScreenResult
 from callboard.trace import read_events, rotate, trace_path, tracer
 from helpers import CLOCK, Callboard, FakeBellhop, Result, seed
 
@@ -104,7 +105,9 @@ def test_prune_preview_does_not_write_a_trace(traced: Callboard) -> None:
     assert events(traced, "command") == []
 
 
-def test_a_command_leaves_its_arguments_and_its_result(traced: Callboard) -> None:
+def test_only_non_message_commands_leave_their_arguments_and_error_details(
+    traced: Callboard,
+) -> None:
     seed(("enki", "enki"))
 
     traced("--as", "enki", "who", "--json")
@@ -112,8 +115,70 @@ def test_a_command_leaves_its_arguments_and_its_result(traced: Callboard) -> Non
 
     ok, refused = events(traced, "command")
     assert (ok["argv"], ok["exit"]) == (["--as", "enki", "who", "--json"], 0)
-    assert (refused["exit"], refused["code"]) == (3, "unknown_handle")
-    assert "nobody" in refused["error"]
+    assert (refused["argv"], refused["exit"], refused["code"]) == (["dm"], 3, "unknown_handle")
+
+
+def test_rejected_and_invalid_sends_trace_only_operation_and_result(
+    traced: Callboard,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seed(("enki", None), ("nanna", None))
+    marker = "SyntheticTraceMarker"
+    result = ScreenResult("reject", "test/actual-model", 0.95, "instruction_subversion")
+    monkeypatch.setattr("callboard.cli.context.screen", lambda *_args: result)
+    assert (
+        traced(
+            "--as",
+            "enki",
+            "mail",
+            "send",
+            "--to",
+            "nanna",
+            "--subject",
+            marker,
+            "--attach",
+            f"/private/{marker}.txt",
+            "--json",
+            stdin=f"{marker} stdin",
+        ).json()["error"]["code"]
+        == "screening_rejected"
+    )
+    assert traced("--as", "enki", "dm", "nanna", "--reply-to", marker, marker).code == 3
+    assert traced("dm", "nanna", "--bogus", marker).code == 2
+    assert traced(marker, f"{marker} payload").code == 2
+
+    assert marker not in trace_path(os.environ).read_text()
+    rejected, invalid, malformed, unknown = events(traced, "command")
+    assert [
+        (event["argv"], event["exit"], event["code"]) for event in (rejected, invalid, malformed)
+    ] == [
+        (["mail", "send"], 1, "screening_rejected"),
+        (["dm"], 3, "message_not_found"),
+        (["dm"], 2, "usage"),
+    ]
+    assert set(unknown) == {"at", "pid", "event", "exit", "code", "ms"}
+
+
+def test_sent_trace_records_warning_count_without_bellhop_warning_text(
+    traced: Callboard,
+    ringing: FakeBellhop,
+) -> None:
+    seed(("enki", "enki"), ("nanna", "sess-nanna"))
+    marker = "SyntheticEchoedMessage"
+    ringing.behave(
+        raw=json.dumps(
+            {
+                "schema_version": 1,
+                "status": "ok",
+                "warnings": [marker],
+                "message": {"id": "bh_000000000001", "state": "pending"},
+            }
+        )
+    )
+    assert traced("--as", "enki", "dm", "nanna", marker).code == 0
+    [event] = traced("log", "--errors", "--json").json()["events"]
+    assert (event["event"], event["warning_count"]) == ("sent", 1)
+    assert marker not in trace_path(os.environ).read_text()
 
 
 def test_errors_keeps_only_what_went_wrong(traced: Callboard) -> None:

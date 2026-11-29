@@ -1,17 +1,38 @@
 import argparse
 import sqlite3
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from contextlib import closing, contextmanager
+from dataclasses import dataclass
 
-from callboard.attachments import copy_attachments
+from callboard.attachments import checked_paths, copy_attachments
 from callboard.bellhop_client import Caller, caller_for
 from callboard.config import Config, load_config
 from callboard.errors import CallboardError
 from callboard.identity import resolve_caller
-from callboard.models import Attachment, Participant, Runtime
+from callboard.models import Attachment, AuditOutcome, Message, Participant, Runtime
 from callboard.paths import attachments_dir, config_path, store_path
 from callboard.ping import ring_messages
-from callboard.store import open_store, record_agent_activity
+from callboard.security import ScreenResult, screen
+from callboard.store import insert_audit, open_store, record_agent_activity, write
+
+
+@dataclass(frozen=True)
+class Destination:
+    recipients: Sequence[str]
+    subject: str | None = None
+
+
+@dataclass(frozen=True)
+class Admitted:
+    screening: ScreenResult
+    files: Sequence[Attachment]
+
+    @property
+    def flag(self) -> AuditOutcome | None:
+        result = self.screening
+        if result.action == "flag":
+            return AuditOutcome("flag", result.model, result.score, result.category)
+        return None
 
 
 def active_caller(
@@ -52,6 +73,45 @@ def attach(sources: list[str], runtime: Runtime, config: Config) -> list[Attachm
     return copy_attachments(
         sources, attachments_dir(runtime.env), config.max_attachment_bytes, runtime.token
     )
+
+
+def admit(
+    conn: sqlite3.Connection,
+    draft: Message,
+    destination: Destination,
+    sources: list[str],
+    config: Config,
+    runtime: Runtime,
+) -> Admitted:
+    filenames = (
+        tuple(path.name for path in checked_paths(sources, config.max_attachment_bytes))
+        if config.security.enabled
+        else ()
+    )
+    try:
+        result = screen(config, destination.subject, draft.body, filenames, runtime.env)
+    except CallboardError as error:
+        with write(conn):
+            insert_audit(
+                conn, draft, destination.recipients, AuditOutcome("error", error_code=error.code)
+            )
+        raise CallboardError(
+            str(error), code=error.code, extra={**error.extra, "attempt_id": draft.id}
+        ) from error
+    if result.action == "reject":
+        with write(conn):
+            insert_audit(
+                conn,
+                draft,
+                destination.recipients,
+                AuditOutcome("reject", result.model, result.score, result.category),
+            )
+        raise CallboardError(
+            f"{draft.id}: message rejected by screening",
+            code="screening_rejected",
+            extra={"attempt_id": draft.id},
+        )
+    return Admitted(result, attach(sources, runtime, config))
 
 
 def bellhop(runtime: Runtime, config: Config) -> Caller:
