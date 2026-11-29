@@ -16,6 +16,7 @@ from callboard.cli.rendering import (
     admin_messages_lines,
     audit_json,
     audit_line,
+    message_update_json,
     summary_json,
     summary_lines,
     watch_message_line,
@@ -23,19 +24,29 @@ from callboard.cli.rendering import (
 )
 from callboard.errors import CallboardError
 from callboard.jsonout import ok_payload, render
-from callboard.models import Batch, Page, Runtime, Snapshot
+from callboard.models import ADMIN_STATUS_LIMIT, Batch, Page, Runtime, Snapshot, StatusBatch
 from callboard.observe import audit as audit_of
-from callboard.observe import batch, page, snapshot, snapshot_with_fingerprint
+from callboard.observe import (
+    batch,
+    message_statuses,
+    page,
+    snapshot,
+    snapshot_with_fingerprint,
+    status_changes,
+)
 from callboard.paths import attachments_dir, store_path
 from callboard.store import open_readonly
 
 
 def _snapshot_fields(path: Path, found: Snapshot) -> dict[str, object]:
-    return {
+    payload: dict[str, object] = {
         "store": str(path),
         "cursor": found.cursor,
         "conversations": [summary_json(summary) for summary in found.conversations],
     }
+    if found.status_cursor is not None:
+        payload["status_cursor"] = found.status_cursor
+    return payload
 
 
 def audit(args: argparse.Namespace, runtime: Runtime) -> int:
@@ -76,32 +87,56 @@ def _older(conversation_id: str, found: Page) -> list[str]:
     return [f"older messages: {command}"]
 
 
+def _missing_conversation(conversation_id: str) -> CallboardError:
+    return CallboardError(
+        f"no conversation {conversation_id}; callboard admin conversations lists them",
+        code="conversation_not_found",
+    )
+
+
 def history(args: argparse.Namespace, runtime: Runtime) -> int:
     path = store_path(runtime.env)
     conn = open_readonly(path)
     found = None
     if conn is not None:
         with closing(conn):
-            found = page(conn, args.conversation_id, before=args.before, limit=args.limit)
+            found = page(
+                conn,
+                args.conversation_id,
+                before=args.before,
+                limit=args.limit,
+                include_summary=args.json and not args.messages_only,
+            )
     if found is None:
-        raise CallboardError(
-            f"no conversation {args.conversation_id}; callboard admin conversations lists them",
-            code="conversation_not_found",
-        )
+        raise _missing_conversation(args.conversation_id)
     directory = attachments_dir(runtime.env)
-    payload = ok_payload(
-        {
-            "store": str(path),
-            "conversation": summary_json(found.summary),
-            "messages": admin_messages_json(found.messages, found.files, directory),
-            "more": found.more,
-        }
-    )
+    fields: dict[str, object] = {
+        "store": str(path),
+        "messages": admin_messages_json(found.messages, found.files, directory),
+        "more": found.more,
+    }
+    if found.summary is not None:
+        fields["conversation"] = summary_json(found.summary)
     empty = f"no messages in {args.conversation_id}"
     if args.before is not None:
         empty += f" before {args.before}"
     lines = admin_messages_lines(found.messages, found.files, directory) or [empty]
-    emit(payload, [*lines, *_older(args.conversation_id, found)], json_mode=args.json)
+    emit(ok_payload(fields), [*lines, *_older(args.conversation_id, found)], json_mode=args.json)
+    return 0
+
+
+def message_status(args: argparse.Namespace, runtime: Runtime) -> int:
+    if len(args.message_ids) > ADMIN_STATUS_LIMIT:
+        raise CallboardError(f"at most {ADMIN_STATUS_LIMIT} message ids", code="usage")
+    path = store_path(runtime.env)
+    conn = open_readonly(path)
+    updates = None
+    if conn is not None:
+        with closing(conn):
+            updates = message_statuses(conn, args.conversation_id, args.message_ids)
+    if updates is None:
+        raise _missing_conversation(args.conversation_id)
+    print(render(ok_payload({"updates": [message_update_json(item) for item in updates]})))
     return 0
 
 
@@ -123,9 +158,10 @@ class Seams:
 
 @dataclass(frozen=True)
 class Formats:
-    snapshot: Callable[[Snapshot], Sequence[str]]
+    snapshot: Callable[[Snapshot, Identity | None], Sequence[str]]
     batch: Callable[[Batch], Sequence[str]]
     snapshot_replaces_batch: bool = True
+    statuses: Callable[[int, StatusBatch], Sequence[str]] | None = None
 
 
 @dataclass
@@ -135,6 +171,8 @@ class _Feed:
     live: bool | None = None
     synced: bool = False
     cursor: int = 0
+    scanned: int = 0
+    status_cursor: int = 0
     fingerprint: str = ""
     data_version: int = -1
     stale: bool = True
@@ -158,9 +196,11 @@ def _show(lines: Sequence[str], seams: Seams) -> None:
 def _resync(feed: _Feed, conn: sqlite3.Connection, formats: Formats, seams: Seams) -> None:
     version = _data_version(conn)
     current, found = snapshot_with_fingerprint(conn)
-    _show(formats.snapshot(current), seams)
+    _show(formats.snapshot(current, feed.identity), seams)
     feed.live, feed.synced, feed.stale = True, True, True
     feed.cursor, feed.fingerprint, feed.data_version = current.cursor, found, version
+    feed.scanned = current.cursor
+    feed.status_cursor = current.status_cursor or 0
 
 
 def _reopen(feed: _Feed, path: Path, seams: Seams) -> None:
@@ -177,7 +217,7 @@ def _tick(feed: _Feed, path: Path, formats: Formats, seams: Seams) -> bool:
     conn = feed.conn
     if conn is None:
         if feed.live is not False:
-            _show(formats.snapshot(EMPTY), seams)
+            _show(formats.snapshot(EMPTY, None), seams)
             feed.live = False
         return False
     if not feed.synced:
@@ -186,18 +226,28 @@ def _tick(feed: _Feed, path: Path, formats: Formats, seams: Seams) -> bool:
     version = _data_version(conn)
     if not feed.stale and version == feed.data_version:
         return False
-    found, current = batch(conn, feed.cursor)
+    found, current = batch(conn, feed.scanned)
     if current != feed.fingerprint and formats.snapshot_replaces_batch:
         feed.synced = False
         _resync(feed, conn, formats, seams)
         return False
+    changed = (
+        status_changes(conn, feed.status_cursor, found) if formats.statuses is not None else None
+    )
     if current != feed.fingerprint:
-        _show(formats.snapshot(replace(snapshot(conn), cursor=found.cursor)), seams)
+        _show(formats.snapshot(replace(snapshot(conn), cursor=found.cursor), feed.identity), seams)
     if found.messages:
         _show(formats.batch(found), seams)
-    feed.cursor, feed.fingerprint = found.cursor, current
-    feed.data_version, feed.stale = version, found.full
-    return found.full
+        feed.cursor = found.cursor
+    full = found.full
+    if formats.statuses is not None and changed is not None:
+        if changed.updates:
+            _show(formats.statuses(feed.cursor, changed), seams)
+        feed.status_cursor = changed.revision
+        full = full or changed.full
+    feed.scanned, feed.fingerprint = found.scanned, current
+    feed.data_version, feed.stale = version, full
+    return full
 
 
 def _busy(error: BaseException) -> bool:
@@ -281,8 +331,10 @@ def open_watched(path: Path) -> sqlite3.Connection | None:
 
 
 def json_formats(path: Path, directory: Path) -> Formats:
-    def snapshot_lines(found: Snapshot) -> list[str]:
-        return [render(ok_payload({"event": "snapshot", **_snapshot_fields(path, found)}))]
+    def snapshot_lines(found: Snapshot, identity: Identity | None) -> list[str]:
+        fields = _snapshot_fields(path, found)
+        fields["store_identity"] = f"{identity[0]}:{identity[1]}" if identity is not None else None
+        return [render(ok_payload({"event": "snapshot", **fields}))]
 
     def batch_lines(found: Batch) -> list[str]:
         fields = {
@@ -293,12 +345,21 @@ def json_formats(path: Path, directory: Path) -> Formats:
         }
         return [render(ok_payload(fields))]
 
-    return Formats(snapshot_lines, batch_lines)
+    def status_lines(cursor: int, found: StatusBatch) -> list[str]:
+        fields = {
+            "event": "message_status",
+            "cursor": cursor,
+            "status_cursor": found.revision,
+            "updates": [message_update_json(item) for item in found.updates],
+        }
+        return [render(ok_payload(fields))]
+
+    return Formats(snapshot_lines, batch_lines, statuses=status_lines)
 
 
 def text_formats(path: Path) -> Formats:
     return Formats(
-        lambda found: [watch_snapshot_line(path, found)],
+        lambda found, _: [watch_snapshot_line(path, found)],
         lambda found: [watch_message_line(item) for item in found.messages],
         snapshot_replaces_batch=False,
     )
@@ -315,6 +376,7 @@ ACTIONS: Mapping[str, Callable[[argparse.Namespace, Runtime], int]] = {
     "audit": audit,
     "conversations": conversations,
     "history": history,
+    "message-status": message_status,
     "watch": watch,
 }
 

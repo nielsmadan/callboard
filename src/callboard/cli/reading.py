@@ -22,8 +22,8 @@ from callboard.cli.rendering import (
     messages_lines,
     receipt_json,
     receipt_lines,
+    submission_line,
 )
-from callboard.conversations import require_member
 from callboard.errors import CallboardError
 from callboard.jsonout import ok_payload
 from callboard.messages import history as history_of
@@ -123,10 +123,13 @@ def history(args: argparse.Namespace, runtime: Runtime) -> int:
     with as_caller(args, runtime, bell) as (conn, caller), read_transaction(conn):
         ref = parse_ref(args.ref, caller.handle)
         if isinstance(ref, ConversationRef):
-            conversation = require_member(conn, ref.conversation_id, caller.handle)
+            conversation_id, anchor = ref.conversation_id, None
         else:
-            conversation, _ = require_message(conn, ref.message_id, caller.handle)
-        items = history_of(conn, conversation.id, args.limit)
+            thread, found = require_message(conn, ref.message_id, caller.handle)
+            conversation_id, anchor = thread.id, found.id
+        conversation, items = history_of(
+            conn, conversation_id, args.limit, caller.handle, anchor=anchor
+        )
         files = attachments_of(conn, [item.id for item in items])
     return _show_messages(
         args, conversation, caller.handle, items, files, attachments_dir(runtime.env)
@@ -154,7 +157,8 @@ def receipts(args: argparse.Namespace, runtime: Runtime) -> int:
         },
         warnings,
     )
-    emit(payload, receipt_lines(items), json_mode=args.json)
+    submission = [submission_line(found.submission)] if found.submission is not None else []
+    emit(payload, [*submission, *receipt_lines(items)], json_mode=args.json)
     return 0
 
 

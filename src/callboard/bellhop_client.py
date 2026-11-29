@@ -26,6 +26,10 @@ class BellhopTimeout(CallboardError):
     pass
 
 
+class BellhopDeadlineExpired(CallboardError):
+    pass
+
+
 @dataclass(frozen=True)
 class Reply:
     exit_code: int
@@ -167,7 +171,7 @@ def call(
 ) -> Reply:
     remaining = caller.deadline - now()
     if remaining <= 0:
-        raise CallboardError(
+        raise BellhopDeadlineExpired(
             f"bellhop {arguments[0]}: no time left before the deadline", code="bellhop_failed"
         )
     limit = max(remaining, min(worst, caller.budget))

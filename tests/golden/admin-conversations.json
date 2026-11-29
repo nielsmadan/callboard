@@ -50,5 +50,6 @@
         "preview": "first line\\nsecond line"
       }
     }
-  ]
+  ],
+  "status_cursor": 0
 }

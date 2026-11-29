@@ -28,6 +28,7 @@ public struct ThreadState: Equatable, Sendable {
     }
 
     private static let pageSize = 50
+    private static let legacyStatusPageSize = 500
     private nonisolated static let stableAfter = Duration.seconds(30)
 
     public private(set) var store: String?
@@ -50,8 +51,15 @@ public struct ThreadState: Equatable, Sendable {
     @ObservationIgnored private let threadLimit: Int
     @ObservationIgnored private var generation = 0
     @ObservationIgnored private var pagingEpoch = 0
+    @ObservationIgnored private var loadingSelection = false
     @ObservationIgnored private var loadedLimit: Int
     @ObservationIgnored private var reload: Task<Void, Never>?
+    @ObservationIgnored private var reconcileOlder = false
+    @ObservationIgnored private var storeIdentity: String?
+    @ObservationIgnored private var statusCursor: Int64?
+    @ObservationIgnored private var snapshotStatusCursor: Int64?
+    @ObservationIgnored private var historyRequests = 0
+    @ObservationIgnored private var statusDuringHistory: [String: MessageStatusUpdate] = [:]
 
     public init(
         reader: any CallboardReading,
@@ -116,23 +124,36 @@ public struct ThreadState: Equatable, Sendable {
     }
 
     public func select(_ conversationId: String?) async {
+        reload?.cancel()
+        reconcileOlder = false
+        statusDuringHistory.removeAll()
         generation += 1
         let token = generation
         loadedLimit = threadLimit
         selectedId = conversationId
+        loadingSelection = conversationId != nil
         guard let conversationId else {
             thread = .empty
             return
         }
         thread = ThreadState(messages: [], more: false, loading: true, error: nil)
+        let epoch = pagingEpoch
+        let revision = snapshotStatusCursor
+        historyRequests += 1
+        defer { finishHistory() }
         do {
-            let page = try await reader.history(conversationId: conversationId, before: nil, limit: Self.pageSize)
-            guard token == generation else { return }
-            thread = Self.trimmed(Self.merging(page, into: thread), limit: loadedLimit)
+            let page = try await readPage(conversationId, before: nil)
+            guard token == generation, epoch == pagingEpoch else { return }
+            loadingSelection = false
+            thread = Self.trimmed(Self.merging(withCurrentStatus(page), into: thread), limit: loadedLimit)
             thread.loading = false
             if isViewing { markSelectedViewed() }
+            if revision != snapshotStatusCursor {
+                _ = try await refreshStatuses(page.messages.map(\.id), in: conversationId, token: token)
+            }
         } catch {
-            guard token == generation else { return }
+            guard token == generation, epoch == pagingEpoch else { return }
+            loadingSelection = false
             thread.loading = false
             thread.more = true
             thread.error = error.localizedDescription
@@ -143,15 +164,26 @@ public struct ThreadState: Equatable, Sendable {
         guard let selectedId, thread.more, !thread.loading, let first = thread.messages.first else { return }
         let token = generation
         let epoch = pagingEpoch
+        let revision = snapshotStatusCursor
         thread.loading = true
         thread.error = nil
+        historyRequests += 1
+        defer { finishHistory() }
         do {
-            let page = try await reader.history(conversationId: selectedId, before: first.seq, limit: Self.pageSize)
+            let page = try await readPage(selectedId, before: first.seq)
             guard token == generation, epoch == pagingEpoch else { return }
-            thread.messages = Self.union(page.messages, thread.messages)
+            thread.messages = Self.union(withCurrentStatus(page).messages, thread.messages)
             thread.more = page.more
             loadedLimit = max(loadedLimit, thread.messages.count)
             thread.loading = false
+            if revision != snapshotStatusCursor {
+                let ids = page.messages.map(\.id)
+                if try await !refreshStatuses(ids, in: selectedId, token: token) {
+                    let current = try await readPage(selectedId, before: first.seq)
+                    guard token == generation, epoch == pagingEpoch else { return }
+                    applyHistoryStatus(current, to: Set(ids))
+                }
+            }
         } catch {
             guard token == generation, epoch == pagingEpoch else { return }
             thread.loading = false
@@ -165,26 +197,46 @@ public struct ThreadState: Equatable, Sendable {
             apply(snapshot)
         case let .messages(batch):
             apply(batch)
+        case let .messageStatus(batch):
+            apply(batch)
         }
     }
 
     private func apply(_ snapshot: Snapshot) {
-        let storeChanged = store != snapshot.store
+        let previousSummary = conversations.first { $0.id == selectedId }
+        let previousStatus = statusCursor
+        let pathChanged = store != snapshot.store
+        let storeChanged = pathChanged || storeIdentity != snapshot.storeIdentity
+            || (snapshot.statusCursor ?? 0) < (previousStatus ?? 0)
+        let refreshOlder = snapshot.statusCursor != nil && (state != .live || previousStatus != snapshot.statusCursor)
         store = snapshot.store
+        storeIdentity = snapshot.storeIdentity
+        statusCursor = snapshot.statusCursor
+        snapshotStatusCursor = snapshot.statusCursor
         conversations = snapshot.conversations
         tracker.begin(store: snapshot.store, snapshot: snapshot.conversations)
         state = .live
         refreshCounts()
         guard let selectedId else { return }
-        guard conversations.contains(where: { $0.id == selectedId }) else {
+        guard let summary = conversations.first(where: { $0.id == selectedId }) else {
             clearSelection()
             return
         }
-        if storeChanged {
+        let historyShrank = previousSummary.map { summary.messages < $0.messages } ?? false
+        if storeChanged || historyShrank {
             generation += 1
+            loadingSelection = false
             thread = .empty
+            reconcileOlder = false
+            statusDuringHistory.removeAll()
+        } else if refreshOlder {
+            reconcileOlder = true
         }
-        if isViewing { markSelectedViewed() }
+        let countChanged = summary.firstSeq != previousSummary?.firstSeq || summary.messages != previousSummary?
+            .messages
+        if isViewing, pathChanged || countChanged {
+            markSelectedViewed()
+        }
         reload?.cancel()
         reload = Task { await reloadThread(selectedId) }
     }
@@ -193,7 +245,13 @@ public struct ThreadState: Equatable, Sendable {
         conversations = Self.upserting(batch.conversations, into: conversations)
         if let selectedId {
             let lastSeq = thread.messages.last?.seq ?? Int64.min
-            let appended = batch.messages.filter { $0.conversationId == selectedId && $0.seq > lastSeq }
+            let posted = batch.messages.filter { $0.conversationId == selectedId }
+            let appended = posted.filter { $0.seq > lastSeq }
+            let existing = Set(thread.messages.map(\.id))
+            let changed = posted.filter { $0.seq <= lastSeq && existing.contains($0.id) }
+            if !changed.isEmpty {
+                thread.messages = Self.union(thread.messages, changed)
+            }
             if !appended.isEmpty {
                 thread.messages += appended
                 if !thread.loading { thread = Self.trimmed(thread, limit: loadedLimit) }
@@ -203,18 +261,95 @@ public struct ThreadState: Equatable, Sendable {
         refreshCounts()
     }
 
+    private func apply(_ batch: MessageStatusBatch) {
+        statusCursor = max(statusCursor ?? 0, batch.statusCursor)
+        let updates = Dictionary(
+            batch.updates.lazy.filter { $0.conversationId == self.selectedId }.map { ($0.id, $0) },
+            uniquingKeysWith: { $1 }
+        )
+        guard !updates.isEmpty else { return }
+        if historyRequests > 0 {
+            statusDuringHistory.merge(updates) { $0.statusRevision > $1.statusRevision ? $0 : $1 }
+        }
+        thread.messages = thread.messages.map { $0.applying(updates[$0.id]) }
+    }
+
+    private func withCurrentStatus(_ page: MessagePage) -> MessagePage {
+        guard !statusDuringHistory.isEmpty else { return page }
+        return MessagePage(
+            messages: page.messages.map { $0.applying(statusDuringHistory[$0.id]) },
+            more: page.more
+        )
+    }
+
+    private func finishHistory() {
+        historyRequests -= 1
+        if historyRequests == 0 { statusDuringHistory.removeAll() }
+    }
+
+    private func readPage(_ conversationId: String, before: Int64?) async throws -> MessagePage {
+        try Task.checkCancellation()
+        return try await reader.messages(conversationId: conversationId, before: before, limit: Self.pageSize)
+    }
+
+    private func refreshStatuses(_ ids: [String], in conversationId: String, token: Int) async throws -> Bool {
+        guard token == generation, !ids.isEmpty else { return true }
+        try Task.checkCancellation()
+        let updates = try await reader.messageStatuses(conversationId: conversationId, ids: ids)
+        guard token == generation, !Task.isCancelled else { return true }
+        guard let updates else { return false }
+        guard !updates.isEmpty else { return true }
+        let byId = Dictionary(updates.map { ($0.id, $0) }, uniquingKeysWith: { $1 })
+        thread.messages = thread.messages.map { $0.applying(byId[$0.id]) }
+        return true
+    }
+
+    private func applyHistoryStatus(_ page: MessagePage, to ids: Set<String>) {
+        let refreshed = withCurrentStatus(page).messages.filter { ids.contains($0.id) }
+        thread.messages = Self.union(thread.messages, refreshed)
+    }
+
+    private func refreshByPaging(_ conversationId: String, after latest: MessagePage, token: Int) async throws {
+        guard let earliest = thread.messages.first?.seq else { return }
+        var page = latest
+        while page.more, let before = page.messages.first?.seq, before > earliest {
+            try Task.checkCancellation()
+            let history = try await reader.history(
+                conversationId: conversationId, before: before, limit: Self.legacyStatusPageSize
+            )
+            guard token == generation, !Task.isCancelled else { return }
+            page = MessagePage(messages: history.messages, more: history.more)
+            applyHistoryStatus(page, to: Set(thread.messages.map(\.id)))
+        }
+    }
+
     private func reloadThread(_ conversationId: String) async {
         let token = generation
+        historyRequests += 1
+        defer { finishHistory() }
         do {
-            let page = try await reader.history(conversationId: conversationId, before: nil, limit: Self.pageSize)
-            guard token == generation else { return }
-            if Self.replaces(thread, with: page) {
+            let page = try await readPage(conversationId, before: nil)
+            guard token == generation, !Task.isCancelled else { return }
+            let gap = Self.replaces(thread, with: page)
+            let finishesSelection = loadingSelection
+            if gap || finishesSelection {
                 pagingEpoch += 1
+                loadingSelection = false
                 thread.loading = false
             }
-            thread = Self.merging(page, into: thread)
+            thread = Self.merging(withCurrentStatus(page), into: thread)
             if !thread.loading { thread = Self.trimmed(thread, limit: loadedLimit) }
             thread.error = nil
+            if finishesSelection, isViewing { markSelectedViewed() }
+            if !gap, reconcileOlder {
+                let latestIds = Set(page.messages.map(\.id))
+                let older = thread.messages.map(\.id).filter { !latestIds.contains($0) }
+                if try await !refreshStatuses(older, in: conversationId, token: token) {
+                    try await refreshByPaging(conversationId, after: page, token: token)
+                }
+            }
+            guard token == generation, !Task.isCancelled else { return }
+            reconcileOlder = false
         } catch {
             guard token == generation, !Task.isCancelled else { return }
             thread.error = error.localizedDescription
@@ -223,6 +358,10 @@ public struct ThreadState: Equatable, Sendable {
 
     private func clearSelection() {
         generation += 1
+        reload?.cancel()
+        loadingSelection = false
+        reconcileOlder = false
+        statusDuringHistory.removeAll()
         selectedId = nil
         thread = .empty
     }
@@ -248,10 +387,15 @@ public struct ThreadState: Equatable, Sendable {
     }
 
     static func union(_ older: [ChatMessage], _ newer: [ChatMessage]) -> [ChatMessage] {
-        Dictionary((older + newer).map { ($0.seq, $0) }, uniquingKeysWith: { $1 }).values.sorted { $0.seq < $1.seq }
+        Dictionary((older + newer).map { ($0.seq, $0) }) { previous, next in
+            if previous.id == next.id, (previous.statusRevision ?? 0) > (next.statusRevision ?? 0) {
+                return previous
+            }
+            return next
+        }.values.sorted { $0.seq < $1.seq }
     }
 
-    static func merging(_ page: HistoryPage, into thread: ThreadState) -> ThreadState {
+    static func merging(_ page: MessagePage, into thread: ThreadState) -> ThreadState {
         var merged = thread
         guard replaces(thread, with: page) else {
             merged.messages = union(thread.messages, page.messages)
@@ -263,12 +407,12 @@ public struct ThreadState: Equatable, Sendable {
         return merged
     }
 
-    private static func replaces(_ thread: ThreadState, with page: HistoryPage) -> Bool {
+    private static func replaces(_ thread: ThreadState, with page: MessagePage) -> Bool {
         guard let last = thread.messages.last, let pageFirst = page.messages.first else { return false }
         return page.more && pageFirst.seq > last.seq
     }
 
-    private static func reachesFurther(_ thread: ThreadState, than page: HistoryPage) -> Bool {
+    private static func reachesFurther(_ thread: ThreadState, than page: MessagePage) -> Bool {
         thread.messages.first.map { $0.seq < (page.messages.first?.seq ?? Int64.max) } ?? false
     }
 

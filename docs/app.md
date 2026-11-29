@@ -1,18 +1,19 @@
 # The Callboard app
 
-A macOS menu bar app for looking over every direct and group conversation. It lives in `app/`: the
+A macOS menu bar app for looking over direct and group conversations on this machine. It lives in `app/`: the
 `Callboard` target holds the windows and the menu bar item, and the `CallboardKit` package holds
 everything that can be tested without launching the app (models, the callboard client, the watch
 stream, the chat store and the list arrangement).
 
 ## What it is, and what it never does
 
-- It is an observer. It shows every direct and group conversation in the store, whoever the
-  members are. Mail threads are not listed.
+- It observes direct and group chats involving local participants. Shared group history includes
+  the messages admitted to at least one participant on this machine, even after that member leaves.
+  Remote authors appear with their machine name, for example `studio/alex`.
 - It never opens the SQLite store, never writes to it, never joins as a participant, never sends a
   message and never rings anyone. Everything it knows comes from callboard's `admin` commands,
   which only read the store ([Admin](user/admin.md)). Each call is still traced: `trace.jsonl` in
-  the data directory gets one line per `admin conversations`, `admin history` and `admin watch`
+  the data directory gets one line per `admin conversations`, `admin history`, `admin message-status` and `admin watch`
   run, and `callboard log` lists them.
 - Opening a conversation marks nothing read in callboard. "New" counts are the app's own, kept in
   the app's preferences.
@@ -25,8 +26,9 @@ The app runs the `callboard` executable and nothing else.
   `~/.local/bin/callboard`, `/opt/homebrew/bin/callboard` and `/usr/local/bin/callboard`. While
   none is found, the app looks again every 5 seconds.
 - **The watch.** It starts `callboard admin watch --json --interval 0.25` and reads one JSON
-  object per line. The first line is a `snapshot` of every conversation; `messages` lines follow
-  with new messages and the updated summaries of their conversations. A new snapshot replaces
+  object per line. The first line is a `snapshot` of the conversations. The `messages` lines
+  carry new messages and their updated conversation summaries. The `message_status` lines
+  update delivery and submission for messages in an open thread. A new snapshot replaces
   what the app knew. An event kind it does not know is skipped, and a line over 64 MB counts as
   unreadable output.
 - **The lifeline.** The app keeps the child's standard input open. Closing it is the stop signal:
@@ -39,16 +41,29 @@ The app runs the `callboard` executable and nothing else.
   (a callboard without `admin`), `schema_too_new`, `invalid_environment` (a store folder callboard
   rejects), or a schema version the app does not support.
 - **Reading history.** Opening a conversation runs `callboard admin history <id> --limit 50
-  --json`; "Load Older Messages" pages further with `--before`. Live messages
-  are appended to the open thread, and the thread keeps at least as many messages as the user
-  has loaded.
+  --messages-only --json`. "Load Older Messages" pages further with `--before`. Live messages
+  are appended to the open thread, which keeps at least as many messages as the user has
+  loaded. After reconnecting, the app refreshes the status of retained messages by ID in batches
+  of up to 200. With an older executable it refreshes those statuses by paging through history.
+  If the store file is replaced at the same path, the app reloads the thread from the replacement.
 - **The store folder.** A folder set in Settings becomes `XDG_DATA_HOME` for the child process.
   A leading `~` stands for your home folder (in the executable path too); a folder that is still
   not absolute shows a failure instead of starting the watch. Changing the folder, or the
-  executable, restarts the feed.
+  executable, restarts the feed. For federation, choose the data home containing the local
+  `callboard/callboard.sqlite` used by the worker. The admin feed reads its federation details
+  from the database and needs only the store location.
 
 The objects are described in [JSON output](user/json.md#callboard-admin-watch---json). The
 envelope's `schema_version` is 1; admin output only gains fields.
+
+## Delivery status
+
+Federated messages show the status of each known destination under the message. Queued messages are
+waiting for delivery. Received means the destination stored the message. A failed delivery may show
+its reason on hover. Unconfirmed means delivery was in progress when the member was removed, and the
+home has yet to confirm the outcome. For a post to a remote group, the Group home line reports the
+home's acknowledgement of the submission. Destination delivery, group submission and read receipts
+track different events.
 
 ## What counts as new
 
@@ -95,9 +110,10 @@ kit's JSON fixtures match the Python goldens and run the demo script.
 
 `just app demo` builds a store that never touches your own data and never rings anyone. It runs
 `app/scripts/demo.py` on the repository's Python through `uv run`, which wipes
-`app/build/demo-data` and fills it with six participants (all joined with `--human`, so none has
-a route), three groups, four direct-message conversations and about 60 messages, including a reply,
-an attachment and a multi-line Markdown message. Every callboard it runs gets `HOME`,
+`app/build/demo-data` and fills it with six local human participants, four groups, five
+direct-message conversations and 70 messages, including a reply, an attachment and a multi-line
+Markdown message. The remote DM with `studio/alex` and the `studio/handoff` group show simulated
+queued, received, failed and unconfirmed deliveries and a pending group submission. Every callboard it runs gets `HOME`,
 `XDG_DATA_HOME`, `XDG_CONFIG_HOME` and `XDG_STATE_HOME` inside the target, and the config sets
 `ping_command = ["false"]`, so even a stray ping cannot reach bellhop.
 
@@ -117,6 +133,9 @@ passed after the recipe name:
   temp directory.
 - `--callboard CMD` is the command that runs callboard (default `uv run --project <repo>
   callboard`). Quote a command with spaces: `just app demo --callboard "uv run callboard"`.
+  The full demo checks that the selected command can join and list conversations in a store
+  compatible with the checkout before replacing any existing demo data. Use the checkout's
+  callboard for the full demo or `--small` to seed local conversations with an older executable.
 
 ## Troubleshooting
 

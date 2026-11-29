@@ -45,6 +45,31 @@ public struct AttachmentInfo: Decodable, Sendable, Equatable, Identifiable {
     public let path: String
 }
 
+public struct DeliveryStatus: Decodable, Sendable, Equatable {
+    private let state: String
+    private let error: String?
+
+    public var label: String {
+        switch state {
+        case "queued": "Queued"
+        case "received": "Received"
+        case "failed" where error == "membership_ended_unconfirmed": "Unconfirmed"
+        case "failed": "Failed"
+        default: "Unknown delivery status"
+        }
+    }
+
+    public var detail: String? {
+        error?.replacingOccurrences(of: "_", with: " ")
+    }
+}
+
+public struct DestinationDelivery: Decodable, Sendable, Equatable, Identifiable {
+    public let recipient: String
+    public let delivery: DeliveryStatus
+    public var id: String { recipient }
+}
+
 public struct ChatMessage: Decodable, Sendable, Equatable, Identifiable {
     public let seq: Int64
     public let id: String
@@ -53,15 +78,49 @@ public struct ChatMessage: Decodable, Sendable, Equatable, Identifiable {
     public let body: String
     public let flagged: Bool?
     public let bodyTruncated: Bool
-    public let parentId: String?
+    public private(set) var parentId: String?
     public let createdAt: Date
     public let attachments: [AttachmentInfo]
+    public private(set) var submission: DeliveryStatus?
+    public private(set) var deliveries: [DestinationDelivery]?
+    public private(set) var deliveriesTruncated: Bool?
+    public private(set) var statusRevision: Int64?
+
+    func applying(_ update: MessageStatusUpdate?) -> ChatMessage {
+        guard let update, update.seq == seq, update.statusRevision > (statusRevision ?? 0) else { return self }
+        var message = self
+        message.parentId = update.parentId
+        message.submission = update.submission
+        message.deliveries = update.deliveries
+        message.deliveriesTruncated = update.deliveriesTruncated
+        message.statusRevision = update.statusRevision
+        return message
+    }
+}
+
+public struct MessageStatusUpdate: Decodable, Sendable, Equatable {
+    public let id: String
+    public let conversationId: String
+    public let seq: Int64
+    public let parentId: String?
+    public let submission: DeliveryStatus?
+    public let deliveries: [DestinationDelivery]?
+    public let deliveriesTruncated: Bool?
+    public let statusRevision: Int64
+}
+
+public struct MessageStatusBatch: Decodable, Sendable, Equatable {
+    public let cursor: Int64
+    public let statusCursor: Int64
+    public let updates: [MessageStatusUpdate]
 }
 
 public struct Snapshot: Decodable, Sendable, Equatable {
     public let store: String
+    public let storeIdentity: String?
     public let cursor: Int64
     public let conversations: [ConversationSummary]
+    public let statusCursor: Int64?
 }
 
 public struct MessageBatch: Decodable, Sendable, Equatable {
@@ -77,7 +136,13 @@ public struct HistoryPage: Decodable, Sendable, Equatable {
     public let more: Bool
 }
 
+public struct MessagePage: Decodable, Sendable, Equatable {
+    public let messages: [ChatMessage]
+    public let more: Bool
+}
+
 public enum WatchEvent: Sendable, Equatable {
     case snapshot(Snapshot)
     case messages(MessageBatch)
+    case messageStatus(MessageStatusBatch)
 }

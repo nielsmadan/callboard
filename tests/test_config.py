@@ -2,10 +2,24 @@ from pathlib import Path
 
 import pytest
 
-from callboard.config import Config, load_config
+from callboard.config import (
+    Config,
+    Federation,
+    Peer,
+    load_config,
+    load_receiver_config,
+    read_config,
+    write_security,
+)
 from callboard.errors import CallboardError
 
 APP_KEY_REF = "a" * 32
+PEER_SETTINGS = """user = "agent-runner"
+addresses = ["studio.local", "192.0.2.1", "2001:db8::1"]
+port = 2222
+identity_file = "/demo/dedicated key"
+known_hosts_file = "/demo/pins"
+"""
 
 
 def test_legacy_config_leaves_screening_disabled(tmp_path: Path) -> None:
@@ -125,3 +139,116 @@ def test_malformed_screening_settings_raise_invalid_config(
         load_config(path)
     assert caught.value.code == "invalid_config"
     assert diagnostic in str(caught.value)
+
+
+def test_config_loads_federation_and_preserves_address_order(tmp_path: Path) -> None:
+    config = tmp_path / "config.toml"
+    config.write_text(
+        'max_attachment_bytes = 123\nping_command = ["bellhop-test"]\n'
+        '[federation]\nmachine = "laptop"\n'
+        f"[federation.peers.studio]\n{PEER_SETTINGS}"
+        "allow_wake = true\nallow_interrupt = false\n"
+        f"[federation.peers.office]\n{PEER_SETTINGS}"
+    )
+    assert load_config(config) == Config(
+        123,
+        ("bellhop-test",),
+        federation=Federation(
+            "laptop",
+            (
+                Peer(
+                    "office",
+                    "agent-runner",
+                    ("studio.local", "192.0.2.1", "2001:db8::1"),
+                    2222,
+                    Path("/demo/dedicated key"),
+                    Path("/demo/pins"),
+                ),
+                Peer(
+                    "studio",
+                    "agent-runner",
+                    ("studio.local", "192.0.2.1", "2001:db8::1"),
+                    2222,
+                    Path("/demo/dedicated key"),
+                    Path("/demo/pins"),
+                    allow_wake=True,
+                ),
+            ),
+        ),
+    )
+
+
+@pytest.mark.parametrize("security_first", [False, True])
+def test_security_setup_preserves_federation_settings(tmp_path: Path, security_first: bool) -> None:
+    path = tmp_path / "config.toml"
+    federation = (
+        '[federation]\nmachine = "laptop" # preserve machine\n'
+        f"[federation.peers.studio]\n{PEER_SETTINGS}"
+    )
+    security = "[security]\nenabled = false # preserve policy comment\n"
+    path.write_text(security + federation if security_first else federation + security)
+    previous = read_config(path)
+    write_security(path, previous, {"enabled": True, "mode": "llm", "model": "test/model"})
+
+    updated = load_receiver_config(path)
+    assert updated == load_config(path)
+    assert updated.security.enabled
+    assert updated.federation == previous.config.federation
+    assert federation in path.read_text()
+    assert "# preserve policy comment" in path.read_text()
+
+
+@pytest.mark.parametrize(
+    ("source", "field"),
+    [
+        ("federation = true", "federation must be a table"),
+        ("[federation]", "federation.machine"),
+        ('[federation]\nmachine = "Studio"', "federation.machine"),
+        ('[federation]\nmachine = "laptop"\npeers = []', "federation.peers"),
+        ('[federation]\nmachine = "laptop"\nextra = true', "unknown key 'extra'"),
+        ('[federation]\nmachine = "laptop"\n[federation.peers.laptop]', "is the local machine"),
+        ('[federation]\nmachine = "laptop"\n[federation.peers."bad/name"]', "valid machine name"),
+        ('[federation]\nmachine = "laptop"\n[federation.peers]\nstudio = 4', "must be a table"),
+    ],
+)
+def test_invalid_federation_config_is_rejected(tmp_path: Path, source: str, field: str) -> None:
+    config = tmp_path / "config.toml"
+    config.write_text(source)
+    with pytest.raises(CallboardError) as caught:
+        load_config(config)
+    assert (caught.value.code, caught.value.exit_code) == ("invalid_config", 2)
+    assert field in str(caught.value)
+
+
+@pytest.mark.parametrize(
+    ("old", "new", "field"),
+    [
+        ('user = "agent-runner"', 'user = "-o"', ".user"),
+        ('user = "agent-runner"', "", ".user"),
+        ("2222", "true", ".port"),
+        ("2222", "65536", ".port"),
+        ("2222", "0", ".port"),
+        ('"/demo/pins"', '"relative/pins"', ".known_hosts_file"),
+        ('"/demo/pins"', '"/demo/%h"', ".known_hosts_file"),
+        ('"/demo/pins"', '"/demo/${PINS}"', ".known_hosts_file"),
+        ('"/demo/dedicated key"', '"/demo/key\\n"', ".identity_file"),
+        ('["studio.local", "192.0.2.1", "2001:db8::1"]', "[]", ".addresses"),
+        ('"studio.local"', '"studio.local:22"', ".addresses"),
+        ('"studio.local"', '"-oProxyCommand=anything"', ".addresses"),
+        ('"studio.local"', '"192.0.2.1"', ".addresses"),
+        ('"studio.local"', "false", ".addresses"),
+        ("port = 2222", 'port = 2222\nallow_wake = "false"', ".allow_wake"),
+        ("port = 2222", "port = 2222\nallow_interrupt = 1", ".allow_interrupt"),
+        ("port = 2222", 'port = 2222\nproxy = "command"', "unknown key 'proxy'"),
+    ],
+)
+def test_invalid_peer_config_is_rejected(tmp_path: Path, old: str, new: str, field: str) -> None:
+    config = tmp_path / "config.toml"
+    config.write_text(
+        '[federation]\nmachine = "laptop"\n[federation.peers.studio]\n'
+        + PEER_SETTINGS.replace(old, new)
+    )
+    with pytest.raises(CallboardError) as caught:
+        load_config(config)
+    assert (caught.value.code, caught.value.exit_code) == ("invalid_config", 2)
+    assert field in str(caught.value)

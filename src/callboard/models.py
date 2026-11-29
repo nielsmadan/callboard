@@ -3,6 +3,7 @@ from dataclasses import dataclass, field
 from typing import Literal, Protocol
 
 ADMIN_BODY_LIMIT = 65_536
+ADMIN_STATUS_LIMIT = 200
 SCREENING_WARNING = "warning: message flagged by screening"
 SCREENING_SUBJECT_WARNING = "warning: mail subject flagged by screening"
 
@@ -10,7 +11,9 @@ type ParticipantKind = Literal["agent", "human"]
 type ConversationKind = Literal["dm", "group", "mail", "topic"]
 type MemberRole = Literal["member", "from", "to", "cc", "subscriber"]
 type Ping = Literal["none", "hold", "idle", "now"]
+type Notification = Literal["none", "idle", "now"]
 type PingState = Literal["pending", "sending", "sent", "confirmed", "read", "failed"]
+type DeliveryState = Literal["queued", "received", "failed"]
 
 
 class Emit(Protocol):
@@ -38,6 +41,12 @@ class Participant:
     route: str | None
     created_at: str
     pruned_at: str | None = None
+
+
+@dataclass(frozen=True)
+class RosterEntry:
+    handle: str
+    kind: ParticipantKind
 
 
 @dataclass(frozen=True)
@@ -93,6 +102,13 @@ class NewGroup:
     name: str
     project: str | None
     joinable: bool
+    remote_open: bool = False
+
+
+@dataclass(frozen=True)
+class Delivery:
+    state: DeliveryState
+    error: str | None
 
 
 @dataclass(frozen=True)
@@ -104,6 +120,8 @@ class Message:
     parent_id: str | None
     created_at: str
     flagged: bool = False
+    group_position: int | None = None
+    submission: Delivery | None = None
 
 
 @dataclass(frozen=True)
@@ -134,6 +152,7 @@ class Receipt:
     bellhop_id: str | None
     inline: bool
     read_at: str | None
+    delivery: Delivery | None = None
 
 
 @dataclass(frozen=True)
@@ -155,9 +174,23 @@ class Attachment:
 
 
 @dataclass(frozen=True)
+class DestinationDelivery:
+    recipient: str
+    delivery: Delivery
+
+
+@dataclass(frozen=True)
+class MessageStatus:
+    revision: int | None = None
+    deliveries: tuple[DestinationDelivery, ...] = ()
+    deliveries_truncated: bool = False
+
+
+@dataclass(frozen=True)
 class Sequenced:
     seq: int
     message: Message
+    status: MessageStatus = MessageStatus()
 
 
 @dataclass(frozen=True)
@@ -173,11 +206,12 @@ class ConversationSummary:
 class Snapshot:
     cursor: int
     conversations: tuple[ConversationSummary, ...]
+    status_cursor: int | None = None
 
 
 @dataclass(frozen=True)
 class Page:
-    summary: ConversationSummary
+    summary: ConversationSummary | None
     messages: tuple[Sequenced, ...]
     files: Mapping[str, Sequence[Attachment]]
     more: bool
@@ -190,6 +224,25 @@ class Batch:
     files: Mapping[str, Sequence[Attachment]]
     touched: tuple[ConversationSummary, ...]
     full: bool
+    scanned: int
+
+
+@dataclass(frozen=True)
+class MessageUpdate:
+    id: str
+    conversation_id: str
+    seq: int
+    parent_id: str | None
+    group_position: int | None
+    submission: Delivery | None
+    status: MessageStatus
+
+
+@dataclass(frozen=True)
+class StatusBatch:
+    revision: int
+    updates: tuple[MessageUpdate, ...]
+    full: bool = False
 
 
 @dataclass(frozen=True)

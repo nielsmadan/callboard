@@ -1,6 +1,12 @@
+import os
+from contextlib import closing
+
 import pytest
 
-from helpers import Callboard, FakeBellhop, chat_scenario, load_golden, rows
+from callboard.messages import history
+from callboard.paths import store_path
+from callboard.store import open_store
+from helpers import CLOCK, Callboard, FakeBellhop, chat_scenario, load_golden, rows
 
 pytestmark = pytest.mark.usefixtures("ringing")
 
@@ -23,6 +29,20 @@ def test_limit_keeps_the_latest_messages_in_order(cb: Callboard) -> None:
     assert [item["body"] for item in result.json()["messages"]] == ["three", "four", "five"]
     everything = cb("--as", "nanna", "history", "group:ops", "--json")
     assert len(everything.json()["messages"]) == 5
+
+
+def test_recent_dm_history_seeks_the_latest_message_in_a_long_conversation() -> None:
+    with closing(open_store(store_path(os.environ))) as conn:
+        conn.execute(
+            """WITH RECURSIVE posts(n) AS (VALUES(1) UNION ALL SELECT n + 1 FROM posts WHERE n < 5000)
+               INSERT INTO messages (id, conversation_id, sender, body, created_at)
+               SELECT 'recent-' || n, 'dm:enki:nanna', 'enki', 'project update ' || n, ? FROM posts""",
+            (CLOCK,),
+        )
+        conn.set_progress_handler(lambda: 1, 5000)
+        thread, (latest,) = history(conn, "dm:enki:nanna", 1, "nanna")
+        assert thread.id == "dm:enki:nanna"
+        assert (latest.id, latest.body) == ("recent-5000", "project update 5000")
 
 
 def test_history_by_message_id_shows_its_conversation_and_marks_nothing(cb: Callboard) -> None:

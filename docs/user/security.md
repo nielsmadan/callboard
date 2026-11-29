@@ -5,6 +5,7 @@ mail reply submits its body, effective mail subject and attachment basenames to 
 and the provider serving the selected model. This includes messages sent with `--no-ping`.
 Attachment contents stay on the machine. Text or secrets pasted into a body are submitted.
 Check the routing and retention settings on the OpenRouter account before enabling it.
+Each receiving machine applies its own screening configuration to incoming federated messages.
 Invitation bodies stay in the local Callboard store and Bellhop delivers a pointer.
 
 ## Set up Camlock
@@ -14,7 +15,7 @@ environment. Installing its wheel pulls in Camlock for Python (`>=0.3.0,<1`) wit
 support. Before setup or scoring, the helper checks for Decisions and strict JSON decoding.
 
 Upgrade every Callboard executable sharing the store, including the one used by the menu bar
-app. The first command that opens the store for writing upgrades it to schema 5. Older
+app. The first command that opens the store for writing upgrades its schema. Older
 executables will report `schema_too_new`.
 The following command selects Jev explicitly and opens Camlock's credential setup.
 

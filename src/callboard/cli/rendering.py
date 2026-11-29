@@ -9,8 +9,11 @@ from callboard.models import (
     AuditEvent,
     Conversation,
     ConversationSummary,
+    Delivery,
     InboxEntry,
     Message,
+    MessageStatus,
+    MessageUpdate,
     Receipt,
     Sequenced,
     Snapshot,
@@ -31,8 +34,12 @@ def attachment_json(item: Attachment, directory: Path) -> dict[str, object]:
     }
 
 
+def delivery_json(delivery: Delivery | None) -> dict[str, object] | None:
+    return None if delivery is None else {"state": delivery.state, "error": delivery.error}
+
+
 def message_json(item: Message, files: Sequence[Attachment], directory: Path) -> dict[str, object]:
-    return {
+    payload: dict[str, object] = {
         "id": item.id,
         "conversation_id": item.conversation_id,
         "sender": item.sender,
@@ -42,6 +49,11 @@ def message_json(item: Message, files: Sequence[Attachment], directory: Path) ->
         "created_at": item.created_at,
         "attachments": [attachment_json(file, directory) for file in files],
     }
+    if item.group_position is not None:
+        payload["group_position"] = item.group_position
+    if item.submission is not None:
+        payload["submission"] = delivery_json(item.submission)
+    return payload
 
 
 def attachment_line(item: Attachment, directory: Path) -> str:
@@ -57,8 +69,9 @@ def message_lines(item: Message, files: Sequence[Attachment], directory: Path) -
     if item.flagged:
         body.insert(0, SCREENING_WARNING)
     first, *rest = body
+    status = f" [{submission_line(item.submission)}]" if item.submission is not None else ""
     return [
-        f"{item.id}  {item.created_at}  {item.sender}{reply}: {first}",
+        f"{item.id}  {item.created_at}  {item.sender}{reply}{status}: {first}",
         *(f"  {line}" for line in rest),
         *(attachment_line(file, directory) for file in files),
     ]
@@ -137,7 +150,7 @@ def inbox_lines(entries: Sequence[InboxEntry], caller: str) -> list[str]:
 
 
 def receipt_json(receipt: Receipt) -> dict[str, object]:
-    return {
+    payload: dict[str, object] = {
         "recipient": receipt.recipient,
         "ping": receipt.ping,
         "ping_state": receipt.ping_state,
@@ -145,13 +158,34 @@ def receipt_json(receipt: Receipt) -> dict[str, object]:
         "inline": receipt.inline,
         "read_at": receipt.read_at,
     }
+    if receipt.delivery is not None:
+        payload["delivery"] = delivery_json(receipt.delivery)
+    return payload
+
+
+def _delivery_line(receipt: Receipt) -> str:
+    delivery = receipt.delivery
+    if delivery is None:
+        return "-"
+    return delivery.state if delivery.error is None else f"{delivery.state} ({delivery.error})"
+
+
+def submission_line(delivery: Delivery) -> str:
+    state = delivery.state if delivery.error is None else f"{delivery.state} ({delivery.error})"
+    return f"home {state}"
 
 
 def receipt_lines(items: Sequence[Receipt]) -> list[str]:
-    rows = [
+    headers = ("recipient", "ping", "state", "read")
+    rows: list[tuple[str, ...]] = [
         (item.recipient, item.ping, item.ping_state or "-", item.read_at or "-") for item in items
     ]
-    return receipt_table(("recipient", "ping", "state", "read"), rows)
+    if any(item.delivery is not None for item in items):
+        return receipt_table(
+            (*headers, "delivery"),
+            [(*row, _delivery_line(item)) for row, item in zip(rows, items, strict=True)],
+        )
+    return receipt_table(headers, rows)
 
 
 def receipt_table(headers: tuple[str, ...], rows: Sequence[tuple[str, ...]]) -> list[str]:
@@ -166,13 +200,43 @@ def receipt_table(headers: tuple[str, ...], rows: Sequence[tuple[str, ...]]) -> 
 
 
 def last_json(item: Sequenced) -> dict[str, object]:
-    return {
+    payload: dict[str, object] = {
         "seq": item.seq,
         "id": item.message.id,
         "sender": item.message.sender,
         "created_at": item.message.created_at,
         "preview": _preview(item.message),
         **({"flagged": True} if item.message.flagged else {}),
+        **_status_json(item.status),
+    }
+    if item.message.submission is not None:
+        payload["submission"] = delivery_json(item.message.submission)
+    return payload
+
+
+def _status_json(status: MessageStatus) -> dict[str, object]:
+    payload: dict[str, object] = {}
+    if status.revision is not None:
+        payload["status_revision"] = status.revision
+    if status.deliveries:
+        payload["deliveries"] = [
+            {"recipient": item.recipient, "delivery": delivery_json(item.delivery)}
+            for item in status.deliveries
+        ]
+    if status.deliveries_truncated:
+        payload["deliveries_truncated"] = True
+    return payload
+
+
+def message_update_json(item: MessageUpdate) -> dict[str, object]:
+    return {
+        "id": item.id,
+        "conversation_id": item.conversation_id,
+        "seq": item.seq,
+        "parent_id": item.parent_id,
+        "group_position": item.group_position,
+        "submission": delivery_json(item.submission),
+        **_status_json(item.status),
     }
 
 
@@ -210,6 +274,7 @@ def admin_message_json(
     return {
         "seq": item.seq,
         **message_json(message, files, directory),
+        **_status_json(item.status),
         "body": message.body[:ADMIN_BODY_LIMIT],
         "body_truncated": len(message.body) > ADMIN_BODY_LIMIT,
     }

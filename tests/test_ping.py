@@ -12,7 +12,7 @@ from typing import Any, TypedDict
 import pytest
 
 from callboard.messages import send_direct
-from callboard.models import BellhopMessage
+from callboard.models import BellhopMessage, PingState
 from callboard.paths import store_path
 from callboard.ping import Ring, Rung, record, send_worst
 from callboard.store import open_store
@@ -756,17 +756,37 @@ def test_reping_counts_only_rings_bellhop_answered(
     assert _receipt("cb_000000000001", "nanna")[:2] == (None, "pending")
 
 
-def test_a_late_answer_never_moves_a_receipt_backwards(cb: Callboard, bellhop: FakeBellhop) -> None:
-    bellhop.replay("send", "send-confirmed.json")
+@pytest.mark.parametrize(
+    ("fixture", "late_state", "expected_state", "read_at"),
+    [
+        ("send-confirmed.json", "sending", "confirmed", "2026-11-14T09:00:00Z"),
+        ("send-wake-failed.json", "sent", "failed", None),
+        ("send-sent.json", "failed", "failed", None),
+    ],
+)
+def test_answers_for_the_same_bellhop_message_advance_receipt_state(
+    cb: Callboard,
+    bellhop: FakeBellhop,
+    fixture: str,
+    late_state: PingState,
+    expected_state: PingState,
+    read_at: str | None,
+) -> None:
+    bellhop.replay("send", fixture)
     assert cb("--as", "enki", "dm", "nanna", "hello").code == 0
     ring = Ring("cb_000000000001", "nanna", SESSION, "idle", "enki", "text")
-    late = Rung(ring, BellhopMessage("bh_000000000001", "sending", "idle", None), False, ())
+    late = Rung(
+        ring,
+        BellhopMessage("bh_000000000001", late_state, "idle", None),
+        late_state == "failed",
+        (),
+    )
     with closing(open_store(store_path(os.environ))) as conn:
         record(conn, [late], "2026-11-14T09:05:00Z")
     assert _receipt("cb_000000000001", "nanna") == (
         "bh_000000000001",
-        "confirmed",
-        "2026-11-14T09:00:00Z",
+        expected_state,
+        read_at,
         1,
     )
 

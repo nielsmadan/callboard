@@ -2,6 +2,7 @@ import argparse
 import sqlite3
 import time
 from collections.abc import Sequence
+from contextlib import nullcontext
 from dataclasses import asdict, replace
 
 from callboard.bellhop_client import Caller, resumed
@@ -12,30 +13,45 @@ from callboard.cli.context import (
     as_caller,
     bellhop,
     body_of,
+    group_attachment_guard,
     ring,
     settings,
 )
 from callboard.cli.presentation import diagnostic, emit
-from callboard.cli.rendering import receipt_json
-from callboard.conversations import (
-    active_members,
-    add_member,
-    create_group,
-    join_group,
-    remove_member,
-    require_member,
-    require_participants,
-)
+from callboard.cli.rendering import delivery_json, receipt_json
+from callboard.config import Federation
+from callboard.conversations import active_members, members, require_member, require_participants
 from callboard.errors import CallboardError
-from callboard.identity import validate_handle
+from callboard.federation import queue_direct
+from callboard.group_store import current_group
+from callboard.group_wire import GROUP_LOOKUP, Change, GroupKey, wire_group
+from callboard.groups import (
+    MIXED_ATTACHMENTS,
+    MembershipRequest,
+    MembershipResult,
+    change_group,
+    group_peer,
+    send_to_group,
+    start_group,
+)
+from callboard.identity import validate_handle, validate_target
 from callboard.jsonout import ok_payload
 from callboard.mail import MailEnvelope, addressees, reply_mail, require_mail_thread, send_mail
-from callboard.messages import check_parent, send_direct, send_group
-from callboard.models import SCREENING_WARNING, Attachment, Message, NewGroup, Receipt, Runtime
+from callboard.messages import check_parent, send_direct
+from callboard.models import (
+    SCREENING_WARNING,
+    Attachment,
+    Message,
+    NewGroup,
+    Notification,
+    Receipt,
+    Runtime,
+)
 from callboard.receipts import receipts as receipts_of
 from callboard.receipts import ring_level
-from callboard.refs import dm_id, ref_of
-from callboard.store import read_transaction
+from callboard.refs import dm_id, ref_of, split_qualified_name
+from callboard.store import check_machine, read_transaction
+from callboard.transport import ExchangeError, exchange
 
 
 def _draft(
@@ -49,7 +65,7 @@ def _draft(
 def _sent_json(
     stored: Message, files: Sequence[Attachment], receipts: Sequence[Receipt]
 ) -> dict[str, object]:
-    return {
+    payload: dict[str, object] = {
         "id": stored.id,
         "conversation": stored.conversation_id,
         "sender": stored.sender,
@@ -67,6 +83,11 @@ def _sent_json(
         ],
         "receipts": [receipt_json(receipt) for receipt in receipts],
     }
+    if stored.group_position is not None:
+        payload["group_position"] = stored.group_position
+    if stored.submission is not None:
+        payload["submission"] = delivery_json(stored.submission)
+    return payload
 
 
 def _after_commit(
@@ -130,9 +151,17 @@ def _report(
 
 
 def dm(args: argparse.Namespace, runtime: Runtime) -> int:
-    recipient = validate_handle(args.to.removeprefix("@"))
+    recipient = validate_target(args.to.removeprefix("@"))
+    remote = split_qualified_name(recipient)
+    if remote is not None and args.attach:
+        raise CallboardError("federated direct messages do not support attachments", code="usage")
     body = body_of(args.text, runtime, attached=bool(args.attach))
     config = settings(runtime)
+    federation = config.federation
+    if remote is not None and (
+        federation is None or not any(peer.name == remote[0] for peer in federation.peers)
+    ):
+        raise CallboardError(f"unknown federation peer '{remote[0]}'", code="unknown_handle")
     bell = bellhop(runtime, config)
     with as_caller(args, runtime, bell) as (conn, caller):
         paused = time.monotonic()
@@ -140,110 +169,195 @@ def dm(args: argparse.Namespace, runtime: Runtime) -> int:
             raise CallboardError("cannot send a direct message to yourself", code="usage")
         require_participants(conn, [recipient])
         draft = _draft(dm_id(caller.handle, recipient), caller.handle, body, args.reply_to, runtime)
-        check_parent(conn, draft.parent_id, draft.conversation_id)
+        check_parent(conn, draft.parent_id, draft.conversation_id, caller=caller.handle)
         admitted = admit(conn, draft, Destination((recipient,)), args.attach, config, runtime)
-        level = "none" if args.no_ping else ring_level(now=args.now)
-        stored = send_direct(
-            conn, draft, recipient, admitted.files, level=level, flag=admitted.flag
-        )
+        ping: Notification = "none" if args.no_ping else ring_level(now=args.now)
+        if remote is not None and federation is not None:
+            stored = queue_direct(
+                conn,
+                federation.machine,
+                draft,
+                recipient,
+                ping=ping,
+                flag=admitted.flag,
+            )
+        else:
+            stored = send_direct(
+                conn,
+                draft,
+                recipient,
+                admitted.files,
+                level=ping,
+                flag=admitted.flag,
+            )
         warnings, receipts = _after_commit(
             conn, stored, admitted.files, resumed(bell, paused), runtime
         )
-    line = f"sent {stored.id} to @{recipient}"
+    line = f"{'sent' if remote is None else 'queued'} {stored.id} to @{recipient}"
     return _report(args, stored, admitted, receipts, warnings, line)
 
 
+def _group_recipients(conn: sqlite3.Connection, draft: Message, *, attached: bool) -> list[str]:
+    with read_transaction(conn):
+        group = current_group(conn, draft.conversation_id)
+        if group is not None and group.retired:
+            raise CallboardError(
+                f"no conversation {draft.conversation_id}", code="conversation_not_found"
+            )
+        require_member(conn, draft.conversation_id, draft.sender)
+        if attached and group is not None and group.shared:
+            raise CallboardError(MIXED_ATTACHMENTS, code="usage")
+        check_parent(conn, draft.parent_id, draft.conversation_id, caller=draft.sender)
+        return [
+            handle
+            for handle in active_members(conn, draft.conversation_id)
+            if handle != draft.sender
+        ]
+
+
 def _group_send(args: argparse.Namespace, runtime: Runtime) -> int:
-    name = validate_handle(args.name, "group")
+    name = validate_target(args.name, "group")
+    if args.attach and "/" in name:
+        raise CallboardError(MIXED_ATTACHMENTS, code="usage")
     body = body_of(args.text, runtime, attached=bool(args.attach))
     config = settings(runtime)
     bell = bellhop(runtime, config)
     with as_caller(args, runtime, bell) as (conn, caller):
         paused = time.monotonic()
         draft = _draft(f"group:{name}", caller.handle, body, args.reply_to, runtime)
-        with read_transaction(conn):
-            require_member(conn, draft.conversation_id, caller.handle)
-            check_parent(conn, draft.parent_id, draft.conversation_id)
-            recipients = [
-                handle
-                for handle in active_members(conn, draft.conversation_id)
-                if handle != caller.handle
-            ]
-        admitted = admit(conn, draft, Destination(recipients), args.attach, config, runtime)
-        stored, tagged = send_group(conn, draft, admitted.files, now=args.now, flag=admitted.flag)
+        with group_attachment_guard(runtime) if args.attach else nullcontext():
+            recipients = _group_recipients(conn, draft, attached=bool(args.attach))
+            admitted = admit(conn, draft, Destination(recipients), args.attach, config, runtime)
+            stored, tagged = send_to_group(
+                conn,
+                draft,
+                admitted.files,
+                config.federation,
+                now=args.now,
+                flag=admitted.flag,
+            )
         warnings, receipts = _after_commit(
             conn, stored, admitted.files, resumed(bell, paused), runtime
         )
     mentions = f" (mentions {', '.join(f'@{handle}' for handle in tagged)})" if tagged else ""
-    line = f"sent {stored.id} to {ref_of(stored.conversation_id, caller.handle)}{mentions}"
+    verb = "queued" if stored.submission is not None else "sent"
+    line = f"{verb} {stored.id} to {ref_of(stored.conversation_id, caller.handle)}{mentions}"
     return _report(args, stored, admitted, receipts, warnings, line)
 
 
 def _group_create(args: argparse.Namespace, runtime: Runtime) -> int:
     name = validate_handle(args.name, "group")
-    handles = [validate_handle(handle, "--members") for handle in args.members]
-    if not handles and not args.open:
+    handles = [validate_target(handle, "--members") for handle in args.members]
+    if not handles and not (args.open or args.remote_open):
         raise CallboardError("group create needs --members or --open", code="usage")
-    with as_caller(args, runtime, bellhop(runtime, settings(runtime))) as (conn, caller):
-        wanted = NewGroup(name, args.project, args.open)
-        created = create_group(conn, wanted, caller.handle, handles, runtime.clock())
-    everyone = sorted({caller.handle, *handles})
-    payload = ok_payload(
-        {
-            "conversation": created.id,
-            "name": created.name,
-            "project": created.project,
-            "open": args.open,
-            "members": everyone,
-        }
-    )
-    kind = "open; " if args.open else ""
+    config = settings(runtime)
+    with (
+        as_caller(args, runtime, bellhop(runtime, config)) as (conn, caller),
+        group_attachment_guard(runtime),
+    ):
+        wanted = NewGroup(name, args.project, args.open, args.remote_open)
+        created, everyone = start_group(
+            conn, wanted, caller, handles, runtime.clock(), config.federation
+        )
+    fields: dict[str, object] = {
+        "conversation": created.id,
+        "name": created.name,
+        "project": created.project,
+        "open": args.open,
+        "members": everyone,
+    }
+    if args.remote_open:
+        fields["remote_open"] = True
+    payload = ok_payload(fields)
+    kind = ("open; " if args.open else "") + ("remote open; " if args.remote_open else "")
     line = f"created {created.id} ({kind}members: {', '.join(everyone)})"
     emit(payload, [line], json_mode=args.json)
     return 0
 
 
-def _group_join(args: argparse.Namespace, runtime: Runtime) -> int:
-    name = validate_handle(args.name, "group")
-    with as_caller(args, runtime, bellhop(runtime, settings(runtime))) as (conn, caller):
-        joined = join_group(conn, name, caller.handle, runtime.clock())
-    line = f"joined group:{name}" if joined else f"{caller.handle} is already in group:{name}"
-    payload = ok_payload(
-        {"conversation": f"group:{name}", "handle": caller.handle, "joined": joined}
+def _join_key(name: str, federation: Federation | None, cached: GroupKey | None) -> GroupKey | None:
+    remote = split_qualified_name(name)
+    if remote is None:
+        return None
+    host, group = remote
+    if federation is None:
+        raise CallboardError(
+            "configure federation before joining a remote group", code="invalid_config"
+        )
+    peer = group_peer(federation, host)
+    try:
+        key = wire_group(exchange(peer, federation.machine, GROUP_LOOKUP, {"name": group}), host)
+        if key.name != group:
+            raise ExchangeError("protocol", "group lookup returned a different group")
+        return key
+    except ExchangeError as error:
+        if cached is not None and error.kind in ("dial", "timeout"):
+            return cached
+        if error.kind == "rejected" and error.code == "group_closed":
+            raise CallboardError(
+                f"group:{name} is not open to remote joins", code="group_closed"
+            ) from error
+        raise CallboardError(
+            f"could not resolve group:{name}: {error}", code="federation_failed"
+        ) from error
+
+
+def _group_change(args: argparse.Namespace, runtime: Runtime) -> int:
+    name = validate_target(args.name, "group")
+    action: Change = args.action
+    config = settings(runtime)
+    alias = f"group:{name}"
+    with as_caller(args, runtime, bellhop(runtime, config)) as (conn, caller):
+        target = caller.handle if action == "join" else validate_target(args.handle)
+        join = None
+        if action == "join" and "/" in name and caller.handle not in members(conn, alias):
+            if config.federation is not None:
+                check_machine(conn, config.federation.machine)
+            current = current_group(conn, alias)
+            cached = (
+                current.key
+                if current is not None and current.remote_open and not current.retired
+                else None
+            )
+            join = _join_key(name, config.federation, cached)
+        requested = MembershipRequest(name, caller, action, target, runtime.clock(), join)
+        local_edit = "/" not in name and action != "join"
+        with group_attachment_guard(runtime) if local_edit else nullcontext():
+            result = change_group(conn, requested, config.federation)
+    if config.federation is not None:
+        target = target.removeprefix(f"{config.federation.machine}/")
+    line, fields = _group_change_result(alias, target, action, result)
+    emit(
+        ok_payload({"conversation": alias, "handle": target, **fields}),
+        line.splitlines(),
+        json_mode=args.json,
     )
-    emit(payload, [line], json_mode=args.json)
     return 0
 
 
-def _group_add(args: argparse.Namespace, runtime: Runtime) -> int:
-    name = validate_handle(args.name, "group")
-    handle = validate_handle(args.handle)
-    with as_caller(args, runtime, bellhop(runtime, settings(runtime))) as (conn, caller):
-        added = add_member(conn, name, caller.handle, handle, runtime.clock())
-    line = f"added {handle} to group:{name}" if added else f"{handle} is already in group:{name}"
-    payload = ok_payload({"conversation": f"group:{name}", "handle": handle, "added": added})
-    emit(payload, [line], json_mode=args.json)
-    return 0
-
-
-def _group_remove(args: argparse.Namespace, runtime: Runtime) -> int:
-    name = validate_handle(args.name, "group")
-    handle = validate_handle(args.handle)
-    with as_caller(args, runtime, bellhop(runtime, settings(runtime))) as (conn, caller):
-        emptied = remove_member(conn, name, caller.handle, handle)
-    gone = [f"group:{name} had no members left and is gone; its name is free"] if emptied else []
-    payload = ok_payload(
-        {"conversation": f"group:{name}", "handle": handle, "group_deleted": emptied}
-    )
-    emit(payload, [f"removed {handle} from group:{name}", *gone], json_mode=args.json)
-    return 0
+def _group_change_result(
+    alias: str,
+    target: str,
+    action: Change,
+    result: MembershipResult,
+) -> tuple[str, dict[str, object]]:
+    if result.id is not None:
+        return f"queued {action} for {target} at {alias}", {"queued": True, "id": result.id}
+    if action == "join":
+        line = f"joined {alias}" if result.changed else f"{target} is already in {alias}"
+        return line, {"joined": result.changed}
+    if action == "add":
+        line = f"added {target} to {alias}" if result.changed else f"{target} is already in {alias}"
+        return line, {"added": result.changed}
+    gone = f"\n{alias} had no members left and is gone; its name is free" if result.retired else ""
+    return f"removed {target} from {alias}{gone}", {"group_deleted": result.retired}
 
 
 GROUP_ACTIONS = {
-    "add": _group_add,
+    "add": _group_change,
     "create": _group_create,
-    "join": _group_join,
-    "remove": _group_remove,
+    "join": _group_change,
+    "remove": _group_change,
     "send": _group_send,
 }
 

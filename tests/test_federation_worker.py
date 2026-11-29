@@ -1,0 +1,747 @@
+import base64
+import grp
+import json
+import os
+import plistlib
+import shutil
+import subprocess
+import sys
+import time
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import closing, contextmanager
+from pathlib import Path
+
+import pytest
+
+from callboard.bellhop_client import Caller, Reply
+from callboard.cli import federation as cli
+from callboard.config import Peer
+from callboard.federation import receive_direct
+from callboard.federation_wire import DELIVER_DM, READ_ACK, accepted, decode_direct
+from callboard.models import Notification
+from callboard.paths import config_path, store_path
+from callboard.receipts import mark_read
+from callboard.store import durable_write, open_store, pin_machine
+from callboard.transport import DIRECTORY, EXCHANGE_SECONDS, ExchangeError, Request
+from helpers import CLOCK, Callboard, FakeBellhop, rows, seed
+
+SOURCE = Path(__file__).resolve().parents[1] / "src"
+
+
+@pytest.fixture(autouse=True)
+def _isolated_bellhop_runtime(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("BELLHOP_RUNTIME_DIR", raising=False)
+
+
+def _executable(path: Path) -> Path:
+    path.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    path.chmod(0o700)
+    return path
+
+
+def _set_config(text: str = '[federation]\nmachine = "laptop"\n') -> Path:
+    path = config_path(os.environ)
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
+    path.chmod(0o600)
+    return path
+
+
+def _peer_config(name: str, root: Path, address: str = "127.0.0.1") -> str:
+    identity, pin = root / f"{name}.key", root / f"{name}.pins"
+    for path in (identity, pin):
+        path.touch(mode=0o600)
+    return (
+        f"\n[federation.peers.{name}]\n"
+        f'user = "tester"\naddresses = ["{address}"]\nport = 22\n'
+        f"identity_file = {json.dumps(str(identity))}\nknown_hosts_file = {json.dumps(str(pin))}\n"
+    )
+
+
+def test_launch_agent_uses_explicit_paths_and_a_clean_environment(
+    cb: Callboard, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path.resolve() / "user $ dollar & space"
+    root.mkdir()
+    for key, name in (("HOME", "home"), ("XDG_DATA_HOME", "data"), ("XDG_CONFIG_HOME", "conf")):
+        monkeypatch.setenv(key, str(root / name))
+    monkeypatch.setenv("CALLBOARD_AS", "inherited-agent")
+    monkeypatch.setenv("PYTHONPATH", "/untrusted/path")
+    monkeypatch.setenv("FAKE_BELLHOP_LOG", "/should/not/enter/service")
+    monkeypatch.setenv("BELLHOP_RUNTIME_DIR", str(root / "Pi socket dir"))
+    program = _executable(root / "installed callboard")
+    bellhop = _executable(root / "installed bellhop")
+    helpers = root / "helper programs"
+    helpers.mkdir()
+    alias = root / "callboard symlink"
+    alias.symlink_to(program)
+    config = _set_config()
+    result = cb(
+        "federation",
+        "service",
+        "launchd",
+        "--program",
+        str(alias),
+        "--bellhop",
+        str(bellhop),
+        "--bin-dir",
+        str(helpers),
+    )
+    assert result.code == 0, result.err
+    service = plistlib.loads(result.out.encode())
+    assert service["WorkingDirectory"] == "/"
+    assert service["KeepAlive"] and service["ThrottleInterval"] == 5
+    assert service["Umask"] == 0o077
+    assert service["ProgramArguments"] == [
+        "/usr/bin/env",
+        "-i",
+        f"HOME={root / 'home'}",
+        f"PATH={root}:{helpers}:/usr/bin:/bin",
+        f"XDG_CONFIG_HOME={root / 'conf'}",
+        f"XDG_DATA_HOME={root / 'data'}",
+        f"XDG_STATE_HOME={os.environ['XDG_STATE_HOME']}",
+        f"BELLHOP_RUNTIME_DIR={root / 'Pi socket dir'}",
+        str(program),
+        "federation",
+        "worker",
+        "--config",
+        str(config),
+        "--store",
+        str(store_path(os.environ)),
+        "--bellhop",
+        str(bellhop),
+        "--syslog",
+    ]
+    plutil = shutil.which("plutil")
+    if plutil:
+        path = root / "io.github.nielsmadan.callboard.federation.plist"
+        path.write_text(result.out, encoding="utf-8")
+        subprocess.run([plutil, "-lint", str(path)], capture_output=True, check=True, timeout=5)
+
+
+def test_systemd_unit_preserves_path_metacharacters(
+    cb: Callboard, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    program = _executable(tmp_path.resolve() / 'installed "$name" %worker')
+    bellhop = _executable(tmp_path.resolve() / "installed bellhop")
+    config = _set_config().resolve()
+    monkeypatch.setenv("BELLHOP_RUNTIME_DIR", str(tmp_path / 'Pi "$path" %socket'))
+    result = cb(
+        "federation", "service", "systemd", "--program", str(program), "--bellhop", str(bellhop)
+    )
+    assert result.code == 0, result.err
+    assert 'ExecStart=:/usr/bin/env "-i" ' in result.out
+    assert 'installed \\"$name\\" %%worker"' in result.out
+    assert 'Pi \\"$path\\" %%socket"' in result.out
+    assert f'"--config" "{config_path(os.environ)}"' in result.out
+    assert f'"--store" "{store_path(os.environ)}"' in result.out
+    assert '"--bellhop" "' + str(bellhop) + '"' in result.out
+    assert "Restart=always\nRestartSec=5s\n" in result.out
+    assert "WorkingDirectory=/\nUMask=0077\n" in result.out
+    assert config.is_file()
+    analyze = shutil.which("systemd-analyze")
+    if analyze:
+        path = tmp_path / "callboard-federation.service"
+        path.write_text(result.out, encoding="utf-8")
+        subprocess.run([analyze, "verify", str(path)], capture_output=True, check=True, timeout=8)
+
+
+@pytest.mark.parametrize("value", ["relative", "/local/parent/../child", "/local/line\nbreak"])
+def test_service_rejects_an_invalid_bellhop_runtime_directory(
+    cb: Callboard, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, value: str
+) -> None:
+    root = tmp_path.resolve()
+    _set_config()
+    monkeypatch.setenv("BELLHOP_RUNTIME_DIR", value)
+    result = cb(
+        "federation",
+        "service",
+        "launchd",
+        "--program",
+        str(_executable(root / "callboard")),
+        "--bellhop",
+        str(_executable(root / "bellhop")),
+    )
+    assert (result.code, result.out, result.err) == (
+        1,
+        "",
+        "callboard: a canonical absolute path without control characters is required\n",
+    )
+
+
+def test_authorized_key_renderer_binds_peer_and_ignores_public_key_comment(
+    cb: Callboard, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path.resolve() / '''local $HOME's "install"'''
+    root.mkdir()
+    monkeypatch.setenv("XDG_DATA_HOME", str(root / "private db"))
+    program = _executable(root / "callboard")
+    _set_config('[federation]\nmachine = "laptop"\n' + _peer_config("studio", root))
+    raw = b"\0\0\0\x0bssh-ed25519\0\0\0\x20" + bytes(range(32))
+    key = base64.b64encode(raw).decode()
+    public = root / "studio.pub"
+    public.write_text(f'ssh-ed25519 {key} ",command="unexpected"\n', encoding="utf-8")
+    args = ("federation", "authorized-key", "studio", "--program", str(program), "--public-key")
+    result = cb(*args, str(public))
+    assert result.code == 0, result.err
+    assert result.out.startswith('restrict,command="exec /usr/bin/env -i PATH=/usr/bin:/bin ')
+    assert " federation receive studio --config " in result.out
+    assert result.out.endswith(f'" ssh-ed25519 {key} callboard-studio\n')
+    assert len(result.out.splitlines()) == 1
+    public.write_text(f"restrict ssh-ed25519 {key}\n", encoding="utf-8")
+    assert cb(*args, str(public)).err.endswith("expected an ssh-ed25519 public key\n")
+    valid = cb(*args[:2], "missing", *args[3:], str(public))
+    assert (valid.code, valid.err) == (3, "callboard: unknown federation peer\n")
+    invalid = cb(*args[:2], "other/missing", *args[3:], str(public))
+    assert (invalid.code, invalid.err) == (2, "callboard: invalid federation peer name\n")
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="requires the macOS admin group")
+def test_homebrew_install_renders_services_keys_and_starts_worker(
+    cb: Callboard, tmp_path: Path
+) -> None:
+    admin = grp.getgrnam("admin").gr_gid
+    if admin not in os.getgroups():
+        pytest.skip("requires membership in the macOS admin group")
+    root = tmp_path.resolve()
+    bins, cellar, helpers = (root / name for name in ("bin", "Cellar", "helpers"))
+    for directory in (bins, cellar, helpers):
+        directory.mkdir()
+        os.chown(directory, -1, admin)
+        directory.chmod(0o775)
+    installed = {name: _executable(cellar / name) for name in ("callboard", "bellhop")}
+    for name, executable in installed.items():
+        os.chown(executable, -1, admin)
+        executable.chmod(0o775)
+        (bins / name).symlink_to(executable)
+    config = _set_config('[federation]\nmachine = "laptop"\n' + _peer_config("studio", root))
+    program_args = ("--program", str(bins / "callboard"))
+    result = cb(
+        "federation",
+        "service",
+        "launchd",
+        *program_args,
+        "--bellhop",
+        str(bins / "bellhop"),
+        "--bin-dir",
+        str(helpers),
+    )
+    assert result.code == 0, result.err
+    arguments = plistlib.loads(result.out.encode())["ProgramArguments"]
+    assert f"PATH={bins}:{helpers}:/usr/bin:/bin" in arguments
+    assert str(installed["callboard"]) in arguments
+    assert arguments[arguments.index("--bellhop") + 1] == str(installed["bellhop"])
+
+    public = root / "studio.pub"
+    raw = b"\0\0\0\x0bssh-ed25519\0\0\0\x20" + bytes(range(32))
+    public.write_text(f"ssh-ed25519 {base64.b64encode(raw).decode()}\n", encoding="utf-8")
+    result = cb(
+        "federation", "authorized-key", "studio", *program_args, "--public-key", str(public)
+    )
+    assert result.code == 0, result.err
+    assert f"{installed['callboard']} federation receive studio" in result.out
+
+    _set_config()
+    store = store_path(os.environ).resolve()
+    with _worker_process(_worker_args(config, store, bins / "bellhop"), root / "worker.log"):
+        assert store.is_file()
+
+    config.chmod(0o660)
+    os.chown(config, -1, admin)
+    refusal = _worker_result(_worker_args(config, store, bins / "bellhop"))
+    assert refusal.returncode == 2
+    assert "untrusted file 'config.toml'" in refusal.stderr
+
+
+def test_service_rejects_writable_executables_and_helper_directories(
+    cb: Callboard, tmp_path: Path
+) -> None:
+    root = tmp_path.resolve()
+    _set_config()
+    program = _executable(root / "callboard")
+    bellhop = _executable(root / "bellhop")
+    helpers = root / "helpers"
+    helpers.mkdir()
+    args = (
+        "federation",
+        "service",
+        "systemd",
+        "--program",
+        str(program),
+        "--bellhop",
+        str(bellhop),
+        "--bin-dir",
+        str(helpers),
+    )
+    bellhop.chmod(0o777)
+    assert "untrusted file 'bellhop'" in cb(*args).err
+    bellhop.chmod(0o700)
+    helpers.chmod(0o1777)
+    assert "untrusted directory component 'helpers'" in cb(*args).err
+    helpers.chmod(0o775)
+    assert "untrusted directory component 'helpers'" in cb(*args).err
+
+
+def _worker_args(config: Path, store: Path, bellhop: Path) -> list[str]:
+    return [
+        "federation",
+        "worker",
+        "--config",
+        str(config),
+        "--store",
+        str(store),
+        "--bellhop",
+        str(bellhop),
+    ]
+
+
+def _worker_result(args: list[str]) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [sys.executable, "-m", "callboard", *args],
+        env={**os.environ, "PYTHONPATH": str(SOURCE)},
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=5,
+        check=False,
+    )
+
+
+@contextmanager
+def _worker_process(args: list[str], log: Path) -> Iterator[subprocess.Popen[bytes]]:
+    with (
+        log.open("wb") as output,
+        subprocess.Popen(
+            [sys.executable, "-m", "callboard", *args],
+            env={**os.environ, "PYTHONPATH": str(SOURCE)},
+            stdin=subprocess.DEVNULL,
+            stdout=output,
+            stderr=subprocess.STDOUT,
+        ) as process,
+    ):
+        ready = False
+        try:
+            deadline = time.monotonic() + 5
+            while process.poll() is None and time.monotonic() < deadline:
+                if "worker started" in log.read_text(encoding="utf-8"):
+                    ready = True
+                    break
+                time.sleep(0.02)
+            else:
+                pytest.fail(
+                    f"worker did not start (status {process.poll()})\n"
+                    f"{log.read_text(encoding='utf-8')}"
+                )
+            yield process
+        finally:
+            status = process.poll()
+            if status is None:
+                process.terminate()
+                try:
+                    status = process.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait(timeout=5)
+                    raise
+                assert status == 0, f"worker stopped with status {status}\n{log.read_text('utf-8')}"
+            elif ready:
+                pytest.fail(
+                    f"worker exited before teardown (status {status})\n"
+                    f"{log.read_text(encoding='utf-8')}"
+                )
+
+
+def test_one_worker_per_store_and_a_clean_restart(tmp_path: Path) -> None:
+    config, store = _set_config().resolve(), store_path(os.environ).resolve()
+    args = _worker_args(config, store, _executable(tmp_path.resolve() / "bellhop"))
+    with _worker_process(args, tmp_path / "first.log"):
+        duplicate = _worker_result(args)
+        assert (duplicate.returncode, duplicate.stderr) == (
+            1,
+            "callboard: a federation worker already holds this store\n",
+        )
+    with _worker_process(args, tmp_path / "second.log"):
+        assert store.is_file()
+
+
+def test_worker_fixture_reports_a_premature_exit_after_readiness(tmp_path: Path) -> None:
+    config, store = _set_config().resolve(), store_path(os.environ).resolve()
+    args = _worker_args(config, store, _executable(tmp_path.resolve() / "bellhop"))
+    with (
+        pytest.raises(
+            pytest.fail.Exception,
+            match=r"worker exited before teardown \(status 0\)\ncallboard: federation worker started",
+        ),
+        _worker_process(args, tmp_path / "worker.log") as process,
+    ):
+        process.terminate()
+        assert process.wait(timeout=5) == 0
+
+
+def test_worker_refuses_a_symlink_lock_and_keeps_its_target(tmp_path: Path) -> None:
+    config, store = _set_config().resolve(), store_path(os.environ).resolve()
+    store.parent.mkdir(mode=0o700, parents=True)
+    target = tmp_path / "other"
+    target.write_text("keep", encoding="utf-8")
+    store.with_name(store.name + ".worker").symlink_to(target)
+    failed = _worker_result(
+        _worker_args(config, store, _executable(tmp_path.resolve() / "bellhop"))
+    )
+    assert failed.returncode == 1
+    assert "cannot open federation lock callboard.sqlite.worker" in failed.stderr
+    assert target.read_text(encoding="utf-8") == "keep"
+
+
+def test_worker_backs_off_per_peer_and_uses_current_configuration(
+    cb: Callboard, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path.resolve()
+    initial = '[federation]\nmachine = "laptop"\n' + _peer_config("studio", root)
+    config = _set_config(initial + _peer_config("shed", root))
+    store = store_path(os.environ).resolve()
+    now = 100.0
+    attempts: list[tuple[str, float, str]] = []
+
+    def advance(seconds: float) -> None:
+        nonlocal now
+        now += seconds
+        if now >= 105:
+            raise KeyboardInterrupt
+
+    def exchange(
+        peer: Peer,
+        machine: str,
+        operation: str,
+        payload: Mapping[str, object],
+        *,
+        timeout: float,
+        **_options: object,
+    ) -> dict[str, object]:
+        assert (machine, operation, payload) == ("laptop", DIRECTORY, {})
+        assert 0 < timeout <= EXCHANGE_SECONDS
+        attempts.append((peer.name, now, peer.addresses[0]))
+        if peer.name == "shed":
+            raise ExchangeError("dial", "unreachable")
+        if peer.addresses == ("127.0.0.1",):
+            config.write_text(
+                '[federation]\nmachine = "laptop"\n'
+                + _peer_config("shed", root)
+                + _peer_config("studio", root, "127.0.0.2"),
+                encoding="utf-8",
+            )
+        return {"roster": [{"handle": "alex", "kind": "human"}]}
+
+    monkeypatch.setattr(cli, "exchange", exchange)
+    monkeypatch.setattr(
+        cli, "time", type("Clock", (), {"monotonic": lambda: now, "sleep": advance})
+    )
+    with pytest.raises(KeyboardInterrupt):
+        cb(*_worker_args(config.resolve(), store, _executable(root / "bellhop")))
+    assert attempts == [
+        ("shed", 100, "127.0.0.1"),
+        ("studio", 100, "127.0.0.1"),
+        ("studio", 100, "127.0.0.2"),
+        ("shed", 104, "127.0.0.1"),
+    ]
+
+
+@pytest.mark.parametrize("command", ["worker", "sync"])
+def test_outbox_rechecks_revoked_peer_between_queued_messages(
+    cb: Callboard, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, command: str
+) -> None:
+    root = tmp_path.resolve()
+    machine = '[federation]\nmachine = "laptop"\n'
+    config = _set_config(machine + _peer_config("studio", root))
+    store = store_path(os.environ).resolve()
+    messages: list[object] = []
+
+    def exchange(
+        peer: Peer,
+        local: str,
+        operation: str,
+        payload: Mapping[str, object],
+        **_options: object,
+    ) -> dict[str, object]:
+        assert (peer.name, local) == ("studio", "laptop")
+        if operation == DIRECTORY:
+            return {"roster": [{"handle": "alex", "kind": "human"}]}
+        assert operation == DELIVER_DM
+        messages.append(payload["body"])
+        config.write_text(machine, encoding="utf-8")
+        return accepted(Request(operation, dict(payload)))
+
+    def stop(_seconds: float) -> None:
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(cli, "exchange", exchange)
+    monkeypatch.setattr(
+        cli, "time", type("Clock", (), {"monotonic": time.monotonic, "sleep": stop})
+    )
+    assert cb("join", "alex", "--human").code == 0
+    assert cb("federation", "sync", "studio").code == 0
+    ids = [
+        cb("--as", "alex", "dm", "studio/alex", body, "--json").json()["message"]["id"]
+        for body in ("first", "second")
+    ]
+    if command == "worker":
+        with pytest.raises(KeyboardInterrupt):
+            cb(*_worker_args(config.resolve(), store, _executable(root / "bellhop")))
+    else:
+        result = cb("federation", "sync", "studio", "--json")
+        assert result.code == 1
+        assert result.json()["peers"][0]["outbox"] == {
+            "completed": 1,
+            "failed": 0,
+            "queued": 1,
+            "error": {
+                "kind": "protocol",
+                "code": "protocol",
+                "message": "peer configuration changed",
+            },
+        }
+    assert messages == ["first"]
+    assert [
+        cb("--as", "alex", "receipts", message, "--json").json()["receipts"][0]["delivery"]["state"]
+        for message in ids
+    ] == ["received", "queued"]
+
+
+def _receive_messages(store: Path, recipient: str, count: int, *, ping: Notification) -> None:
+    with closing(open_store(store)) as conn:
+        pin_machine(conn, "laptop")
+        for index in range(1, count + 1):
+            direct = decode_direct(
+                {
+                    "origin": {"machine": "studio", "id": f"{index:032x}"},
+                    "sender": "studio/alex",
+                    "recipient": f"laptop/{recipient}",
+                    "sender_kind": "human",
+                    "body": "notify the local recipient",
+                    "parent": None,
+                    "created_at": CLOCK,
+                    "ping": ping,
+                },
+                "studio",
+                "laptop",
+            )
+            receive_direct(conn, direct, f"cb_{index + 0xF00000000000:012x}")
+
+
+@pytest.mark.parametrize("command", ["worker", "sync", "doctor"])
+@pytest.mark.parametrize("change", ["revoked", "downgraded", "invalid"])
+def test_rechecks_peer_policy_when_submitting_queued_notices(
+    cb: Callboard,
+    bellhop: FakeBellhop,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    change: str,
+    command: str,
+) -> None:
+    root = tmp_path.resolve()
+    machine = '[federation]\nmachine = "laptop"\n'
+    peer = _peer_config("studio", root)
+    config = _set_config(machine + peer + "allow_wake = true\nallow_interrupt = true\n")
+    store = store_path(os.environ).resolve()
+    seed(("sam", "alpha"))
+    _receive_messages(store, "sam", 2, ping="now")
+    submissions: list[tuple[str, bool]] = []
+
+    def send(_caller: Caller, args: Sequence[str], **_kwargs: object) -> Reply:
+        submissions.append((args[args.index("--urgency") + 1], "--wake" in args))
+        if len(submissions) == 1:
+            contents = {"revoked": machine, "downgraded": machine + peer, "invalid": "["}[change]
+            config.write_text(contents, encoding="utf-8")
+        return Reply(
+            0, {"status": "ok", "message": {"id": f"bh_{len(submissions):012x}", "state": "sent"}}
+        )
+
+    def stop(_seconds: float) -> None:
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr("callboard.ping.call", send)
+    monkeypatch.setattr("callboard.ping.MAX_PARALLEL", 1)
+    monkeypatch.setattr(cli, "exchange", lambda *args, **kwargs: {"roster": []})
+    monkeypatch.setattr(
+        cli, "time", type("Clock", (), {"monotonic": time.monotonic, "sleep": stop})
+    )
+    if command == "worker":
+        with pytest.raises(KeyboardInterrupt):
+            cb(*_worker_args(config, store, _executable(root / "bellhop")))
+    elif command == "sync":
+        result = cb("federation", "sync", "--json")
+        assert result.json()["notifications"] == (2 if change == "downgraded" else 1)
+    else:
+        result = cb("doctor", "--reping", "--json")
+        assert result.json()["repinged"] == (2 if change == "downgraded" else 1)
+    second = ("idle", "sent", 0) if change == "downgraded" else ("now", "pending", 0)
+    assert rows(
+        "SELECT ping, ping_state, remote_ring_deferrals FROM receipts ORDER BY message_id"
+    ) == [
+        ("now", "sent", 0),
+        second,
+    ]
+    assert submissions == (
+        [("now", True), ("idle", False)] if change == "downgraded" else [("now", True)]
+    )
+
+
+@pytest.mark.parametrize("change", ["route", "read"])
+def test_notice_checks_current_route_and_unread_state_before_submission(
+    cb: Callboard,
+    bellhop: FakeBellhop,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    change: str,
+) -> None:
+    _set_config('[federation]\nmachine = "laptop"\n' + _peer_config("studio", tmp_path.resolve()))
+    store = store_path(os.environ).resolve()
+    seed(("sam", "alpha"))
+    _receive_messages(store, "sam", 2, ping="now")
+    routes: list[str] = []
+
+    def send(_caller: Caller, args: Sequence[str], **_kwargs: object) -> Reply:
+        routes.append(args[1])
+        if len(routes) == 1:
+            if change == "route":
+                seed(("sam", "beta"))
+            else:
+                with closing(open_store(store)) as other, durable_write(other):
+                    mark_read(other, ["cb_f00000000002"], "sam", CLOCK)
+        return Reply(
+            0, {"status": "ok", "message": {"id": f"bh_{len(routes):012x}", "state": "sent"}}
+        )
+
+    monkeypatch.setattr("callboard.ping.call", send)
+    monkeypatch.setattr("callboard.ping.MAX_PARALLEL", 1)
+    result = cb("doctor", "--reping", "--json")
+    if change == "route":
+        assert result.json()["repinged"] == 2
+        assert routes == ["alpha", "beta"]
+    else:
+        assert result.json()["repinged"] == 1
+        assert routes == ["alpha"]
+        assert rows("SELECT read_at, ping_state FROM receipts ORDER BY message_id") == [
+            (None, "sent"),
+            (CLOCK, "pending"),
+        ]
+
+
+def _seed_outbox(
+    cb: Callboard,
+    root: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    messages: Mapping[str, int],
+    *,
+    receipts: int,
+) -> tuple[Path, Path]:
+    config = _set_config(
+        '[federation]\nmachine = "laptop"\n'
+        + "".join(_peer_config(peer, root) for peer in messages)
+    )
+    store = store_path(os.environ).resolve()
+    seed(("alex", None))
+
+    def directory(*_args: object, **_kwargs: object) -> dict[str, object]:
+        return {"roster": [{"handle": "alex", "kind": "human"}]}
+
+    monkeypatch.setattr(cli, "exchange", directory)
+    assert cb("federation", "sync").code == 0
+    _receive_messages(store, "alex", receipts, ping="none")
+    assert cb("--as", "alex", "read", "@studio/alex").code == 0
+    for peer, count in messages.items():
+        for index in range(count):
+            assert cb("--as", "alex", "dm", f"{peer}/alex", f"{peer}-{index}").code == 0
+    return config, store
+
+
+def _stop_at_idle(_seconds: float) -> None:
+    raise KeyboardInterrupt
+
+
+def test_worker_serves_messages_and_other_peers_during_a_bulk_read(
+    cb: Callboard, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path.resolve()
+    config, store = _seed_outbox(cb, root, monkeypatch, {"studio": 7, "shed": 7}, receipts=40)
+    work: list[tuple[str, str, object]] = []
+
+    def exchange(
+        peer: Peer,
+        _machine: str,
+        operation: str,
+        payload: Mapping[str, object],
+        *,
+        now: Callable[[], float],
+        timeout: float,
+    ) -> dict[str, object]:
+        assert now() == 100.0 and timeout == EXCHANGE_SECONDS
+        if operation == DIRECTORY:
+            return {"roster": [{"handle": "alex", "kind": "human"}]}
+        work.append((peer.name, operation, payload.get("body")))
+        return accepted(Request(operation, dict(payload)))
+
+    monkeypatch.setattr(cli, "exchange", exchange)
+    monkeypatch.setattr(
+        cli, "time", type("Clock", (), {"monotonic": lambda: 100.0, "sleep": _stop_at_idle})
+    )
+    with pytest.raises(KeyboardInterrupt):
+        cb(*_worker_args(config, store, _executable(root / "bellhop")))
+    studios = [entry for entry in work if entry[0] == "studio"]
+    assert studios[:4] == [
+        ("studio", DELIVER_DM, "studio-0"),
+        ("studio", READ_ACK, None),
+        ("studio", DELIVER_DM, "studio-1"),
+        ("studio", READ_ACK, None),
+    ]
+    assert work.index(("studio", DELIVER_DM, "studio-0")) < work.index(
+        ("shed", DELIVER_DM, "shed-6")
+    )
+    assert len(work) == 54
+    assert rows("SELECT state, count(*) FROM federation_deliveries GROUP BY state") == [
+        ("received", 14)
+    ]
+
+
+def test_slow_directory_refusals_leave_fair_full_turns_for_outbox_work(
+    cb: Callboard, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path.resolve()
+    config, store = _seed_outbox(cb, root, monkeypatch, {"studio": 2}, receipts=1)
+    instant = 100.0
+    attempts: list[tuple[str, float]] = []
+
+    def exchange(
+        _peer: Peer,
+        _machine: str,
+        operation: str,
+        payload: Mapping[str, object],
+        *,
+        now: Callable[[], float],
+        timeout: float,
+    ) -> dict[str, object]:
+        nonlocal instant
+        assert now() == instant
+        assert timeout >= 10.0
+        attempts.append((operation, instant))
+        instant += 10.0
+        if operation == DIRECTORY:
+            raise ExchangeError("temporary", "directory temporarily unavailable", code="busy")
+        return accepted(Request(operation, dict(payload)))
+
+    monkeypatch.setattr(cli, "exchange", exchange)
+    monkeypatch.setattr(
+        cli, "time", type("Clock", (), {"monotonic": lambda: instant, "sleep": _stop_at_idle})
+    )
+    with pytest.raises(KeyboardInterrupt):
+        cb(*_worker_args(config, store, _executable(root / "bellhop")))
+    assert attempts == [
+        (DIRECTORY, 100),
+        (DELIVER_DM, 110),
+        (DIRECTORY, 120),
+        (READ_ACK, 130),
+        (DIRECTORY, 140),
+        (DELIVER_DM, 150),
+    ]
+    assert rows("SELECT state, count(*) FROM federation_deliveries GROUP BY state") == [
+        ("received", 2)
+    ]

@@ -34,7 +34,25 @@ struct MessageView: View {
             ForEach(message.attachments) { attachment in
                 attachmentButton(attachment)
             }
+            if let submission = message.submission {
+                deliveryLine("Group home", submission)
+            }
+            ForEach(message.deliveries ?? []) { destination in
+                deliveryLine(destination.recipient, destination.delivery)
+            }
+            if message.deliveriesTruncated == true {
+                Text("More destinations in `callboard receipts \(message.id)`")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
         }
+    }
+
+    private func deliveryLine(_ destination: String, _ status: DeliveryStatus) -> some View {
+        Text(verbatim: "\(destination) · \(status.label)")
+            .font(.caption)
+            .foregroundStyle(.secondary)
+            .help(status.detail ?? status.label)
     }
 
     private func quoteView(_ quote: ReplyQuote) -> some View {

@@ -77,6 +77,13 @@ struct ChatStoreTests {
         Make.batch(added.map { Make.message($0, in: ops) }, touching: [Make.conversation(ops, seqs: total)])
     }
 
+    private func submitted(_ seq: Int64, state: String, revision: Int64) -> JSONObject {
+        var message = Make.message(seq, in: ops)
+        message["submission"] = ["state": state, "error": NSNull()]
+        message["status_revision"] = revision
+        return message
+    }
+
     @Test func firstLaunchCountsNothingAsNew() async throws {
         let harness = Harness()
         let feed = try await harness.start()
@@ -123,6 +130,217 @@ struct ChatStoreTests {
         })
         #expect(harness.store.conversations.first?.messages == 3)
         #expect(harness.store.newCount(for: ops) == 0)
+        await harness.stop()
+    }
+
+    @Test func aHomeAcknowledgementUpdatesTheOpenMessageAndKeepsItsViewMark() async throws {
+        let summary = Make.conversation(ops, seqs: [1])
+        let pending = submitted(1, state: "queued", revision: 1)
+        let reader = FakeReader(pages: [ops: Make.page(summary, [pending])])
+        let harness = Harness(reader: reader)
+        let feed = try await harness.start()
+        #expect(await harness.send(Make.snapshot([summary], statusCursor: 1), on: feed) {
+            harness.store.state == .live
+        })
+        harness.store.isViewing = true
+        await harness.store.select(ops)
+        #expect(harness.store.thread.messages.first?.submission?.label == "Queued")
+        let viewed = harness.tracker.marked
+        let ack = Make.status([submitted(1, state: "received", revision: 2)], cursor: 2)
+        #expect(await harness.send(ack, on: feed) {
+            harness.store.thread.messages.first?.submission?.label == "Received"
+        })
+        #expect(harness.store.thread.messages.map(\.seq) == [1])
+        #expect(harness.store.conversations.first?.messages == 1)
+        #expect(harness.store.totalNew == 0)
+        #expect(harness.tracker.marked == viewed)
+        #expect(await reader.requests == [HistoryRequest(conversationId: ops, before: nil, limit: 50)])
+        await harness.stop()
+    }
+
+    @Test func onlyTheChangedDestinationHasANewDeliveryState() async throws {
+        let summary = Make.conversation(ops, seqs: [1])
+        let workshop: JSONObject = ["recipient": "workshop/maya", "delivery": ["state": "queued"]]
+        var pending = submitted(1, state: "received", revision: 1)
+        pending["deliveries"] = [["recipient": "studio/alex", "delivery": ["state": "queued"]], workshop]
+        let harness = Harness(reader: FakeReader(pages: [ops: Make.page(summary, [pending])]))
+        let feed = try await harness.start()
+        #expect(await harness.send(Make.snapshot([summary], statusCursor: 1), on: feed) {
+            harness.store.state == .live
+        })
+        await harness.store.select(ops)
+        #expect(harness.store.thread.messages.first?.deliveries?.map(\.delivery.label) == ["Queued", "Queued"])
+        var changed = submitted(1, state: "received", revision: 2)
+        changed["deliveries"] = [["recipient": "studio/alex", "delivery": ["state": "received"]], workshop]
+        changed["deliveries_truncated"] = true
+        #expect(await harness.send(Make.status([changed], cursor: 2), on: feed) {
+            harness.store.thread.messages.first?.deliveries?.map(\.delivery.label) == ["Received", "Queued"]
+        })
+        #expect(harness.store.thread.messages.first?.deliveries?.map(\.recipient) == ["studio/alex", "workshop/maya"])
+        #expect(harness.store.thread.messages.first?.deliveriesTruncated == true)
+        await harness.stop()
+    }
+
+    @Test func anOlderPageUsesAStatusThatArrivedWhileItWasLoading() async throws {
+        let arrived = Gate()
+        let release = Gate()
+        let summary = Make.conversation(ops, seqs: [1, 2])
+        let latest = Make.page(summary, [submitted(2, state: "queued", revision: 2)], more: true)
+        let older = Make.page(summary, [submitted(1, state: "queued", revision: 1)])
+        let harness = Harness(reader: FakeReader { request in
+            guard request.before != nil else { return latest }
+            arrived.open()
+            await release.wait()
+            return older
+        })
+        let feed = try await harness.start()
+        #expect(await harness.send(Make.snapshot([summary], statusCursor: 2), on: feed) {
+            harness.store.state == .live
+        })
+        await harness.store.select(ops)
+        let paging = Task { await harness.store.loadOlder() }
+        try #require(await arrived.wait(releasing: release))
+        let ack = Make.status([
+            submitted(1, state: "received", revision: 3),
+            submitted(2, state: "received", revision: 4)
+        ], cursor: 4)
+        #expect(await harness.send(ack, on: feed) {
+            harness.store.thread.messages.first?.submission?.label == "Received"
+        })
+        release.open()
+        await paging.value
+        #expect(harness.store.thread.messages.map(\.seq) == [1, 2])
+        #expect(harness.store.thread.messages.map { $0.submission?.label } == ["Received", "Received"])
+        await harness.stop()
+    }
+
+    @Test func aMembershipSnapshotKeepsTheReconnectRefreshOfOlderMessages() async throws {
+        let statusRequests = Mutex(0)
+        let arrived = Gate()
+        let release = Gate()
+        let summary = Make.conversation(ops, seqs: [1, 2])
+        let latest = Make.page(summary, [Make.message(2, in: ops)], more: true)
+        let pending = Make.page(summary, [submitted(1, state: "queued", revision: 1)])
+        let accepted = Make.statusUpdates([submitted(1, state: "received", revision: 2)])
+        let reader = FakeReader(statuses: { _ in
+            let call = statusRequests.withLock {
+                $0 += 1
+                return $0
+            }
+            if call == 1 {
+                arrived.open()
+                await release.wait()
+            }
+            return accepted
+        }) { request in
+            request.before == nil ? latest : pending
+        }
+        let harness = Harness(reader: reader)
+        let feed = try await harness.start()
+        #expect(await harness.send(Make.snapshot([summary], statusCursor: 1), on: feed) {
+            harness.store.state == .live
+        })
+        harness.store.isViewing = true
+        await harness.store.select(ops)
+        await harness.store.loadOlder()
+        #expect(harness.store.thread.messages.first?.submission?.label == "Queued")
+        let viewed = harness.tracker.marked
+        feed.finish()
+        let next = try await harness.feed(1)
+        next.yield(Make.snapshot([summary], statusCursor: 2))
+        try #require(await arrived.wait(releasing: release))
+        let membership = Make.conversation(ops, members: ["enki", "nanna", "utu"], seqs: [1, 2])
+        #expect(await harness.send(Make.snapshot([membership], statusCursor: 2), on: next) {
+            harness.store.conversations.first?.members.contains("utu") == true
+        })
+        release.open()
+        #expect(await eventually {
+            harness.store.thread.messages.first?.submission?.label == "Received"
+        })
+        #expect(harness.store.thread.messages.map(\.seq) == [1, 2])
+        #expect(harness.store.thread.more == false)
+        #expect(harness.store.totalNew == 0)
+        #expect(harness.tracker.marked == viewed)
+        #expect(await reader.requests.map(\.before) == [nil, 2, nil, nil])
+        #expect(await reader.requests.map(\.limit) == [50, 50, 50, 50])
+        #expect(await reader.statusRequests.map(\.conversationId) == [ops, ops])
+        #expect(await reader.statusRequests.map(\.ids) == [["cb_1"], ["cb_1"]])
+        await harness.stop()
+    }
+
+    @Test func replacementAtTheSamePathResetsStatusEvenWithAnEqualCursor() async throws {
+        let replaced = Mutex(false)
+        let summary = Make.conversation(ops, seqs: [1, 2])
+        let old = Make.page(summary, [Make.message(1, in: ops), submitted(2, state: "received", revision: 4)])
+        let new = Make.page(summary, [Make.message(1, in: ops), submitted(2, state: "queued", revision: 2)])
+        let harness = Harness(reader: FakeReader { _ in replaced.withLock { $0 } ? new : old })
+        let feed = try await harness.start()
+        #expect(await harness.send(Make.snapshot([summary], statusCursor: 4, storeIdentity: "1:2"), on: feed) {
+            harness.store.state == .live
+        })
+        harness.store.isViewing = true
+        await harness.store.select(ops)
+        #expect(harness.store.thread.messages.last?.submission?.label == "Received")
+        let viewed = harness.tracker.marked
+        replaced.withLock { $0 = true }
+        #expect(await harness.send(Make.snapshot([summary], statusCursor: 4, storeIdentity: "1:3"), on: feed) {
+            harness.store.thread.messages.last?.submission?.label == "Queued"
+        })
+        #expect(harness.store.thread.messages.map(\.seq) == [1, 2])
+        #expect(harness.store.totalNew == 0)
+        #expect(harness.tracker.marked == viewed)
+        await harness.stop()
+    }
+
+    @Test func anOlderPageKeepsItsContentAcrossUnrelatedSnapshotsAndRefreshesItsStatusByID() async throws {
+        let arrived = Gate()
+        let release = Gate()
+        let requests = Mutex(0)
+        let summary = Make.conversation(ops, seqs: [1, 2])
+        let latest = Make.page(summary, [Make.message(2, in: ops)], more: true)
+        let pending = Make.page(summary, [submitted(1, state: "queued", revision: 1)])
+        let accepted = Make.statusUpdates([submitted(1, state: "received", revision: 3)])
+        let reader = FakeReader(statuses: { _ in accepted }) { request in
+            guard request.before != nil else { return latest }
+            let call = requests.withLock {
+                $0 += 1
+                return $0
+            }
+            if call == 1 {
+                arrived.open()
+                await release.wait()
+            }
+            return pending
+        }
+        let harness = Harness(reader: reader)
+        let feed = try await harness.start()
+        #expect(await harness.send(Make.snapshot([summary], statusCursor: 1), on: feed) {
+            harness.store.state == .live
+        })
+        await harness.store.select(ops)
+        let paging = Task { await harness.store.loadOlder() }
+        try #require(await arrived.wait(releasing: release))
+        feed.finish()
+        let next = try await harness.feed(1)
+        #expect(await harness.send(
+            Make.snapshot([summary, Make.conversation(dm, seqs: [4])], statusCursor: 2),
+            on: next
+        ) {
+            harness.store.conversations.first { $0.id == dm }?.messages == 1
+        })
+        #expect(await harness.send(
+            Make.snapshot([summary, Make.conversation(dm, seqs: [4, 5])], statusCursor: 3), on: next
+        ) {
+            harness.store.conversations.first { $0.id == dm }?.messages == 2
+        })
+        release.open()
+        await paging.value
+        #expect(harness.store.thread.messages.map(\.seq) == [1, 2])
+        #expect(harness.store.thread.messages.first?.submission?.label == "Received")
+        #expect(requests.withLock { $0 } == 1)
+        let statusRequests = await reader.statusRequests
+        #expect(Set(statusRequests.map(\.conversationId)) == [ops])
+        #expect(Set(statusRequests.flatMap(\.ids)) == ["cb_1"])
         await harness.stop()
     }
 
@@ -238,7 +456,7 @@ struct ChatStoreTests {
             return first
         })
         let pending = Task { await harness.store.select(ops) }
-        await arrived.wait()
+        try #require(await arrived.wait(releasing: release))
         await harness.store.select(dm)
         release.open()
         await pending.value
@@ -259,7 +477,7 @@ struct ChatStoreTests {
         let feed = try await harness.start()
         #expect(await harness.send(opening, on: feed) { harness.store.state == .live })
         let pending = Task { await harness.store.select(ops) }
-        await arrived.wait()
+        try #require(await arrived.wait(releasing: release))
         #expect(await harness.send(opsBatch([3], total: [1, 2, 3]), on: feed) {
             harness.store.thread.messages.map(\.seq) == [3]
         })
@@ -267,6 +485,52 @@ struct ChatStoreTests {
         await pending.value
         #expect(harness.store.thread.messages.map(\.seq) == [1, 2, 3])
         #expect(harness.store.thread.loading == false)
+        await harness.stop()
+    }
+
+    @Test func reconnectSupersedesThePendingInitialPage() async throws {
+        let arrived = Gate()
+        let release = Gate()
+        let initialRequested = Mutex(false)
+        let initial = opsPage(Array(1 ... 50))
+        let latest = opsPage(Array(62 ... 111), more: true)
+        let older = opsPage(Array(12 ... 61), more: true)
+        let oldest = opsPage(Array(1 ... 11))
+        let harness = Harness(reader: FakeReader { request in
+            if let before = request.before { return before == 62 ? older : oldest }
+            let first = initialRequested.withLock { requested in
+                defer { requested = true }
+                return !requested
+            }
+            if !first { return latest }
+            arrived.open()
+            await release.wait()
+            return initial
+        })
+        let opening = Make.snapshot([Make.conversation(ops, seqs: Array(1 ... 50))], statusCursor: 50)
+        let reconnected = Make.snapshot([Make.conversation(ops, seqs: Array(1 ... 111))], statusCursor: 111)
+        let feed = try await harness.start()
+        #expect(await harness.send(opening, on: feed) { harness.store.state == .live })
+        let pending = Task { await harness.store.select(ops) }
+        defer { release.open() }
+        try #require(await arrived.wait(releasing: release))
+        feed.finish()
+        let next = try await harness.feed(1)
+        #expect(await harness.send(reconnected, on: next) {
+            harness.store.thread.messages.first?.seq == 62
+        })
+        #expect(harness.store.thread.loading == false)
+        release.open()
+        await pending.value
+        #expect(harness.store.thread.messages.map(\.seq) == Array(62 ... 111))
+        #expect(harness.store.thread.more)
+        await harness.store.loadOlder()
+        #expect(harness.store.thread.messages.map(\.seq) == Array(12 ... 111))
+        #expect(harness.store.thread.more)
+        await harness.store.loadOlder()
+        #expect(harness.store.thread.messages.map(\.seq) == Array(1 ... 111))
+        #expect(harness.store.thread.more == false)
+        #expect(await harness.reader.requests.map(\.before) == [nil, nil, 62, 12])
         await harness.stop()
     }
 
@@ -404,7 +668,7 @@ struct ChatStoreTests {
         #expect(await harness.send(opening, on: feed) { harness.store.state == .live })
         await harness.store.select(ops)
         let pending = Task { await harness.store.loadOlder() }
-        await arrived.wait()
+        try #require(await arrived.wait(releasing: release))
         #expect(await harness.send(opsBatch([6], total: Array(1 ... 6)), on: feed) {
             harness.store.thread.messages.map(\.seq) == [3, 4, 5, 6]
         })
@@ -437,7 +701,7 @@ struct ChatStoreTests {
         #expect(await harness.send(opening, on: feed) { harness.store.state == .live })
         await harness.store.select(ops)
         let pending = Task { await harness.store.loadOlder() }
-        await arrived.wait()
+        try #require(await arrived.wait(releasing: release))
         #expect(await harness.send(opening, on: feed) { harness.store.thread.messages.map(\.seq) == [60, 61] })
         release.open()
         await pending.value
@@ -497,7 +761,7 @@ struct ChatStoreTests {
         let feed = try await harness.start()
         #expect(await harness.send(opening, on: feed) { harness.store.state == .live })
         let pending = Task { await harness.store.select(ops) }
-        await arrived.wait()
+        try #require(await arrived.wait(releasing: release))
         let demo = Make.snapshot([Make.conversation(ops, seqs: [10, 11])], store: other)
         #expect(await harness.send(demo, on: feed) { harness.store.thread.messages.map(\.seq) == [10, 11] })
         release.open()
@@ -565,5 +829,12 @@ struct ChatStoreTests {
 
     @Test func defaultBackoffDoublesUpToThirtySeconds() {
         #expect((0 ..< 7).map(ChatStore.defaultBackoff) == [1, 2, 4, 8, 16, 30, 30].map { .seconds($0) })
+    }
+
+    @Test func aMissingReaderArrivalOpensTheReleaseGateAtTheDeadline() async {
+        let arrived = Gate()
+        let release = Gate()
+        #expect(await arrived.wait(releasing: release, within: .milliseconds(20)) == false)
+        #expect(await release.wait(releasing: arrived))
     }
 }

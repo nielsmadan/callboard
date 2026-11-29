@@ -7,7 +7,13 @@ import pytest
 
 from callboard.bellhop_client import Caller, caller_for
 from callboard.errors import CallboardError
-from callboard.identity import resolve_caller, route_of, validate_handle, whoami
+from callboard.identity import (
+    resolve_caller,
+    route_of,
+    validate_handle,
+    validate_target,
+    whoami,
+)
 from callboard.models import BellhopSession
 from callboard.store import join_participant, open_store
 from helpers import FakeBellhop
@@ -55,6 +61,20 @@ def test_invalid_handles_are_usage_errors(handle: str) -> None:
             " and '-', starting with a letter or digit"
         ),
     )
+
+
+@pytest.mark.parametrize("name", ["alex", "studio/alex", "laptop/re-lease_1"])
+def test_targets_accept_local_and_peer_names(name: str) -> None:
+    assert validate_target(name) == name
+
+
+@pytest.mark.parametrize(
+    "name", ["Studio/alex", "studio/Alex", "studio/alex/extra", "studio/", "Alex"]
+)
+def test_invalid_targets_are_usage_errors(name: str) -> None:
+    with pytest.raises(CallboardError) as caught:
+        validate_target(name)
+    assert (caught.value.code, caught.value.exit_code) == ("usage", 2)
 
 
 def test_whoami_reads_an_agent_bound_session(bellhop: FakeBellhop) -> None:

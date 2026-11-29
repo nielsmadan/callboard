@@ -4,13 +4,34 @@ import os
 import random
 import shlex
 import shutil
+import sqlite3
 import subprocess
 import sys
 import tempfile
 import time
 from collections.abc import Mapping, Sequence
+from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
+
+from callboard.cli import random_token, utc_now
+from callboard.config import Federation, Peer
+from callboard.errors import CallboardError
+from callboard.federation import queue_direct, receive_direct
+from callboard.federation_store import message_origin, next_work, settle_work
+from callboard.federation_wire import Direct, Origin
+from callboard.group_wire import (
+    MEMBERSHIP_ENDED_UNCONFIRMED,
+    GroupEvent,
+    GroupKey,
+    GroupMembership,
+    GroupPost,
+    GroupReport,
+)
+from callboard.groups import GroupReceiver, receive_group, send_to_group
+from callboard.models import Delivery, Message
+from callboard.paths import store_path
+from callboard.store import open_store, participant, pin_machine
 
 MARKER = ".callboard-demo"
 REPO = Path(__file__).resolve().parents[2]
@@ -47,6 +68,8 @@ MARKDOWN = """Status of the release:
 - `just check`: green
 
 Next: tag after the docs land."""
+DIRECT_DEMO = "dm:enki:studio/alex"
+GROUP_DEMO = "group:studio/handoff"
 
 
 @dataclass(frozen=True)
@@ -147,6 +170,31 @@ class Callboard:
         return str(message["id"]) if isinstance(message, dict) else ""
 
 
+def check_full_demo_command(command: Sequence[str]) -> None:
+    with tempfile.TemporaryDirectory(prefix="callboard-demo-check-") as temporary:
+        env = child_env(Path(temporary), os.environ)
+        path = store_path(env)
+        guidance = "demo: use the checkout's callboard for the full demo or --small for local data"
+        candidate = Callboard(command, env)
+        try:
+            candidate.run("join", "demo-check", "--human")
+            with closing(open_store(path)) as conn:
+                if participant(conn, "demo-check") is None:
+                    raise SystemExit("demo: selected callboard did not join its test participant")
+            result = candidate.run("admin", "conversations")
+            if (
+                not isinstance(result, dict)
+                or result.get("status") != "ok"
+                or result.get("store") != str(path)
+                or result.get("conversations") != []
+            ):
+                raise SystemExit(
+                    "demo: selected callboard returned an unexpected conversation list"
+                )
+        except (CallboardError, SystemExit) as error:
+            raise SystemExit(f"{error}\n{guidance}") from error
+
+
 def seed(cb: Callboard, target: Path, small: bool, rng: random.Random) -> None:
     for person in PEOPLE:
         cb.run("join", person, "--human")
@@ -164,6 +212,85 @@ def seed(cb: Callboard, target: Path, small: bool, rng: random.Random) -> None:
         cb.send(Post(first.sender, first.args, "release notes attached"), "--attach", str(notes))
         cb.send(Post(first.sender, first.args, MARKDOWN))
         cb.send(Post(first.sender, first.args, "that fixed it"), "--reply-to", first_id)
+        seed_federation(cb, target, utc_now())
+
+
+def draft(conversation: str, body: str, now: str) -> Message:
+    return Message(f"cb_{random_token()}", conversation, "enki", body, None, now)
+
+
+def settle_demo_work(conn: sqlite3.Connection, error: str | None = None) -> None:
+    work = next_work(conn, "studio", ())
+    if work is None or not settle_work(conn, work, error):
+        raise SystemExit("demo: could not settle the sample delivery")
+
+
+def seed_remote_group(conn: sqlite3.Connection, federation: Federation, now: str) -> None:
+    key = GroupKey("studio", "handoff", f"{1:032x}", 1)
+    local_recipient = f"{federation.machine}/enki"
+    by_studio = GroupReceiver(federation, "studio", f"cb_{random_token()}", now)
+    membership = GroupMembership(key, local_recipient, 1, True, False, "studio/alex", now)
+    receive_group(conn, membership, by_studio)
+    post = GroupPost(
+        Origin("studio", f"{2:032x}"),
+        "studio/alex",
+        "human",
+        "The studio build is ready to try.",
+        None,
+        now,
+        "none",
+    )
+    receive_group(conn, GroupEvent(key, post, local_recipient, 1, 2, False), by_studio)
+    sent = draft(GROUP_DEMO, "I can take the next check.", now)
+    send_to_group(conn, sent, (), federation, now=False)
+    settle_demo_work(conn)
+    origin = message_origin(conn, sent.id)
+    if origin is None:
+        raise SystemExit("demo: the sample group post has no origin")
+    report = GroupReport(
+        group=key,
+        origin=origin,
+        author=local_recipient,
+        destination="workshop/maya",
+        delivery=Delivery("failed", MEMBERSHIP_ENDED_UNCONFIRMED),
+        read_at=None,
+    )
+    receive_group(conn, report, by_studio)
+    pending = draft(GROUP_DEMO, "I will post the logs when the runner comes back.", now)
+    send_to_group(conn, pending, (), federation, now=False)
+
+
+def seed_federation(cb: Callboard, target: Path, now: str) -> None:
+    peer = Peer("studio", "demo", ("studio.invalid",), 22, target / "studio.key", target / "pins")
+    federation = Federation("demo", (peer,))
+    with closing(open_store(store_path(cb.env))) as conn:
+        pin_machine(conn, federation.machine)
+        incoming = Direct(
+            Origin("studio", f"{3:032x}"),
+            "studio/alex",
+            "demo/enki",
+            "human",
+            "I can reproduce the problem on the studio runner.",
+            None,
+            now,
+            "none",
+        )
+        receive_direct(conn, incoming, f"cb_{random_token()}")
+        for body, error in (
+            ("Thanks, I have the logs.", None),
+            ("Can you try the latest build?", "unknown_recipient"),
+        ):
+            queue_direct(
+                conn,
+                federation.machine,
+                draft(DIRECT_DEMO, body, now),
+                "studio/alex",
+                ping="none",
+            )
+            settle_demo_work(conn, error)
+        seed_remote_group(conn, federation, now)
+        pending = draft(DIRECT_DEMO, "The next build is ready.", now)
+        queue_direct(conn, federation.machine, pending, "studio/alex", ping="none")
 
 
 def live(cb: Callboard, small: bool, rng: random.Random) -> None:
@@ -201,6 +328,8 @@ def main(argv: Sequence[str]) -> int:
         command = shlex.split(args.callboard)
     except ValueError as error:
         raise SystemExit(f"demo: cannot read --callboard {args.callboard}: {error}") from error
+    if not args.small:
+        check_full_demo_command(command)
     wipe(target)
     (target / "data").mkdir(parents=True)
     (target / MARKER).write_text("seeded by app/scripts/demo.py\n", encoding="utf-8")

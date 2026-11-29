@@ -8,6 +8,7 @@ from callboard.cli.admin import admin
 from callboard.cli.chat import dm, group, mail
 from callboard.cli.commands import join, prune, who
 from callboard.cli.doctor import doctor
+from callboard.cli.federation import federation
 from callboard.cli.invitations import invite
 from callboard.cli.log import log
 from callboard.cli.parsing import TEXT_COMMANDS, json_requested, parse, text_operation
@@ -26,6 +27,7 @@ COMMANDS: Mapping[str, Command] = {
     "attachment": attachment,
     "dm": dm,
     "doctor": doctor,
+    "federation": federation,
     "group": group,
     "history": history,
     "inbox": inbox,
@@ -42,7 +44,15 @@ COMMANDS: Mapping[str, Command] = {
 }
 
 
-UNTRACED = frozenset({("log",)})
+UNTRACED = frozenset(
+    {
+        ("federation", "authorized-key"),
+        ("federation", "receive"),
+        ("federation", "service"),
+        ("federation", "worker"),
+        ("log",),
+    }
+)
 
 
 def installed_version() -> str:

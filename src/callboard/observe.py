@@ -1,10 +1,13 @@
+# ruff: noqa: S608 — SQL fragments are fixed by store schema; all values are bound.
 import hashlib
 import json
 import sqlite3
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
+from contextlib import closing
 
 from callboard.attachments import attachments_of
-from callboard.conversations import conversation, conversation_of
+from callboard.conversations import conversation_of
+from callboard.group_store import GROUP_POST_JOINS
 from callboard.messages import message_of
 from callboard.models import (
     ADMIN_BODY_LIMIT,
@@ -13,14 +16,49 @@ from callboard.models import (
     Batch,
     Conversation,
     ConversationSummary,
+    Delivery,
+    MessageStatus,
+    MessageUpdate,
     Page,
     Sequenced,
     Snapshot,
+    StatusBatch,
 )
-from callboard.store import has_screening_audit, read_transaction
+from callboard.receipts import delivery_details
+from callboard.store import has_screening_audit, read_transaction, schema_version
 
 MAX_BATCH = 200
 MAX_BODY_BYTES = 4_000_000
+MAX_DELIVERIES = 64
+MAX_TOTAL_DELIVERIES = 32_000
+PARTICIPANT_PEERS_SCHEMA = 6
+DELIVERY_SCHEMA = 8
+SHARED_GROUP_SCHEMA = 10
+OBSERVER_JOURNAL_SCHEMA = 12
+COMPACT_ADMISSION_SCHEMA = 13
+
+_LOCAL_MEMBER = """
+EXISTS (SELECT 1 FROM members AS member
+        WHERE member.conversation_id = {conversation} AND instr(member.handle, '/') = 0)
+"""
+_LOCAL_AUDIENCE = """
+EXISTS (SELECT 1 FROM group_audience AS a
+        WHERE a.message_id = m.id AND instr(a.handle, '/') = 0)
+"""
+_GROUP_FIELDS = """
+, CASE WHEN i.shared THEN g.position END AS group_position
+, g.submission, g.error AS submission_error
+, CASE WHEN m.parent_id IS NULL OR i.shared IS NOT 1 OR EXISTS (
+    SELECT 1 FROM {audience} AS child
+    WHERE child.message_id = m.id AND instr(child.handle, '/') = 0 AND EXISTS (
+        SELECT 1 FROM {audience} AS parent
+        WHERE parent.message_id = m.parent_id AND parent.handle = child.handle
+    )
+) THEN m.parent_id END AS visible_parent
+"""
+_LEGACY_LOCAL_MEMBER = """EXISTS (
+    SELECT 1 FROM group_legacy_members WHERE instance_id = i.id AND instr(handle, '/') = 0
+)"""
 
 
 def audit(conn: sqlite3.Connection, limit: int) -> list[AuditEvent]:
@@ -47,17 +85,117 @@ def audit(conn: sqlite3.Connection, limit: int) -> list[AuditEvent]:
         ]
 
 
-def _cursor(conn: sqlite3.Connection) -> int:
-    row = conn.execute("SELECT seq FROM sqlite_sequence WHERE name = 'messages'").fetchone()
+class _Scope:
+    def __init__(self, conn: sqlite3.Connection) -> None:
+        self.version = schema_version(conn)
+        self.peer_participants = self.version >= PARTICIPANT_PEERS_SCHEMA
+        self.deliveries = self.version >= DELIVERY_SCHEMA
+        self.shared_groups = self.version >= SHARED_GROUP_SCHEMA
+        self.revisioned = self.version >= OBSERVER_JOURNAL_SCHEMA
+        self.compact_admission = self.version >= COMPACT_ADMISSION_SCHEMA
+
+    @property
+    def group_placement(self) -> str:
+        return GROUP_POST_JOINS if self.shared_groups else ""
+
+    @property
+    def message_fields(self) -> str:
+        revision = ", j.revision" if self.revisioned else ""
+        audience = "group_post_audience" if self.compact_admission else "group_audience"
+        group = _GROUP_FIELDS.format(audience=audience) if self.shared_groups else ""
+        return group + revision
+
+    @property
+    def message_joins(self) -> str:
+        revisions = (
+            " LEFT JOIN observer_messages AS j ON j.message_id = m.id" if self.revisioned else ""
+        )
+        return self.group_placement + revisions
+
+    @property
+    def visible_message(self) -> str:
+        if not self.peer_participants:
+            return "1"
+        local = "instr(m.sender, '/') = 0 OR " + _LOCAL_MEMBER.format(
+            conversation="m.conversation_id"
+        )
+        if not self.shared_groups:
+            return f"({local})"
+        audience = "g.has_local_audience = 1" if self.revisioned else _LOCAL_AUDIENCE
+        if self.compact_admission:
+            audience += f" OR (g.position <= i.legacy_through AND {_LEGACY_LOCAL_MEMBER})"
+        return f"(CASE WHEN i.shared THEN ({audience}) ELSE ({local}) END)"
+
+    @property
+    def visible_conversation(self) -> str:
+        if not self.peer_participants:
+            return "1"
+        if self.revisioned:
+            history = """EXISTS (
+                SELECT 1 FROM group_instances AS i
+                JOIN group_posts AS g ON g.instance_id = i.id
+                WHERE i.conversation_id = c.id AND i.shared = 1 AND g.has_local_audience = 1
+            ) OR EXISTS (
+                SELECT 1 FROM messages AS m
+                LEFT JOIN group_posts AS g ON g.message_id = m.id
+                LEFT JOIN group_instances AS i ON i.id = g.instance_id
+                WHERE m.conversation_id = c.id AND instr(m.sender, '/') = 0 AND i.shared IS NOT 1
+            )"""
+        else:
+            history = f"""EXISTS (
+                SELECT 1 FROM messages AS m {self.group_placement}
+                WHERE m.conversation_id = c.id AND {self.visible_message}
+            )"""
+        if self.compact_admission:
+            history = f"""EXISTS (
+                SELECT 1 FROM group_instances AS i
+                WHERE i.conversation_id = c.id AND i.legacy_through > 0 AND {_LEGACY_LOCAL_MEMBER}
+                  AND EXISTS (SELECT 1 FROM group_posts AS g
+                              WHERE g.instance_id = i.id AND g.position <= i.legacy_through)
+            ) OR {history}"""
+        local = _LOCAL_MEMBER.format(conversation="c.id")
+        return f"(c.kind NOT IN ('dm', 'group') OR {local} OR {history})"
+
+
+def _cursor(conn: sqlite3.Connection, table: str) -> int:
+    row = conn.execute("SELECT seq FROM sqlite_sequence WHERE name = ?", (table,)).fetchone()
     return int(row[0]) if row else 0
 
 
-def _sequenced(row: sqlite3.Row) -> Sequenced:
-    return Sequenced(int(row["seq"]), message_of(row))
+def _statuses(
+    conn: sqlite3.Connection, scope: _Scope, rows: Sequence[sqlite3.Row]
+) -> dict[str, MessageStatus]:
+    if not scope.deliveries:
+        return {}
+    remaining = MAX_TOTAL_DELIVERIES
+    statuses = {}
+    for row in rows:
+        limit = min(MAX_DELIVERIES, remaining)
+        details = delivery_details(conn, row["id"], limit + 1, reports=scope.shared_groups)
+        statuses[row["id"]] = MessageStatus(
+            row["revision"] if scope.revisioned else None,
+            details[:limit],
+            len(details) > limit,
+        )
+        remaining -= min(limit, len(details))
+    return statuses
+
+
+def _sequenced(
+    conn: sqlite3.Connection, scope: _Scope, rows: Sequence[sqlite3.Row]
+) -> tuple[Sequenced, ...]:
+    statuses = _statuses(conn, scope, rows)
+    return tuple(
+        Sequenced(int(row["seq"]), message_of(row), statuses.get(row["id"], MessageStatus()))
+        for row in rows
+    )
 
 
 def _summaries(
-    conn: sqlite3.Connection, conversations: Sequence[Conversation], upto: int | None = None
+    conn: sqlite3.Connection,
+    scope: _Scope,
+    conversations: Sequence[Conversation],
+    upto: int | None = None,
 ) -> list[ConversationSummary]:
     ids = json.dumps([item.id for item in conversations])
     members: dict[str, list[str]] = {item.id: [] for item in conversations}
@@ -70,19 +208,20 @@ def _summaries(
     stats = {
         row[0]: (int(row[1]), int(row[2]), int(row[3]))
         for row in conn.execute(
-            "SELECT conversation_id, count(*), min(seq), max(seq) FROM messages"
-            " WHERE conversation_id IN (SELECT value FROM json_each(?))"
-            " AND (? IS NULL OR seq <= ?) GROUP BY conversation_id",
+            f"""SELECT m.conversation_id, count(*), min(m.seq), max(m.seq)
+                FROM messages AS m {scope.group_placement}
+                WHERE m.conversation_id IN (SELECT value FROM json_each(?))
+                AND (? IS NULL OR m.seq <= ?) AND {scope.visible_message}
+                GROUP BY m.conversation_id""",
             (ids, upto, upto),
         )
     }
-    lasts = {
-        row["conversation_id"]: _sequenced(row)
-        for row in conn.execute(
-            "SELECT * FROM messages WHERE seq IN (SELECT value FROM json_each(?))",
-            (json.dumps([last for _, _, last in stats.values()]),),
-        )
-    }
+    last_rows = conn.execute(
+        f"""SELECT m.* {scope.message_fields} FROM messages AS m {scope.message_joins}
+            WHERE m.seq IN (SELECT value FROM json_each(?)) ORDER BY m.seq DESC""",
+        (json.dumps([last for _, _, last in stats.values()]),),
+    ).fetchall()
+    lasts = {item.message.conversation_id: item for item in _sequenced(conn, scope, last_rows)}
     return [
         ConversationSummary(
             item,
@@ -102,10 +241,17 @@ def _recency(summary: ConversationSummary) -> tuple[int, int, str]:
 
 
 def _snapshot(conn: sqlite3.Connection) -> Snapshot:
-    cursor = _cursor(conn)
-    conversations = [conversation_of(row) for row in conn.execute("SELECT * FROM conversations")]
-    summaries = _summaries(conn, conversations)
-    return Snapshot(cursor, tuple(sorted(summaries, key=_recency)))
+    scope = _Scope(conn)
+    cursor = _cursor(conn, "messages")
+    status_cursor = _cursor(conn, "observer_messages") if scope.revisioned else None
+    conversations = [
+        conversation_of(row)
+        for row in conn.execute(
+            f"SELECT c.* FROM conversations AS c WHERE {scope.visible_conversation}"
+        )
+    ]
+    summaries = _summaries(conn, scope, conversations)
+    return Snapshot(cursor, tuple(sorted(summaries, key=_recency)), status_cursor)
 
 
 def snapshot(conn: sqlite3.Connection) -> Snapshot:
@@ -118,35 +264,80 @@ def snapshot_with_fingerprint(conn: sqlite3.Connection) -> tuple[Snapshot, str]:
         return _snapshot(conn), _fingerprint(conn)
 
 
+def _visible_conversation(
+    conn: sqlite3.Connection, scope: _Scope, conversation_id: str
+) -> sqlite3.Row | None:
+    found: sqlite3.Row | None = conn.execute(
+        f"SELECT c.* FROM conversations AS c WHERE c.id = ? AND {scope.visible_conversation}",
+        (conversation_id,),
+    ).fetchone()
+    return found
+
+
 def page(
-    conn: sqlite3.Connection, conversation_id: str, *, before: int | None, limit: int
+    conn: sqlite3.Connection,
+    conversation_id: str,
+    *,
+    before: int | None,
+    limit: int,
+    include_summary: bool = True,
 ) -> Page | None:
     with read_transaction(conn):
-        found = conversation(conn, conversation_id)
+        scope = _Scope(conn)
+        found = _visible_conversation(conn, scope, conversation_id)
         if found is None:
             return None
-        summary = _summaries(conn, [found])[0]
-        rows = conn.execute(
-            "SELECT * FROM messages WHERE conversation_id = ?"
-            " AND (? IS NULL OR seq < ?) ORDER BY seq DESC LIMIT ?",
-            (conversation_id, before, before, limit),
-        ).fetchall()
-        items = tuple(_sequenced(row) for row in reversed(_capped(rows)))
-        more = bool(items) and bool(
+        summary = _summaries(conn, scope, [conversation_of(found)])[0] if include_summary else None
+        seek = "" if before is None else "AND m.seq < :before"
+        with closing(
             conn.execute(
-                "SELECT EXISTS (SELECT 1 FROM messages WHERE conversation_id = ? AND seq < ?)",
-                (conversation_id, items[0].seq),
-            ).fetchone()[0]
-        )
+                f"""SELECT m.* {scope.message_fields} FROM messages AS m {scope.message_joins}
+                    WHERE m.conversation_id = :conversation {seek}
+                    AND {scope.visible_message} ORDER BY m.seq DESC LIMIT :limit""",
+                {"conversation": conversation_id, "before": before, "limit": limit + 1},
+            )
+        ) as rows:
+            selected, more = _capped(rows, limit)
+        items = _sequenced(conn, scope, list(reversed(selected)))
         files = attachments_of(conn, [item.message.id for item in items])
     return Page(summary, items, files, more)
 
 
+def message_statuses(
+    conn: sqlite3.Connection, conversation_id: str, message_ids: Sequence[str]
+) -> tuple[MessageUpdate, ...] | None:
+    with read_transaction(conn):
+        scope = _Scope(conn)
+        if _visible_conversation(conn, scope, conversation_id) is None:
+            return None
+        if not scope.revisioned:
+            return ()
+        selected = conn.execute(
+            f"""SELECT m.id, m.seq, m.conversation_id, m.parent_id {scope.message_fields}
+                FROM json_each(:ids) AS ids
+                CROSS JOIN messages AS m ON m.id = ids.value
+                JOIN observer_messages AS j ON j.message_id = m.id
+                {scope.group_placement}
+                WHERE m.conversation_id = :conversation AND {scope.visible_message}
+                ORDER BY m.seq""",
+            {"ids": json.dumps(list(dict.fromkeys(message_ids))), "conversation": conversation_id},
+        ).fetchall()
+        return _updates(conn, scope, selected)
+
+
 def _fingerprint(conn: sqlite3.Connection) -> str:
+    scope = _Scope(conn)
     digest = hashlib.sha256()
-    conversations = conn.execute("SELECT id, created_at FROM conversations ORDER BY id")
+    digest.update(str(scope.version).encode())
+    conversations = conn.execute(
+        "SELECT c.id, c.created_at FROM conversations AS c"
+        f" WHERE {scope.visible_conversation} ORDER BY c.id"
+    ).fetchall()
     members = conn.execute(
-        "SELECT conversation_id, handle FROM members ORDER BY conversation_id, handle"
+        """SELECT conversation_id, handle FROM members
+           WHERE conversation_id IN (SELECT value FROM json_each(?))
+           ORDER BY conversation_id, handle""",
+        (json.dumps([row["id"] for row in conversations]),),
     )
     digest.update(json.dumps([[*row] for row in conversations]).encode())
     digest.update(json.dumps([[*row] for row in members]).encode())
@@ -162,23 +353,31 @@ def _encoded_size(body: str) -> int:
     return len(json.dumps(body[:ADMIN_BODY_LIMIT], ensure_ascii=False).encode())
 
 
-def _capped(rows: Sequence[sqlite3.Row]) -> list[sqlite3.Row]:
+def _capped(rows: Iterable[sqlite3.Row], limit: int) -> tuple[list[sqlite3.Row], bool]:
     taken: list[sqlite3.Row] = []
     size = 0
     for row in rows:
+        if len(taken) == limit:
+            return taken, True
         size += _encoded_size(row["body"])
         if taken and size > MAX_BODY_BYTES:
-            break
+            return taken, True
         taken.append(row)
-    return taken
+    return taken, False
 
 
 def batch(conn: sqlite3.Connection, cursor: int) -> tuple[Batch, str]:
     with read_transaction(conn):
-        rows = conn.execute(
-            "SELECT * FROM messages WHERE seq > ? ORDER BY seq LIMIT ?", (cursor, MAX_BATCH + 1)
-        ).fetchall()
-        items = tuple(_sequenced(row) for row in _capped(rows[:MAX_BATCH]))
+        scope = _Scope(conn)
+        with closing(
+            conn.execute(
+                f"""SELECT m.* {scope.message_fields} FROM messages AS m {scope.message_joins}
+                    WHERE m.seq > ? AND {scope.visible_message} ORDER BY m.seq LIMIT ?""",
+                (cursor, MAX_BATCH + 1),
+            )
+        ) as rows:
+            selected, full = _capped(rows, MAX_BATCH)
+        items = _sequenced(conn, scope, selected)
         last = items[-1].seq if items else cursor
         touched = [
             conversation_of(row)
@@ -187,8 +386,50 @@ def batch(conn: sqlite3.Connection, cursor: int) -> tuple[Batch, str]:
                 (json.dumps(sorted({item.message.conversation_id for item in items})),),
             )
         ]
-        summaries = _summaries(conn, touched, last)
+        summaries = _summaries(conn, scope, touched, last)
         files = attachments_of(conn, [item.message.id for item in items])
         found = _fingerprint(conn)
-    full = len(items) < len(rows)
-    return Batch(last, items, files, tuple(sorted(summaries, key=_recency)), full), found
+        scanned = last if full else _cursor(conn, "messages")
+    return Batch(last, items, files, tuple(sorted(summaries, key=_recency)), full, scanned), found
+
+
+def _updates(
+    conn: sqlite3.Connection, scope: _Scope, rows: Sequence[sqlite3.Row]
+) -> tuple[MessageUpdate, ...]:
+    statuses = _statuses(conn, scope, rows)
+    return tuple(
+        MessageUpdate(
+            row["id"],
+            row["conversation_id"],
+            int(row["seq"]),
+            row["visible_parent"],
+            row["group_position"],
+            None
+            if row["submission"] is None
+            else Delivery(row["submission"], row["submission_error"]),
+            statuses[row["id"]],
+        )
+        for row in rows
+    )
+
+
+def status_changes(conn: sqlite3.Connection, revision: int, found: Batch) -> StatusBatch:
+    with read_transaction(conn):
+        scope = _Scope(conn)
+        if not scope.revisioned:
+            return StatusBatch(revision, ())
+        rows = conn.execute(
+            f"""SELECT m.id, m.seq, m.conversation_id, m.parent_id {scope.message_fields}
+                FROM observer_messages AS j JOIN messages AS m ON m.id = j.message_id
+                {scope.group_placement}
+                WHERE j.revision > ? AND m.seq <= ? AND {scope.visible_message}
+                ORDER BY j.revision LIMIT ?""",
+            (revision, found.scanned, MAX_BATCH + 1),
+        ).fetchall()
+        updated = rows[:MAX_BATCH]
+        full = len(updated) < len(rows)
+        cursor = int(updated[-1]["revision"]) if full else _cursor(conn, "observer_messages")
+        included = {item.message.id: item.status.revision for item in found.messages}
+        changed = [row for row in updated if included.get(row["id"]) != row["revision"]]
+        updates = _updates(conn, scope, changed)
+    return StatusBatch(cursor, updates, full)

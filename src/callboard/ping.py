@@ -1,3 +1,4 @@
+# ruff: noqa: S608 — SQL fragments are fixed and values are bound.
 import json
 import math
 import sqlite3
@@ -12,6 +13,7 @@ from typing import Literal
 from callboard.bellhop_client import (
     COMMAND_SECONDS,
     TEXT_LIMIT,
+    BellhopDeadlineExpired,
     BellhopTimeout,
     Caller,
     Reply,
@@ -22,10 +24,11 @@ from callboard.bellhop_client import (
     parse_status,
     warnings_of,
 )
+from callboard.config import Federation, Peer
 from callboard.errors import CallboardError
 from callboard.models import SCREENING_WARNING, BellhopMessage, Invitation, PingState
 from callboard.refs import INVITATION_ID
-from callboard.store import invitation_with_current_receipt, write
+from callboard.store import invitation_with_current_receipt, pinned_machine, write
 from callboard.text import one_line, shortened, visible
 
 MAX_PARALLEL = 8
@@ -44,6 +47,29 @@ MISMATCH = (
 )
 OUTCOME_UNKNOWN = "the outcome is unknown; callboard doctor --reping settles it"
 STATE_ORDER = "|pending|sending|sent|failed|confirmed|read|"
+REMOTE_RING_LIMIT = 64
+PENDING_RING = "r.ping != 'none' AND r.ping_state = 'pending' AND r.bellhop_id IS NULL"
+CURRENT_ADMISSION = """(NOT EXISTS (
+    SELECT 1 FROM group_posts AS gp JOIN group_instances AS gi ON gi.id = gp.instance_id
+    WHERE gp.message_id = r.message_id AND gi.shared
+  ) OR EXISTS (
+    SELECT 1 FROM group_posts AS gp
+    JOIN group_post_audience AS ga ON ga.message_id = gp.message_id AND ga.handle = r.recipient
+    JOIN group_memberships AS gm ON gm.instance_id = gp.instance_id AND gm.handle = ga.handle
+    WHERE gp.message_id = r.message_id AND gm.active AND gm.revision = ga.revision
+  ))"""
+REMOTE_PENDING = f"""SELECT r.message_id, r.recipient, r.ping, p.route, m.sender,
+  m.flagged, c.kind, c.name, CASE WHEN c.subject_flagged = 0 THEN c.subject END AS subject,
+  o.relay_peer, o.machine AS author_machine
+FROM receipts AS r
+CROSS JOIN message_origins AS o ON o.message_id = r.message_id
+CROSS JOIN participants AS p ON p.handle = r.recipient
+CROSS JOIN messages AS m ON m.id = r.message_id
+CROSS JOIN conversations AS c ON c.id = m.conversation_id
+WHERE {PENDING_RING} AND r.read_at IS NULL
+  AND p.route IS NOT NULL AND p.peer IS NULL AND p.kind = 'agent'
+  AND p.pruned_at IS NULL
+  AND {CURRENT_ADMISSION}"""
 
 
 @dataclass(frozen=True)
@@ -55,6 +81,8 @@ class Ring:
     sender: str
     text: str
     session_only: bool = False
+    allow_wake: bool = True
+    remote: bool = False
 
 
 @dataclass(frozen=True)
@@ -63,6 +91,7 @@ class Rung:
     bellhop: BellhopMessage | None
     failed: bool
     warnings: tuple[str, ...]
+    attempted: bool = True
 
 
 def label(kind: str, name: str | None, subject: str | None) -> str:
@@ -98,7 +127,7 @@ def _warning_ping(message_id: str) -> str:
 
 
 def wakes(ring: Ring) -> bool:
-    return not ring.session_only and ring.level in {"idle", "now"}
+    return not ring.session_only and ring.allow_wake and ring.level in {"idle", "now"}
 
 
 def confirm_seconds(remaining: float) -> float:
@@ -119,7 +148,7 @@ def send_arguments(ring: Ring, confirm: float = CONFIRM_SECONDS) -> list[str]:
         *wake,
         "--or-hold",
         "--from",
-        ring.sender,
+        "callboard-federation" if ring.remote else ring.sender,
         "--key",
         f"{ring.message_id}:{ring.recipient}",
         "--confirm",
@@ -129,24 +158,26 @@ def send_arguments(ring: Ring, confirm: float = CONFIRM_SECONDS) -> list[str]:
     ]
 
 
-PENDING_MESSAGES = """SELECT r.message_id, r.recipient, r.ping, r.inline, p.route, m.sender, m.body,
-  m.flagged,
-  c.kind, c.name, CASE WHEN c.subject_flagged = 0 THEN c.subject END AS subject,
+def _pending_rows(conn: sqlite3.Connection, message_ids: Sequence[str] | None) -> sqlite3.Cursor:
+    return conn.execute(
+        f"""SELECT r.message_id, r.recipient, r.ping, r.inline, p.route, m.sender, m.body,
+  m.flagged, c.kind, c.name, CASE WHEN c.subject_flagged = 0 THEN c.subject END AS subject,
   (SELECT count(*) FROM attachments a WHERE a.message_id = m.id) AS attachments
 FROM receipts r
 JOIN messages m ON m.id = r.message_id
 JOIN conversations c ON c.id = m.conversation_id
 JOIN participants p ON p.handle = r.recipient
-WHERE r.ping != 'none' AND r.ping_state = 'pending' AND r.bellhop_id IS NULL
-  AND p.route IS NOT NULL AND p.pruned_at IS NULL"""
-
-
-def _pending_messages(conn: sqlite3.Connection, ids: list[str] | None = None) -> list[Ring]:
-    match = "" if ids is None else " AND r.message_id IN (SELECT value FROM json_each(?))"
-    rows = conn.execute(
-        PENDING_MESSAGES + match + " ORDER BY m.seq, r.recipient",
-        () if ids is None else (json.dumps(ids),),
+LEFT JOIN message_origins o ON o.message_id = m.id
+WHERE {PENDING_RING} AND o.relay_peer IS NULL
+  AND p.route IS NOT NULL AND p.peer IS NULL AND p.pruned_at IS NULL
+  AND (:all OR r.message_id IN (SELECT value FROM json_each(:ids)))
+  AND {CURRENT_ADMISSION}
+ORDER BY m.seq, r.recipient""",
+        {"all": message_ids is None, "ids": json.dumps(message_ids or [])},
     )
+
+
+def _pending_messages(conn: sqlite3.Connection, message_ids: Sequence[str] | None) -> list[Ring]:
     return [
         Ring(
             row["message_id"],
@@ -165,7 +196,7 @@ def _pending_messages(conn: sqlite3.Connection, ids: list[str] | None = None) ->
                 inline=bool(row["inline"]),
             ),
         )
-        for row in rows
+        for row in _pending_rows(conn, message_ids)
     ]
 
 
@@ -197,13 +228,33 @@ def _pending_invitations(conn: sqlite3.Connection, ids: list[str] | None = None)
 
 def pending_rings(conn: sqlite3.Connection, message_ids: Sequence[str] | None) -> list[Ring]:
     if message_ids is None:
-        return [*_pending_messages(conn), *_pending_invitations(conn)]
+        return [*_pending_messages(conn, None), *_pending_invitations(conn)]
     ordinary = [identifier for identifier in message_ids if not INVITATION_ID.fullmatch(identifier)]
     invites = [identifier for identifier in message_ids if INVITATION_ID.fullmatch(identifier)]
     return [
         *(_pending_messages(conn, ordinary) if ordinary else []),
         *(_pending_invitations(conn, invites) if invites else []),
     ]
+
+
+def _remote_ring(row: sqlite3.Row, peer: Peer) -> Ring:
+    message_id = row["message_id"]
+    where = label(row["kind"], row["name"], row["subject"])
+    sender = row["sender"]
+    if "/" not in sender:
+        sender = f"{row['author_machine']}/{sender}"
+    warning = f"; {SCREENING_WARNING}" if row["flagged"] else ""
+    return Ring(
+        message_id,
+        row["recipient"],
+        row["route"],
+        "now" if row["ping"] == "now" and peer.allow_interrupt else "idle",
+        sender,
+        f"callboard {message_id} remote {where} from {sender}{warning};"
+        f" read: callboard read {message_id}",
+        allow_wake=peer.allow_wake,
+        remote=True,
+    )
 
 
 def _held(ring: Ring, stored: BellhopMessage) -> bool:
@@ -272,21 +323,11 @@ def ring_one(
         )
     except BellhopTimeout as error:
         return Rung(ring, None, False, (f"{who}: {error}; {OUTCOME_UNKNOWN}",))
+    except BellhopDeadlineExpired as error:
+        return Rung(ring, None, False, (f"{who}: {error}",), attempted=False)
     except CallboardError as error:
         return Rung(ring, None, False, (f"{who}: {error}",))
     return _from_reply(ring, reply)
-
-
-def ring_all(rings: Sequence[Ring], caller: Caller) -> list[Rung]:
-    if not rings:
-        return []
-    cancel = threading.Event()
-    with ThreadPoolExecutor(max_workers=min(MAX_PARALLEL, len(rings))) as pool:
-        try:
-            return list(pool.map(lambda ring: ring_one(ring, caller, cancel), rings))
-        except BaseException:
-            cancel.set()
-            raise
 
 
 def _state(rung: Rung) -> PingState | None:
@@ -312,11 +353,13 @@ UPDATE_INVITATION = (
 def record(conn: sqlite3.Connection, rungs: Sequence[Rung], now: str) -> None:
     updates = [
         (
-            INVITATION_ID.fullmatch(rung.ring.message_id) is not None,
+            rung.ring.session_only,
             {
                 "bellhop_id": rung.bellhop.id if rung.bellhop else None,
                 "effective_ping": _effective_ping(rung.bellhop),
                 "state": state,
+                "ping": rung.ring.level if rung.ring.remote else None,
+                "submitted_at": now if rung.ring.remote and rung.bellhop else None,
                 "read_at": now if rung.bellhop and rung.bellhop.state in READ_STATES else None,
                 "message_id": rung.ring.message_id,
                 "recipient": rung.ring.recipient,
@@ -326,26 +369,105 @@ def record(conn: sqlite3.Connection, rungs: Sequence[Rung], now: str) -> None:
         for rung in rungs
         if (state := _state(rung)) is not None
     ]
-    if not updates:
+    deferred = [
+        (rung.ring.message_id, rung.ring.recipient)
+        for rung in rungs
+        if rung.ring.remote and rung.attempted and _state(rung) is None
+    ]
+    if not updates and not deferred:
         return
     with write(conn):
         conn.executemany(
-            "UPDATE receipts SET bellhop_id = coalesce(:bellhop_id, bellhop_id),"
-            " ping_state = :state,"
+            "UPDATE receipts SET bellhop_id = :bellhop_id,"
+            " bellhop_submitted_at = coalesce(bellhop_submitted_at, :submitted_at),"
+            " ping_state = :state, ping = coalesce(:ping, ping),"
             " read_at = CASE WHEN inline = 1 AND read_at IS NULL THEN :read_at ELSE read_at END"
             " WHERE message_id = :message_id AND recipient = :recipient"
-            " AND instr(:order, '|' || ping_state || '|') <= instr(:order, '|' || :state || '|')",
+            " AND ((bellhop_id IS NULL AND :bellhop_id IS NOT NULL)"
+            " OR (bellhop_id IS :bellhop_id"
+            " AND instr(:order, '|' || ping_state || '|') <= instr(:order, '|' || :state || '|')))",
             [params for is_invitation, params in updates if not is_invitation],
         )
         conn.executemany(
             UPDATE_INVITATION, [params for is_invitation, params in updates if is_invitation]
+        )
+        conn.executemany(
+            "UPDATE receipts SET remote_ring_deferrals = remote_ring_deferrals + 1"
+            " WHERE message_id = ? AND recipient = ?"
+            " AND ping_state = 'pending' AND bellhop_id IS NULL",
+            deferred,
         )
 
 
 def ring_messages(
     conn: sqlite3.Connection, message_ids: Sequence[str] | None, caller: Caller, now: str
 ) -> tuple[int, list[str]]:
-    rungs = ring_all(pending_rings(conn, message_ids), caller)
+    return _ring_and_record(
+        conn,
+        pending_rings(conn, message_ids),
+        lambda ring, cancel: ring_one(ring, caller, cancel),
+        now,
+    )
+
+
+def ring_remote_messages(
+    conn: sqlite3.Connection,
+    federation: Federation,
+    caller: Caller,
+    now: str,
+    *,
+    reload: Callable[[], Federation | None] | None = None,
+) -> tuple[int, list[str]]:
+    policies = {peer.name: peer for peer in federation.peers}
+    if not policies or pinned_machine(conn) != federation.machine:
+        return 0, []
+    rows = conn.execute(
+        REMOTE_PENDING + " AND o.relay_peer IN (SELECT value FROM json_each(?))"
+        " ORDER BY r.remote_ring_deferrals, r.rowid LIMIT ?",
+        (json.dumps(list(policies)), REMOTE_RING_LIMIT),
+    ).fetchall()
+    lookup_lock = threading.Lock()
+
+    def submit(row: sqlite3.Row, cancel: threading.Event) -> Rung | None:
+        sender = row["relay_peer"]
+        try:
+            current = reload() if reload is not None else federation
+        except CallboardError as error:
+            ring = _remote_ring(row, policies[sender])
+            return Rung(ring, None, False, (str(error),), attempted=False)
+        if current is None or current.machine != federation.machine:
+            return None
+        peer = next((peer for peer in current.peers if peer.name == sender), None)
+        if peer is None:
+            return None
+        with lookup_lock:
+            current_row = conn.execute(
+                REMOTE_PENDING + " AND r.message_id = ? AND r.recipient = ? AND o.relay_peer = ?"
+                " AND EXISTS (SELECT 1 FROM meta WHERE key = 'federation_machine' AND value = ?)",
+                (row["message_id"], row["recipient"], sender, current.machine),
+            ).fetchone()
+        if current_row is None:
+            return None
+        return ring_one(_remote_ring(current_row, peer), caller, cancel)
+
+    return _ring_and_record(conn, rows, submit, now)
+
+
+def _ring_and_record[T](
+    conn: sqlite3.Connection,
+    items: Sequence[T],
+    submit: Callable[[T, threading.Event], Rung | None],
+    now: str,
+) -> tuple[int, list[str]]:
+    if not items:
+        return 0, []
+    cancel = threading.Event()
+    with ThreadPoolExecutor(max_workers=min(MAX_PARALLEL, len(items))) as pool:
+        try:
+            rungs = [rung for rung in pool.map(lambda item: submit(item, cancel), items) if rung]
+        except BaseException:
+            cancel.set()
+            raise
     record(conn, rungs, now)
     answered = [rung for rung in rungs if rung.bellhop is not None or rung.failed]
     return len(answered), [warning for rung in rungs for warning in rung.warnings]
@@ -363,7 +485,8 @@ REFRESHABLE = {
 }
 REFRESHABLE_FILTER = (
     " AND r.bellhop_id IS NOT NULL AND r.ping != 'hold'"
-    " AND r.ping_state IN ('pending', 'sending', 'sent') AND m.created_at >= ?"
+    " AND r.ping_state IN ('pending', 'sending', 'sent')"
+    " AND coalesce(r.bellhop_submitted_at, m.created_at) >= ?"
     " ORDER BY r.bellhop_id"
 )
 

@@ -45,6 +45,45 @@ struct CallboardClientTests {
         }
     }
 
+    @Test func messagesDecodesAHistoryPageWithoutItsSummary() async throws {
+        let script = #"echo '{"schema_version":1,"status":"ok","warnings":[],"messages":[],"more":true}'"#
+        try await CallboardStub.with(script: script) { stub in
+            let client = CallboardClient(command: stub.command)
+            let page = try await client.messages(conversationId: "group:ops", before: 42, limit: 7)
+            #expect(page.messages.isEmpty)
+            #expect(page.more)
+            #expect(stub.arguments == [
+                "admin", "history", "group:ops", "--limit", "7", "--before", "42", "--messages-only", "--json"
+            ])
+        }
+    }
+
+    @Test func anOlderExecutableStillServesHistory() async throws {
+        let script = try """
+        case " $* " in *" --messages-only "*) echo 'usage: callboard admin history' >&2; exit 2;; esac
+        \(serve("admin-history"))
+        """
+        try await CallboardStub.with(script: script) { stub in
+            let client = CallboardClient(command: stub.command)
+            let page = try await client.messages(conversationId: "group:ops", before: nil, limit: 50)
+            #expect(page.messages.map(\.seq) == [2, 3])
+            #expect(stub.arguments == ["admin", "history", "group:ops", "--limit", "50", "--json"])
+        }
+    }
+
+    @Test func messageStatusChunksIdsAtTheCommandLimit() async throws {
+        let script = #"""
+        printf '{"schema_version":1,"status":"ok","warnings":[],"updates":[{"id":"%s","conversation_id":"group:ops","seq":1,"status_revision":8}]}' "$4"
+        """#
+        try await CallboardStub.with(script: script) { stub in
+            let client = CallboardClient(command: stub.command)
+            let ids = (1 ... 201).map { "cb_\($0)" }
+            let updates = try await client.messageStatuses(conversationId: "group:ops", ids: ids)
+            #expect(updates?.map(\.id) == ["cb_1", "cb_201"])
+            #expect(stub.arguments == ["admin", "message-status", "group:ops", "cb_201", "--json"])
+        }
+    }
+
     @Test func commandEnvironmentReachesTheChild() async throws {
         let fixture = try Fixture.url("admin-history").path
         let script = "sed \"s|/home/u/.local/share/callboard/callboard.sqlite|$STUB_MARK|\" '\(fixture)'"

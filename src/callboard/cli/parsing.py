@@ -1,5 +1,6 @@
 import argparse
 from collections.abc import Callable, Sequence
+from pathlib import Path
 from typing import Any, NoReturn
 
 from callboard.errors import CallboardError
@@ -85,6 +86,7 @@ def build_parser() -> argparse.ArgumentParser:
     _add_reading(commands)
     _add_admin(commands)
     _add_security(commands)
+    _add_federation(commands)
     return parser
 
 
@@ -148,7 +150,7 @@ def _handles(text: str) -> list[str]:
 
 def _add_chat(commands: "argparse._SubParsersAction[_Parser]") -> None:
     dm = commands.add_parser("dm", parents=[_as_flag()], help="send a direct message")
-    dm.add_argument("to", metavar="HANDLE")
+    dm.add_argument("to", metavar="HANDLE", help="local handle or peer/handle")
     dm.add_argument("text", nargs="?", metavar="TEXT", help="message text; stdin when omitted")
     ringing = dm.add_mutually_exclusive_group()
     ringing.add_argument("--now", action="store_true", help="ring as an interrupt")
@@ -167,6 +169,9 @@ def _add_chat(commands: "argparse._SubParsersAction[_Parser]") -> None:
     create.add_argument("name")
     create.add_argument("--members", type=_handles, action="extend", default=[], metavar="A,B,C")
     create.add_argument("--open", action="store_true", help="let any participant join")
+    create.add_argument(
+        "--remote-open", action="store_true", help="let participants on paired machines join"
+    )
     create.add_argument("--project", metavar="P")
     create.add_argument("--json", action="store_true", help="print one JSON object")
     join = actions.add_parser("join", parents=[_as_flag()], help="join an open group")
@@ -288,6 +293,17 @@ def _add_admin(commands: "argparse._SubParsersAction[_Parser]") -> None:
         help=f"how many messages, at most {MAX_ADMIN_LIMIT}",
     )
     history.add_argument("--json", action="store_true", help="print one JSON object")
+    history.add_argument(
+        "--messages-only", action="store_true", help="omit the conversation summary"
+    )
+    statuses = actions.add_parser(
+        "message-status", parents=[_rejected_as()], help="show current status for selected messages"
+    )
+    statuses.add_argument("conversation_id", metavar="CONVERSATION_ID")
+    statuses.add_argument("message_ids", nargs="+", metavar="MESSAGE_ID")
+    statuses.add_argument(
+        "--json", action="store_true", required=True, help="print one JSON object"
+    )
     watch = actions.add_parser(
         "watch", parents=[_rejected_as()], help="stream new messages as they arrive"
     )
@@ -324,6 +340,42 @@ def _add_security(commands: "argparse._SubParsersAction[_Parser]") -> None:
         "--reject-threshold", type=float, metavar="SCORE", help="minimum score to reject"
     )
     setup.add_argument("--json", action="store_true", help="print one JSON object")
+
+
+def _add_federation(commands: "argparse._SubParsersAction[_Parser]") -> None:
+    federation = commands.add_parser("federation", help="exchange messages with paired peers")
+    actions = federation.add_subparsers(dest="action", metavar="ACTION", parser_class=_Parser)
+    actions.required = True
+    sync_help = "process pending remote notifications, refresh directories, and drain outgoing work"
+    sync = actions.add_parser("sync", help=sync_help, description=sync_help)
+    sync.add_argument("peer", nargs="?", metavar="PEER")
+    sync.add_argument("--json", action="store_true", help="print one JSON object")
+    receive = actions.add_parser(
+        "receive", help="receive one exchange through an SSH forced command"
+    )
+    receive.add_argument("peer", metavar="PEER")
+    worker = actions.add_parser("worker", help="deliver and notify continuously for one store")
+    service = actions.add_parser("service", help="print a per-user worker service definition")
+    service.add_argument("manager", choices=("launchd", "systemd"))
+    service.add_argument(
+        "--bin-dir",
+        type=Path,
+        action="append",
+        default=[],
+        metavar="ABSOLUTE_PATH",
+        help="add a trusted directory for Bellhop's helper programs; repeatable",
+    )
+    authorize = actions.add_parser("authorized-key", help="print a restricted SSH authorized key")
+    authorize.add_argument("peer", metavar="PEER")
+    authorize.add_argument("--public-key", required=True, type=Path, metavar="FILE")
+    for command in (receive, worker):
+        command.add_argument("--config", required=True, type=Path, metavar="ABSOLUTE_PATH")
+        command.add_argument("--store", required=True, type=Path, metavar="ABSOLUTE_PATH")
+    for command in (worker, service):
+        command.add_argument("--bellhop", required=True, type=Path, metavar="ABSOLUTE_PATH")
+    for command in (service, authorize):
+        command.add_argument("--program", required=True, type=Path, metavar="ABSOLUTE_PATH")
+    worker.add_argument("--syslog", action="store_true", help=argparse.SUPPRESS)
 
 
 def _utf8(argument: str) -> bool:

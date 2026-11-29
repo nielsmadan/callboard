@@ -2,9 +2,9 @@ import sqlite3
 from collections.abc import Sequence
 
 from callboard.errors import CallboardError
-from callboard.models import Conversation, NewGroup
+from callboard.models import Conversation, NewGroup, Participant
 from callboard.refs import dm_id, ref_of
-from callboard.store import participant, write
+from callboard.store import addressable_participant
 
 
 def conversation_of(row: sqlite3.Row) -> Conversation:
@@ -55,8 +55,15 @@ def require_member(conn: sqlite3.Connection, conversation_id: str, handle: str) 
     return found
 
 
+def require_participant(conn: sqlite3.Connection, handle: str) -> Participant:
+    found = addressable_participant(conn, handle)
+    if found is None:
+        raise CallboardError(f"no participant '{handle}'", code="unknown_handle")
+    return found
+
+
 def require_participants(conn: sqlite3.Connection, handles: Sequence[str]) -> None:
-    unknown = [handle for handle in handles if participant(conn, handle) is None]
+    unknown = [handle for handle in handles if addressable_participant(conn, handle) is None]
     if unknown:
         raise CallboardError(
             f"no participant {', '.join(repr(handle) for handle in unknown)}",
@@ -80,81 +87,86 @@ def ensure_dm(conn: sqlite3.Connection, sender: str, recipient: str, now: str) -
 
 
 def create_group(
-    conn: sqlite3.Connection, group: NewGroup, creator: str, handles: Sequence[str], now: str
+    conn: sqlite3.Connection,
+    group: NewGroup,
+    creator: str,
+    handles: Sequence[str],
+    now: str,
+    *,
+    reuse: bool = False,
+) -> Conversation:
+    everyone = sorted({creator, *handles})
+    require_participants(conn, everyone)
+    created = define_group(conn, group, creator, now, reuse=reuse)
+    conn.executemany(
+        "INSERT INTO members (conversation_id, handle, role, joined_at) VALUES (?, ?, 'member', ?)",
+        [(created.id, handle, now) for handle in everyone],
+    )
+    return created
+
+
+def define_group(
+    conn: sqlite3.Connection, group: NewGroup, creator: str, now: str, *, reuse: bool
 ) -> Conversation:
     conversation_id = f"group:{group.name}"
-    everyone = sorted({creator, *handles})
-    with write(conn):
-        require_participants(conn, everyone)
-        if conversation(conn, conversation_id) is not None:
-            raise CallboardError(f"{conversation_id} already exists", code="group_exists")
-        conn.execute(
-            "INSERT INTO conversations (id, kind, name, project, created_by, created_at, open)"
-            " VALUES (?, 'group', ?, ?, ?, ?, ?)",
-            (conversation_id, group.name, group.project, creator, now, int(group.joinable)),
-        )
-        conn.executemany(
-            "INSERT INTO members (conversation_id, handle, role, joined_at)"
-            " VALUES (?, ?, 'member', ?)",
-            [(conversation_id, handle, now) for handle in everyone],
-        )
+    if not reuse and conversation(conn, conversation_id) is not None:
+        raise CallboardError(f"{conversation_id} already exists", code="group_exists")
+    conn.execute(
+        "INSERT INTO conversations (id, kind, name, project, created_by, created_at, open)"
+        " VALUES (?, 'group', ?, ?, ?, ?, ?) ON CONFLICT (id) DO UPDATE SET"
+        " project = excluded.project, created_by = excluded.created_by,"
+        " created_at = excluded.created_at, open = excluded.open",
+        (conversation_id, group.name, group.project, creator, now, int(group.joinable)),
+    )
     return Conversation(conversation_id, "group", group.name, None, group.project, creator, now)
 
 
 def add_member(conn: sqlite3.Connection, name: str, caller: str, handle: str, now: str) -> bool:
     conversation_id = f"group:{name}"
-    with write(conn):
-        require_member(conn, conversation_id, caller)
-        require_participants(conn, [handle])
-        cursor = conn.execute(
-            "INSERT INTO members (conversation_id, handle, role, joined_at)"
-            " VALUES (?, ?, 'member', ?) ON CONFLICT (conversation_id, handle) DO NOTHING",
-            (conversation_id, handle, now),
-        )
+    require_member(conn, conversation_id, caller)
+    require_participants(conn, [handle])
+    cursor = conn.execute(
+        "INSERT INTO members (conversation_id, handle, role, joined_at)"
+        " VALUES (?, ?, 'member', ?) ON CONFLICT (conversation_id, handle) DO NOTHING",
+        (conversation_id, handle, now),
+    )
     return cursor.rowcount == 1
 
 
 def join_group(conn: sqlite3.Connection, name: str, caller: str, now: str) -> bool:
     conversation_id = f"group:{name}"
-    with write(conn):
-        row = conn.execute(
-            "SELECT open FROM conversations WHERE id = ?", (conversation_id,)
-        ).fetchone()
-        if row is None:
-            raise CallboardError(
-                f"no conversation {conversation_id}", code="conversation_not_found"
-            )
-        if caller in members(conn, conversation_id):
-            return False
-        if not row["open"]:
-            raise CallboardError(
-                f"{conversation_id} is not open; ask a member to run:"
-                f" callboard group add {name} {caller}",
-                code="group_closed",
-            )
-        conn.execute(
-            "INSERT INTO members (conversation_id, handle, role, joined_at)"
-            " VALUES (?, ?, 'member', ?)",
-            (conversation_id, caller, now),
+    row = conn.execute("SELECT open FROM conversations WHERE id = ?", (conversation_id,)).fetchone()
+    if row is None:
+        raise CallboardError(f"no conversation {conversation_id}", code="conversation_not_found")
+    if caller in members(conn, conversation_id):
+        return False
+    if not row["open"]:
+        raise CallboardError(
+            f"{conversation_id} is not open; ask a member to run:"
+            f" callboard group add {name} {caller}",
+            code="group_closed",
         )
+    conn.execute(
+        "INSERT INTO members (conversation_id, handle, role, joined_at) VALUES (?, ?, 'member', ?)",
+        (conversation_id, caller, now),
+    )
     return True
 
 
 def remove_member(conn: sqlite3.Connection, name: str, caller: str, handle: str) -> bool:
     conversation_id = f"group:{name}"
-    with write(conn):
-        require_member(conn, conversation_id, caller)
-        cursor = conn.execute(
-            "DELETE FROM members WHERE conversation_id = ? AND handle = ?",
-            (conversation_id, handle),
+    require_member(conn, conversation_id, caller)
+    cursor = conn.execute(
+        "DELETE FROM members WHERE conversation_id = ? AND handle = ?",
+        (conversation_id, handle),
+    )
+    if cursor.rowcount == 0:
+        raise CallboardError(
+            f"'{handle}' is not a member of {conversation_id}", code="not_a_member"
         )
-        if cursor.rowcount == 0:
-            raise CallboardError(
-                f"'{handle}' is not a member of {conversation_id}", code="not_a_member"
-            )
-        emptied = not members(conn, conversation_id)
-        if emptied:
-            _drop(conn, conversation_id)
+    emptied = not members(conn, conversation_id)
+    if emptied:
+        _drop(conn, conversation_id)
     return emptied
 
 

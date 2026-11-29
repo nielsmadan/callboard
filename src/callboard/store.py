@@ -1,10 +1,11 @@
+import fcntl
 import json
 import os
 import sqlite3
 import stat
 import time
 from collections.abc import Callable, Iterable, Iterator, Sequence
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext, suppress
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Protocol
@@ -17,9 +18,13 @@ from callboard.models import (
     Message,
     Participant,
     ParticipantKind,
+    RosterEntry,
 )
+from callboard.paths import checked_directory, open_checked_file
+from callboard.refs import NAME
 
 BUSY_TIMEOUT_SECONDS = 30.0
+FEDERATION_BUSY_SECONDS = 2.0
 WAL_RETRY_SECONDS = 0.02
 
 SCHEMA_V1: tuple[str, ...] = (
@@ -130,9 +135,6 @@ SCHEMA_V5: tuple[str, ...] = (
     "CREATE INDEX screening_audit_time ON screening_audit (created_at, seq)",
 )
 
-MIGRATIONS: tuple[tuple[str, ...], ...] = (SCHEMA_V1, SCHEMA_V2, SCHEMA_V3, SCHEMA_V4, SCHEMA_V5)
-
-
 INVITATIONS_V1: tuple[str, ...] = (
     """CREATE TABLE IF NOT EXISTS invitations (
   id TEXT PRIMARY KEY,
@@ -191,6 +193,381 @@ def insert_audit(
     )
 
 
+def screening_refusal(conn: sqlite3.Connection, attempt_id: str) -> str | None:
+    row = conn.execute(
+        "SELECT action, error_code FROM screening_audit WHERE attempt_id = ?", (attempt_id,)
+    ).fetchone()
+    if row is None:
+        return None
+    if row["action"] == "reject":
+        return "screening_rejected"
+    if row["action"] == "error" and row["error_code"] == "screening_input_too_large":
+        return "screening_input_too_large"
+    return None
+
+
+SCHEMA_V6: tuple[str, ...] = (
+    """ALTER TABLE participants ADD COLUMN peer TEXT CHECK (
+  (peer IS NULL AND instr(handle, '/') = 0) OR
+  (peer IS NOT NULL AND route IS NULL AND instr(handle, '/') = length(peer) + 1
+    AND substr(handle, 1, length(peer)) = peer
+    AND instr(substr(handle, length(peer) + 2), '/') = 0)
+)""",
+    """CREATE TABLE peer_directory (
+  peer TEXT PRIMARY KEY,
+  last_refresh TEXT NOT NULL
+)""",
+    """CREATE TABLE peer_roster (
+  peer TEXT NOT NULL REFERENCES peer_directory (peer),
+  handle TEXT NOT NULL REFERENCES participants (handle),
+  PRIMARY KEY (peer, handle)
+)""",
+    "CREATE INDEX participants_peer ON participants (peer)",
+    "CREATE INDEX peer_roster_handle ON peer_roster (handle)",
+    "CREATE INDEX conversations_created_by ON conversations (created_by)",
+    "CREATE INDEX members_handle ON members (handle)",
+    "CREATE INDEX messages_sender ON messages (sender)",
+    "CREATE INDEX mentions_handle ON mentions (handle)",
+)
+
+SCHEMA_V7: tuple[str, ...] = (
+    """CREATE TABLE peer_refresh (
+  peer TEXT PRIMARY KEY,
+  started INTEGER NOT NULL CHECK (started >= 1),
+  applied INTEGER NOT NULL CHECK (applied BETWEEN 0 AND started)
+)""",
+)
+
+SCHEMA_V8: tuple[str, ...] = (
+    """CREATE TABLE message_origins (
+  machine TEXT NOT NULL,
+  wire_id TEXT NOT NULL,
+  message_id TEXT NOT NULL UNIQUE REFERENCES messages (id) ON DELETE CASCADE,
+  fingerprint TEXT NOT NULL,
+  relay_peer TEXT,
+  PRIMARY KEY (machine, wire_id)
+)""",
+    """CREATE TABLE federation_deliveries (
+  message_id TEXT NOT NULL,
+  recipient TEXT NOT NULL,
+  peer TEXT NOT NULL,
+  state TEXT NOT NULL CHECK (state IN ('queued', 'received', 'failed')),
+  error TEXT CHECK ((state = 'failed') = (error IS NOT NULL)),
+  PRIMARY KEY (message_id, recipient),
+  FOREIGN KEY (message_id, recipient) REFERENCES receipts (message_id, recipient) ON DELETE CASCADE
+)""",
+    """CREATE TABLE federation_outbox (
+  seq INTEGER PRIMARY KEY AUTOINCREMENT,
+  peer TEXT NOT NULL,
+  operation TEXT NOT NULL,
+  payload TEXT NOT NULL,
+  deferrals INTEGER NOT NULL DEFAULT 0 CHECK (deferrals >= 0),
+  message_id TEXT,
+  recipient TEXT,
+  CHECK ((message_id IS NULL) = (recipient IS NULL)),
+  FOREIGN KEY (message_id, recipient)
+    REFERENCES federation_deliveries (message_id, recipient) ON DELETE CASCADE
+)""",
+    "CREATE INDEX federation_outbox_peer ON federation_outbox (peer, deferrals, seq)",
+    "CREATE INDEX federation_outbox_delivery ON federation_outbox (message_id, recipient)",
+    (
+        "CREATE INDEX receipts_pending_ring ON receipts (message_id, recipient)"
+        " WHERE ping != 'none' AND ping_state = 'pending' AND bellhop_id IS NULL"
+    ),
+)
+
+SCHEMA_V9: tuple[str, ...] = (
+    "ALTER TABLE receipts ADD COLUMN bellhop_submitted_at TEXT",
+    "ALTER TABLE receipts ADD COLUMN remote_ring_deferrals INTEGER NOT NULL DEFAULT 0",
+)
+
+SCHEMA_V10: tuple[str, ...] = (
+    """CREATE TABLE group_instances (
+  id TEXT PRIMARY KEY,
+  conversation_id TEXT NOT NULL REFERENCES conversations (id),
+  home TEXT NOT NULL,
+  name TEXT NOT NULL,
+  version INTEGER NOT NULL CHECK (version > 0),
+  shared INTEGER NOT NULL CHECK (shared IN (0, 1)),
+  remote_open INTEGER NOT NULL CHECK (remote_open IN (0, 1) AND remote_open <= shared),
+  retired INTEGER NOT NULL DEFAULT 0 CHECK (retired IN (0, 1)),
+  position INTEGER NOT NULL DEFAULT 0 CHECK (position >= 0),
+  UNIQUE (conversation_id, version)
+)""",
+    """CREATE TABLE group_memberships (
+  instance_id TEXT NOT NULL REFERENCES group_instances (id),
+  handle TEXT NOT NULL REFERENCES participants (handle) ON DELETE CASCADE,
+  revision INTEGER NOT NULL CHECK (revision > 0),
+  active INTEGER NOT NULL CHECK (active IN (0, 1)),
+  PRIMARY KEY (instance_id, handle)
+)""",
+    """CREATE TABLE group_posts (
+  message_id TEXT PRIMARY KEY REFERENCES messages (id) ON DELETE CASCADE,
+  instance_id TEXT NOT NULL REFERENCES group_instances (id),
+  position INTEGER CHECK (position > 0),
+  submission TEXT CHECK (submission IN ('queued', 'received', 'failed')),
+  error TEXT CHECK ((submission IS 'failed') = (error IS NOT NULL)),
+  CHECK (position IS NOT NULL OR submission IS NOT NULL),
+  UNIQUE (instance_id, position)
+)""",
+    """CREATE TABLE group_audience (
+  message_id TEXT NOT NULL REFERENCES group_posts (message_id) ON DELETE CASCADE,
+  handle TEXT NOT NULL REFERENCES participants (handle),
+  revision INTEGER NOT NULL,
+  PRIMARY KEY (message_id, handle)
+)""",
+    "CREATE INDEX group_audience_handle ON group_audience (handle, message_id)",
+    """CREATE TABLE group_changes (
+  machine TEXT NOT NULL,
+  wire_id TEXT NOT NULL,
+  fingerprint TEXT NOT NULL,
+  PRIMARY KEY (machine, wire_id)
+)""",
+    """CREATE TABLE group_reports (
+  message_id TEXT NOT NULL REFERENCES group_posts (message_id) ON DELETE CASCADE,
+  reader TEXT NOT NULL,
+  state TEXT NOT NULL CHECK (state IN ('queued', 'received', 'failed')),
+  error TEXT CHECK ((state = 'failed') = (error IS NOT NULL)),
+  read_at TEXT,
+  PRIMARY KEY (message_id, reader)
+)""",
+    "ALTER TABLE federation_outbox ADD COLUMN submission TEXT REFERENCES group_posts (message_id)",
+    (
+        "CREATE INDEX federation_outbox_submission ON federation_outbox (submission)"
+        " WHERE submission IS NOT NULL"
+    ),
+)
+
+SCHEMA_V11: tuple[str, ...] = (
+    (
+        "ALTER TABLE federation_deliveries ADD COLUMN dispatch TEXT"
+        " CHECK (dispatch IN ('started', 'canceled'))"
+    ),
+    """UPDATE federation_deliveries SET dispatch = 'started'
+       WHERE (message_id, recipient) IN (
+         SELECT message_id, recipient FROM federation_outbox
+         WHERE operation = 'group_event' AND message_id IS NOT NULL
+       )""",
+)
+
+
+def _observer_trigger(name: str, event: str, message: str, when: str = "1") -> str:
+    return f"""CREATE TRIGGER observer_{name} AFTER {event} WHEN {when} BEGIN
+  INSERT INTO observer_messages (message_id) VALUES ({message})
+  ON CONFLICT (message_id) DO UPDATE SET revision = excluded.revision;
+END"""  # noqa: S608
+
+
+_DELIVERY_CHANGED = "old.state IS NOT new.state OR old.error IS NOT new.error"
+
+SCHEMA_V12: tuple[str, ...] = (
+    """CREATE TABLE observer_messages (
+  revision INTEGER PRIMARY KEY AUTOINCREMENT,
+  message_id TEXT NOT NULL UNIQUE REFERENCES messages (id) ON DELETE CASCADE
+)""",
+    _observer_trigger("delivery_added", "INSERT ON federation_deliveries", "new.message_id"),
+    _observer_trigger(
+        "delivery_changed",
+        "UPDATE OF state, error ON federation_deliveries",
+        "new.message_id",
+        _DELIVERY_CHANGED,
+    ),
+    _observer_trigger("report_added", "INSERT ON group_reports", "new.message_id"),
+    _observer_trigger(
+        "report_changed",
+        "UPDATE OF state, error ON group_reports",
+        "new.message_id",
+        _DELIVERY_CHANGED,
+    ),
+    _observer_trigger("post_added", "INSERT ON group_posts", "new.message_id"),
+    _observer_trigger(
+        "post_changed",
+        "UPDATE OF position, submission, error ON group_posts",
+        "new.message_id",
+        "old.position IS NOT new.position OR old.submission IS NOT new.submission"
+        " OR old.error IS NOT new.error",
+    ),
+    _observer_trigger(
+        "parent_changed",
+        "UPDATE OF parent_id ON messages",
+        "new.id",
+        "old.parent_id IS NOT new.parent_id",
+    ),
+    _observer_trigger(
+        "local_audience_added",
+        "INSERT ON group_audience",
+        "new.message_id",
+        "instr(new.handle, '/') = 0",
+    ),
+    "CREATE INDEX messages_local_sender ON messages (conversation_id) WHERE instr(sender, '/') = 0",
+    "ALTER TABLE group_posts ADD COLUMN has_local_audience INTEGER NOT NULL DEFAULT 0",
+    """UPDATE group_posts SET has_local_audience = 1 WHERE message_id IN (
+        SELECT message_id FROM group_audience WHERE instr(handle, '/') = 0
+    )""",
+    """CREATE INDEX group_posts_local_audience ON group_posts (instance_id)
+       WHERE has_local_audience = 1""",
+    """CREATE TRIGGER group_post_admit_local AFTER INSERT ON group_audience
+       WHEN instr(new.handle, '/') = 0 BEGIN
+         UPDATE group_posts SET has_local_audience = 1 WHERE message_id = new.message_id;
+       END""",
+    """CREATE TRIGGER group_post_remove_local AFTER DELETE ON group_audience
+       WHEN instr(old.handle, '/') = 0 BEGIN
+         UPDATE group_posts SET has_local_audience = EXISTS (
+           SELECT 1 FROM group_audience WHERE message_id = old.message_id AND instr(handle, '/') = 0
+         ) WHERE message_id = old.message_id;
+       END""",
+)
+
+SCHEMA_V13: tuple[str, ...] = (
+    """ALTER TABLE participants ADD COLUMN direct_attested INTEGER NOT NULL DEFAULT 0
+       CHECK (direct_attested IN (0, 1))""",
+    """UPDATE participants AS p SET direct_attested = 1 WHERE p.peer IS NOT NULL AND (
+         EXISTS (SELECT 1 FROM messages AS m JOIN message_origins AS o ON o.message_id = m.id
+                 WHERE m.sender = p.handle AND o.machine = p.peer AND o.relay_peer = p.peer)
+         OR EXISTS (SELECT 1 FROM conversations AS c
+                    JOIN group_instances AS g ON g.conversation_id = c.id
+                    WHERE c.created_by = p.handle AND g.home = p.peer
+                      AND c.id = 'group:' || g.home || '/' || g.name)
+       )""",
+    "CREATE INDEX group_memberships_handle ON group_memberships (handle)",
+    "CREATE INDEX participants_local_roster ON participants (handle, kind) WHERE peer IS NULL",
+    """CREATE TABLE local_roster_revision (
+  singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+  revision TEXT NOT NULL
+)""",
+    "INSERT INTO local_roster_revision (singleton, revision) VALUES (1, lower(hex(randomblob(16))))",
+    """CREATE TRIGGER local_roster_added AFTER INSERT ON participants WHEN new.peer IS NULL BEGIN
+         UPDATE local_roster_revision SET revision = lower(hex(randomblob(16))) WHERE singleton = 1;
+       END""",
+    """CREATE TRIGGER local_roster_removed AFTER DELETE ON participants WHEN old.peer IS NULL BEGIN
+         UPDATE local_roster_revision SET revision = lower(hex(randomblob(16))) WHERE singleton = 1;
+       END""",
+    """CREATE TRIGGER local_roster_changed AFTER UPDATE OF handle, kind, peer ON participants
+       WHEN (old.peer IS NULL OR new.peer IS NULL)
+         AND (old.handle IS NOT new.handle OR old.kind IS NOT new.kind OR old.peer IS NOT new.peer)
+       BEGIN
+         UPDATE local_roster_revision SET revision = lower(hex(randomblob(16))) WHERE singleton = 1;
+       END""",
+    """ALTER TABLE group_instances ADD COLUMN legacy_through INTEGER NOT NULL DEFAULT 0
+       CHECK (legacy_through >= 0)""",
+    """CREATE TABLE group_legacy_members (
+  instance_id TEXT NOT NULL REFERENCES group_instances (id),
+  handle TEXT NOT NULL REFERENCES participants (handle),
+  revision INTEGER NOT NULL CHECK (revision > 0),
+  PRIMARY KEY (instance_id, handle)
+)""",
+    "CREATE INDEX group_legacy_members_handle ON group_legacy_members (handle)",
+    """CREATE VIEW group_post_audience AS
+       SELECT message_id, handle, revision FROM group_audience
+       UNION ALL
+       SELECT p.message_id, a.handle, a.revision FROM group_posts AS p
+       JOIN group_instances AS i ON i.id = p.instance_id AND p.position <= i.legacy_through
+       JOIN group_legacy_members AS a ON a.instance_id = i.id""",
+    """CREATE TABLE federation_capacity (
+  id INTEGER PRIMARY KEY CHECK (id = 1),
+  pending_count INTEGER NOT NULL,
+  pending_bytes INTEGER NOT NULL,
+  intake_window INTEGER NOT NULL DEFAULT 0,
+  intake_count INTEGER NOT NULL DEFAULT 0,
+  intake_bytes INTEGER NOT NULL DEFAULT 0
+)""",
+    """INSERT INTO federation_capacity (id, pending_count, pending_bytes)
+       SELECT 1, count(*), coalesce(sum(length(CAST(payload AS BLOB))), 0) FROM federation_outbox""",
+    """CREATE TRIGGER federation_outbox_added AFTER INSERT ON federation_outbox BEGIN
+         UPDATE federation_capacity SET pending_count = pending_count + 1,
+           pending_bytes = pending_bytes + length(CAST(new.payload AS BLOB)) WHERE id = 1;
+       END""",
+    """CREATE TRIGGER federation_outbox_removed AFTER DELETE ON federation_outbox BEGIN
+         UPDATE federation_capacity SET pending_count = pending_count - 1,
+           pending_bytes = pending_bytes - length(CAST(old.payload AS BLOB)) WHERE id = 1;
+       END""",
+    """CREATE TRIGGER federation_outbox_resized AFTER UPDATE OF payload ON federation_outbox BEGIN
+         UPDATE federation_capacity SET pending_bytes =
+           pending_bytes + length(CAST(new.payload AS BLOB)) - length(CAST(old.payload AS BLOB))
+           WHERE id = 1;
+       END""",
+    """CREATE INDEX federation_outbox_receipts ON federation_outbox (peer, deferrals, seq)
+       WHERE operation IN ('read_ack', 'group_read', 'group_report')""",
+    """CREATE INDEX federation_outbox_messages ON federation_outbox (peer, deferrals, seq)
+       WHERE operation NOT IN ('read_ack', 'group_read', 'group_report')""",
+    """CREATE INDEX federation_pending_grant ON federation_outbox (
+         peer, json_extract(payload, '$.group.id'), json_extract(payload, '$.recipient'),
+         json_extract(payload, '$.revision')
+       ) WHERE operation = 'group_membership' AND json_extract(payload, '$.active') = 1""",
+    """CREATE INDEX receipts_remote_ring ON receipts (remote_ring_deferrals)
+       WHERE ping != 'none' AND ping_state = 'pending' AND bellhop_id IS NULL AND read_at IS NULL""",
+)
+
+SCHEMA_V14: tuple[str, ...] = (
+    "ALTER TABLE federation_outbox ADD COLUMN relay INTEGER NOT NULL DEFAULT 0 CHECK (relay IN (0, 1))",
+    "ALTER TABLE federation_capacity ADD COLUMN relay_count INTEGER NOT NULL DEFAULT 0",
+    "ALTER TABLE federation_capacity ADD COLUMN relay_bytes INTEGER NOT NULL DEFAULT 0",
+    "DROP TRIGGER federation_outbox_added",
+    "DROP TRIGGER federation_outbox_removed",
+    "DROP TRIGGER federation_outbox_resized",
+    """CREATE TRIGGER federation_outbox_added AFTER INSERT ON federation_outbox BEGIN
+         UPDATE federation_capacity SET pending_count = pending_count + 1,
+           pending_bytes = pending_bytes + length(CAST(new.payload AS BLOB)),
+           relay_count = relay_count + new.relay,
+           relay_bytes = relay_bytes + new.relay * length(CAST(new.payload AS BLOB))
+         WHERE id = 1;
+       END""",
+    """CREATE TRIGGER federation_outbox_removed AFTER DELETE ON federation_outbox BEGIN
+         UPDATE federation_capacity SET pending_count = pending_count - 1,
+           pending_bytes = pending_bytes - length(CAST(old.payload AS BLOB)),
+           relay_count = relay_count - old.relay,
+           relay_bytes = relay_bytes - old.relay * length(CAST(old.payload AS BLOB))
+         WHERE id = 1;
+       END""",
+    """CREATE TRIGGER federation_outbox_resized AFTER UPDATE OF payload, relay ON federation_outbox BEGIN
+         UPDATE federation_capacity SET pending_bytes =
+           pending_bytes + length(CAST(new.payload AS BLOB)) - length(CAST(old.payload AS BLOB)),
+           relay_count = relay_count + new.relay - old.relay,
+           relay_bytes = relay_bytes + new.relay * length(CAST(new.payload AS BLOB))
+             - old.relay * length(CAST(old.payload AS BLOB))
+         WHERE id = 1;
+       END""",
+    "DROP INDEX federation_pending_grant",
+    """CREATE INDEX federation_pending_membership ON federation_outbox (
+         peer, json_extract(payload, '$.group.id'), json_extract(payload, '$.recipient'),
+         json_extract(payload, '$.active'), json_extract(payload, '$.revision')
+       ) WHERE operation = 'group_membership'""",
+    """CREATE INDEX group_active_members ON group_memberships (instance_id, handle) WHERE active""",
+    """CREATE TABLE group_revocations (
+         instance_id TEXT NOT NULL REFERENCES group_instances (id) ON DELETE CASCADE,
+         handle TEXT NOT NULL,
+         revision INTEGER NOT NULL CHECK (revision > 0),
+         PRIMARY KEY (instance_id, handle)
+       )""",
+)
+
+SCHEMA_V15: tuple[str, ...] = (
+    """CREATE TRIGGER local_roster_pruning AFTER UPDATE OF pruned_at ON participants
+       WHEN new.peer IS NULL AND (old.pruned_at IS NULL) != (new.pruned_at IS NULL) BEGIN
+         UPDATE local_roster_revision SET revision = lower(hex(randomblob(16))) WHERE singleton = 1;
+       END""",
+)
+
+
+MIGRATIONS: tuple[tuple[str, ...], ...] = (
+    SCHEMA_V1,
+    SCHEMA_V2,
+    SCHEMA_V3,
+    SCHEMA_V4,
+    SCHEMA_V5,
+    SCHEMA_V6,
+    SCHEMA_V7,
+    SCHEMA_V8,
+    SCHEMA_V9,
+    SCHEMA_V10,
+    SCHEMA_V11,
+    SCHEMA_V12,
+    SCHEMA_V13,
+    SCHEMA_V14,
+    SCHEMA_V15,
+)
+
+
 class _Executes(Protocol):
     def execute(self, sql: str, /) -> object: ...
 
@@ -198,10 +575,11 @@ class _Executes(Protocol):
 def enable_wal(
     conn: _Executes,
     *,
+    busy_timeout: float = BUSY_TIMEOUT_SECONDS,
     now: Callable[[], float] = time.monotonic,
     sleep: Callable[[float], None] = time.sleep,
 ) -> None:
-    deadline = now() + BUSY_TIMEOUT_SECONDS
+    deadline = now() + busy_timeout
     while True:
         try:
             conn.execute("PRAGMA journal_mode = WAL")
@@ -213,10 +591,14 @@ def enable_wal(
         sleep(WAL_RETRY_SECONDS)
 
 
-def connect(path: Path) -> sqlite3.Connection:
-    conn = sqlite3.connect(path, timeout=BUSY_TIMEOUT_SECONDS, isolation_level=None)
+def connect(
+    path: Path, busy_timeout: float = BUSY_TIMEOUT_SECONDS, *, check_same_thread: bool = True
+) -> sqlite3.Connection:
+    conn = sqlite3.connect(
+        path, timeout=busy_timeout, isolation_level=None, check_same_thread=check_same_thread
+    )
     try:
-        enable_wal(conn)
+        enable_wal(conn, busy_timeout=busy_timeout)
         conn.execute("PRAGMA synchronous = NORMAL")
         conn.execute("PRAGMA foreign_keys = ON")
     except BaseException:
@@ -255,6 +637,17 @@ def write(conn: sqlite3.Connection) -> Iterator[sqlite3.Connection]:
 
 
 @contextmanager
+def durable_write(conn: sqlite3.Connection) -> Iterator[sqlite3.Connection]:
+    previous = int(conn.execute("PRAGMA synchronous").fetchone()[0])
+    conn.execute("PRAGMA synchronous = FULL")
+    try:
+        with write(conn):
+            yield conn
+    finally:
+        conn.execute(f"PRAGMA synchronous = {previous}")
+
+
+@contextmanager
 def read_transaction(conn: sqlite3.Connection) -> Iterator[sqlite3.Connection]:
     conn.execute("BEGIN")
     try:
@@ -266,29 +659,49 @@ def read_transaction(conn: sqlite3.Connection) -> Iterator[sqlite3.Connection]:
         raise
 
 
-def schema_version(conn: sqlite3.Connection) -> int:
+def _migration_state(conn: sqlite3.Connection) -> tuple[int, bool]:
     meta = conn.execute(
         "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'meta'"
     ).fetchone()
     if meta is None:
-        return 0
+        return 0, False
     row = conn.execute(
-        """SELECT CASE WHEN value = '4'
-          AND EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'invitations')
-          AND NOT EXISTS (
-              SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'peer_directory'
-          )
-          AND NOT EXISTS (
-              SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'screening_audit'
-          )
-          AND NOT EXISTS (
-              SELECT 1 FROM pragma_table_info('participants') WHERE name = 'pruned_at'
-          )
-          AND NOT EXISTS (SELECT 1 FROM meta WHERE key = 'invitations_schema_version')
-        THEN '3' ELSE value END
+        """SELECT value, CASE
+          WHEN CAST(value AS INTEGER) BETWEEN 4 AND 12
+            AND EXISTS (SELECT 1 FROM sqlite_schema WHERE name = 'peer_directory')
+            AND NOT EXISTS (SELECT 1 FROM pragma_table_info('participants') WHERE name = 'pruned_at')
+          THEN 'federation'
+          WHEN value = '4'
+            AND EXISTS (SELECT 1 FROM sqlite_schema WHERE name = 'invitations')
+            AND NOT EXISTS (SELECT 1 FROM sqlite_schema WHERE name = 'screening_audit')
+            AND NOT EXISTS (SELECT 1 FROM pragma_table_info('participants') WHERE name = 'pruned_at')
+            AND NOT EXISTS (SELECT 1 FROM meta WHERE key = 'invitations_schema_version')
+          THEN 'invitation'
+        END
         FROM meta WHERE key = 'schema_version'"""
     ).fetchone()
-    return int(row[0]) if row else 0
+    if row is None:
+        return 0, False
+    version, lineage = row
+    if lineage == "federation":
+        return int(version) + 2, True
+    if lineage == "invitation":
+        return 3, False
+    return int(version), False
+
+
+def schema_version(conn: sqlite3.Connection) -> int:
+    return _migration_state(conn)[0]
+
+
+def _apply_statements(conn: sqlite3.Connection, version: int, statements: Sequence[str]) -> None:
+    for statement in statements:
+        conn.execute(statement)
+    conn.execute(
+        "INSERT INTO meta (key, value) VALUES ('schema_version', ?)"
+        " ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+        (str(version),),
+    )
 
 
 def _apply(conn: sqlite3.Connection, version: int, statements: Sequence[str]) -> None:
@@ -298,13 +711,15 @@ def _apply(conn: sqlite3.Connection, version: int, statements: Sequence[str]) ->
         # Screening-only v4 stores already have the audit tables and need the activity migration.
         if statements == SCHEMA_V5 and has_screening_audit(conn):
             statements = SCHEMA_V4
-        for statement in statements:
-            conn.execute(statement)
-        conn.execute(
-            "INSERT INTO meta (key, value) VALUES ('schema_version', ?)"
-            " ON CONFLICT (key) DO UPDATE SET value = excluded.value",
-            (str(version),),
-        )
+        _apply_statements(conn, version, statements)
+
+
+def _upgrade_federation_preview(conn: sqlite3.Connection) -> int:
+    with write(conn):
+        current, preview = _migration_state(conn)
+        if preview:
+            _apply_statements(conn, current, (*SCHEMA_V4, *SCHEMA_V5))
+    return current
 
 
 def too_new(current: int, supported: int) -> CallboardError:
@@ -316,9 +731,11 @@ def too_new(current: int, supported: int) -> CallboardError:
 
 
 def migrate(conn: sqlite3.Connection, migrations: Sequence[Sequence[str]] = MIGRATIONS) -> None:
-    current = schema_version(conn)
+    current, preview = _migration_state(conn)
     if current > len(migrations):
         raise too_new(current, len(migrations))
+    if preview:
+        current = _upgrade_federation_preview(conn)
     for version, statements in enumerate(migrations, start=1):
         if current < version:
             _apply(conn, version, statements)
@@ -354,21 +771,108 @@ def _keep_private(path: Path) -> None:
         path.chmod(mode & 0o700)
 
 
-def open_store(path: Path) -> sqlite3.Connection:
+def open_store(path: Path, *, check_same_thread: bool = True) -> sqlite3.Connection:
     try:
         path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         _keep_private(path.parent)
         os.close(os.open(path, os.O_CREAT | os.O_RDWR, 0o600))
         _keep_private(path)
-        conn = connect(path)
+        conn = connect(path, check_same_thread=check_same_thread)
     except (OSError, sqlite3.Error) as error:
         raise CallboardError(
             f"cannot open store {path}: {error}", code="store_unavailable"
         ) from error
+    return _migrated(conn, path)
+
+
+def open_receiver_store(path: Path, *, check_same_thread: bool = True) -> sqlite3.Connection:
+    try:
+        with checked_directory(path.parent, create=True) as directory:
+            _require_private_store(directory)
+            for suffix in ("-wal", "-shm", "-journal"):
+                with suppress(FileNotFoundError):
+                    os.close(
+                        open_checked_file(directory, path.name + suffix, os.O_RDONLY, private=True)
+                    )
+            flags = os.O_CREAT | os.O_RDWR
+            os.close(open_checked_file(directory, path.name, flags, private=True))
+            # SQLite opens named files in a directory shared with other processes of this user.
+            conn = connect(path, FEDERATION_BUSY_SECONDS, check_same_thread=check_same_thread)
+    except (OSError, sqlite3.Error, ValueError) as error:
+        raise CallboardError(
+            f"cannot open store {path}: {error}", code="store_unavailable"
+        ) from error
+    return _migrated(conn, path)
+
+
+def _require_private_store(directory: int) -> None:
+    info = os.fstat(directory)
+    if info.st_uid != os.geteuid() or info.st_mode & 0o077:
+        raise PermissionError("the store directory must be private")
+
+
+@contextmanager
+def _federation_lock(directory: int, name: str) -> Iterator[bool]:
+    try:
+        fd = open_checked_file(directory, name, os.O_CREAT | os.O_RDWR, private=True)
+    except OSError as error:
+        raise CallboardError(
+            f"cannot open federation lock {name}: {error}", code="store_unavailable"
+        ) from error
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            yield False
+        except OSError as error:
+            raise CallboardError(
+                f"cannot acquire federation lock {name}: {error}", code="store_unavailable"
+            ) from error
+        else:
+            yield True
+    finally:
+        os.close(fd)
+
+
+@contextmanager
+def _checked_federation_lock(path: Path, name: str, *, create: bool = False) -> Iterator[bool]:
+    with checked_directory(path.parent, create=create) as directory:
+        _require_private_store(directory)
+        with _federation_lock(directory, name) as acquired:
+            yield acquired
+
+
+@contextmanager
+def worker_lock(path: Path) -> Iterator[bool]:
+    with _checked_federation_lock(path, f"{path.name}.worker", create=True) as acquired:
+        yield acquired
+
+
+@contextmanager
+def outbox_lock(path: Path, peer: str, *, checked: bool = False) -> Iterator[bool]:
+    name = f"{path.name}.outbox-{peer}"
+    if checked:
+        with _checked_federation_lock(path, name) as acquired:
+            yield acquired
+        return
+    try:
+        directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    except OSError as error:
+        raise CallboardError(
+            f"cannot open the federation outbox lock: {error}", code="store_unavailable"
+        ) from error
+    try:
+        with _federation_lock(directory, name) as acquired:
+            yield acquired
+    finally:
+        os.close(directory)
+
+
+def _migrated(conn: sqlite3.Connection, path: Path) -> sqlite3.Connection:
     try:
         migrate(conn)
         migrate_invitations(conn)
-    except sqlite3.Error as error:
+    except (sqlite3.Error, ValueError) as error:
         conn.close()
         raise CallboardError(
             f"cannot migrate store {path}: {error}", code="store_unavailable"
@@ -435,11 +939,15 @@ def _has_participant_activity(conn: sqlite3.Connection) -> bool:
 
 
 def participants(conn: sqlite3.Connection) -> list[Participant]:
-    with read_transaction(conn):
+    with nullcontext() if conn.in_transaction else read_transaction(conn):
         query = (
-            "SELECT * FROM participants WHERE pruned_at IS NULL ORDER BY handle"
+            "SELECT * FROM participants WHERE instr(handle, '/') = 0 AND pruned_at IS NULL"
+            " ORDER BY handle"
             if _has_participant_activity(conn)
-            else "SELECT *, NULL AS pruned_at FROM participants ORDER BY handle"
+            else (
+                "SELECT *, NULL AS pruned_at FROM participants WHERE instr(handle, '/') = 0"
+                " ORDER BY handle"
+            )
         )
         rows = conn.execute(query).fetchall()
     return [_participant(row) for row in rows]
@@ -449,7 +957,8 @@ def participants_with_route(
     conn: sqlite3.Connection, route: str, *, include_pruned: bool = False
 ) -> list[Participant]:
     rows = conn.execute(
-        "SELECT * FROM participants WHERE route = ? AND (pruned_at IS NULL OR ?) ORDER BY handle",
+        "SELECT * FROM participants WHERE route = ? AND peer IS NULL"
+        " AND (pruned_at IS NULL OR ?) ORDER BY handle",
         (route, include_pruned),
     )
     return [_participant(row) for row in rows]
@@ -459,7 +968,7 @@ def record_agent_activity(conn: sqlite3.Connection, handle: str, now: str) -> bo
     with write(conn):
         updated = conn.execute(
             "UPDATE participants SET last_active_at = max(coalesce(last_active_at, created_at), ?)"
-            " WHERE handle = ? AND kind = 'agent' AND pruned_at IS NULL",
+            " WHERE handle = ? AND kind = 'agent' AND pruned_at IS NULL AND peer IS NULL",
             (now, handle),
         )
     return updated.rowcount == 1
@@ -475,11 +984,12 @@ class PruneCandidate:
 _PRUNE_CANDIDATES = """SELECT handle, route,
   coalesce(last_active_at, created_at) AS last_active_at
 FROM participants
-WHERE kind = 'agent' AND pruned_at IS NULL AND coalesce(last_active_at, created_at) <= ?
+WHERE kind = 'agent' AND instr(handle, '/') = 0 AND pruned_at IS NULL
+  AND coalesce(last_active_at, created_at) <= ?
 ORDER BY handle"""
 
 _LEGACY_CANDIDATE_FILTER = """SELECT handle, route, last_active_at FROM activity
-WHERE kind = 'agent' AND last_active_at <= ? ORDER BY handle"""
+WHERE kind = 'agent' AND instr(handle, '/') = 0 AND last_active_at <= ? ORDER BY handle"""
 
 _LEGACY_PRUNE_CANDIDATES = f"{_LEGACY_ACTIVITY}\n{_LEGACY_CANDIDATE_FILTER}"
 
@@ -496,7 +1006,7 @@ def prune_participants(
 ) -> list[PruneCandidate]:
     sql = (
         "UPDATE participants SET pruned_at = ?"
-        " WHERE handle = ? AND kind = 'agent' AND pruned_at IS NULL AND route IS ?"
+        " WHERE handle = ? AND kind = 'agent' AND peer IS NULL AND pruned_at IS NULL AND route IS ?"
         " AND coalesce(last_active_at, created_at) = ?"
     )
     with write(conn):
@@ -562,6 +1072,209 @@ def mark_invitation_read(conn: sqlite3.Connection, identifier: str, now: str) ->
         )
 
 
+def addressable_participant(conn: sqlite3.Connection, handle: str) -> Participant | None:
+    if "/" not in handle:
+        return participant(conn, handle)
+    row = conn.execute(
+        """SELECT p.* FROM participants AS p WHERE p.handle = ? AND (
+               p.direct_attested OR EXISTS (
+                   SELECT 1 FROM peer_roster WHERE peer = p.peer AND handle = p.handle
+               )
+           )""",
+        (handle,),
+    ).fetchone()
+    return None if row is None else _participant(row)
+
+
+def pinned_machine(conn: sqlite3.Connection) -> str | None:
+    row = conn.execute("SELECT value FROM meta WHERE key = 'federation_machine'").fetchone()
+    return None if row is None else str(row["value"])
+
+
+def _checked_pin(conn: sqlite3.Connection, machine: str) -> str | None:
+    if NAME.fullmatch(machine) is None:
+        raise CallboardError("invalid federation machine name", code="invalid_config")
+    pinned = pinned_machine(conn)
+    if pinned is not None and pinned != machine:
+        raise CallboardError(
+            f"federation machine is pinned to '{pinned}'; configured '{machine}'",
+            code="invalid_config",
+        )
+    return pinned
+
+
+def check_machine(conn: sqlite3.Connection, machine: str) -> None:
+    _checked_pin(conn, machine)
+
+
+def pin_machine(conn: sqlite3.Connection, machine: str) -> None:
+    if _checked_pin(conn, machine) is not None:
+        return
+    with nullcontext() if conn.in_transaction else write(conn):
+        if _checked_pin(conn, machine) is None:
+            conn.execute(
+                "INSERT INTO meta (key, value) VALUES ('federation_machine', ?)", (machine,)
+            )
+
+
+def local_roster_revision(conn: sqlite3.Connection) -> str:
+    row = conn.execute("SELECT revision FROM local_roster_revision WHERE singleton = 1").fetchone()
+    return str(row["revision"])
+
+
+def export_local_roster(
+    conn: sqlite3.Connection, *, after: str = "", limit: int = -1
+) -> tuple[RosterEntry, ...]:
+    rows = conn.execute(
+        "SELECT handle, kind FROM participants INDEXED BY participants_local_roster"
+        " WHERE peer IS NULL AND pruned_at IS NULL AND handle > ? ORDER BY handle LIMIT ?",
+        (after, limit),
+    )
+    return tuple(RosterEntry(row["handle"], row["kind"]) for row in rows)
+
+
+@dataclass(frozen=True)
+class PeerSnapshot:
+    peer: str
+    last_refresh: str | None
+    roster: tuple[RosterEntry, ...]
+
+
+@dataclass(frozen=True)
+class PeerRefresh:
+    sequence: int
+    has_space: bool
+
+
+class PeerRosterCapacityError(Exception):
+    pass
+
+
+def peer_snapshot(conn: sqlite3.Connection, peer: str) -> PeerSnapshot:
+    rows = conn.execute(
+        """SELECT d.last_refresh, substr(p.handle, length(d.peer) + 2) AS handle, p.kind
+           FROM peer_directory AS d
+           LEFT JOIN peer_roster AS r ON r.peer = d.peer
+           LEFT JOIN participants AS p ON p.handle = r.handle
+           WHERE d.peer = ? ORDER BY p.handle""",
+        (peer,),
+    ).fetchall()
+    refreshed_at = rows[0]["last_refresh"] if rows else None
+    entries = tuple(RosterEntry(row["handle"], row["kind"]) for row in rows if row["handle"])
+    return PeerSnapshot(peer, refreshed_at, entries)
+
+
+def begin_peer_refresh(conn: sqlite3.Connection, peer: str) -> int:
+    with write(conn):
+        row = conn.execute(
+            """INSERT INTO peer_refresh (peer, started, applied) VALUES (?, 1, 0)
+               ON CONFLICT (peer) DO UPDATE SET started = started + 1
+               RETURNING started""",
+            (peer,),
+        ).fetchone()
+        return int(row["started"])
+
+
+def replace_peer_snapshot(
+    conn: sqlite3.Connection,
+    peer: str,
+    roster: Sequence[RosterEntry],
+    refreshed_at: str,
+    *,
+    machine: str | None = None,
+    refresh: PeerRefresh | None = None,
+) -> PeerSnapshot:
+    if NAME.fullmatch(peer) is None:
+        raise CallboardError("invalid peer machine name", code="invalid_config")
+    entries = tuple(roster)
+    if any(
+        not NAME.fullmatch(entry.handle) or entry.kind not in ("agent", "human")
+        for entry in entries
+    ) or len({entry.handle for entry in entries}) != len(entries):
+        raise CallboardError("invalid peer roster", code="usage")
+    handles = {f"{peer}/{entry.handle}": entry.kind for entry in entries}
+    with write(conn):
+        local = pinned_machine(conn) if machine is None else _checked_pin(conn, machine) or machine
+        if local is None or peer == local:
+            raise CallboardError(
+                "peer snapshot needs a distinct pinned local machine", code="invalid_config"
+            )
+        if refresh is not None:
+            updated = conn.execute(
+                "UPDATE peer_refresh SET applied = ? WHERE peer = ? AND applied < ?",
+                (refresh.sequence, peer, refresh.sequence),
+            )
+            if not updated.rowcount:
+                return peer_snapshot(conn, peer)
+        cached: dict[str, str] = {
+            row["handle"]: row["kind"]
+            for row in conn.execute(
+                "SELECT r.handle, p.kind FROM peer_roster AS r"
+                " JOIN participants AS p ON p.handle = r.handle WHERE r.peer = ?",
+                (peer,),
+            )
+        }
+        additions = [handle for handle in handles if handle not in cached]
+        if additions and refresh is not None and not refresh.has_space:
+            raise PeerRosterCapacityError("local store is low on space for the peer directory")
+        if machine is not None:
+            pin_machine(conn, machine)
+        conn.execute(
+            "INSERT INTO peer_directory (peer, last_refresh) VALUES (?, ?)"
+            " ON CONFLICT (peer) DO UPDATE SET last_refresh = excluded.last_refresh",
+            (peer, refreshed_at),
+        )
+        conn.executemany(
+            "DELETE FROM peer_roster WHERE peer = ? AND handle = ?",
+            ((peer, handle) for handle in cached if handle not in handles),
+        )
+        conn.executemany(
+            "INSERT INTO participants (handle, kind, route, created_at, peer)"
+            " VALUES (?, ?, NULL, ?, ?) ON CONFLICT (handle) DO UPDATE SET kind = excluded.kind",
+            (
+                (handle, kind, refreshed_at, peer)
+                for handle, kind in handles.items()
+                if kind != cached.get(handle)
+            ),
+        )
+        conn.executemany(
+            "INSERT INTO peer_roster (peer, handle) VALUES (?, ?)",
+            ((peer, handle) for handle in additions),
+        )
+        conn.execute(
+            """DELETE FROM participants AS p WHERE p.peer = ? AND NOT p.direct_attested
+               AND NOT EXISTS (SELECT 1 FROM peer_roster WHERE peer = p.peer AND handle = p.handle)
+               AND NOT EXISTS (SELECT 1 FROM conversations WHERE created_by = p.handle)
+               AND NOT EXISTS (SELECT 1 FROM members WHERE handle = p.handle)
+               AND NOT EXISTS (SELECT 1 FROM messages WHERE sender = p.handle)
+               AND NOT EXISTS (SELECT 1 FROM receipts WHERE recipient = p.handle)
+               AND NOT EXISTS (SELECT 1 FROM mentions WHERE handle = p.handle)
+               AND NOT EXISTS (SELECT 1 FROM group_memberships WHERE handle = p.handle)
+               AND NOT EXISTS (SELECT 1 FROM group_audience WHERE handle = p.handle)
+               AND NOT EXISTS (SELECT 1 FROM group_legacy_members WHERE handle = p.handle)""",
+            (peer,),
+        )
+    return PeerSnapshot(peer, refreshed_at, entries)
+
+
+def add_peer_participant(
+    conn: sqlite3.Connection,
+    peer: str,
+    entry: RosterEntry,
+    now: str,
+    *,
+    directly_attested: bool = False,
+) -> str:
+    handle = f"{peer}/{entry.handle}"
+    conn.execute(
+        """INSERT INTO participants (handle, kind, route, created_at, peer, direct_attested)
+           VALUES (?, ?, NULL, ?, ?, ?) ON CONFLICT (handle) DO UPDATE SET direct_attested = 1
+           WHERE excluded.direct_attested AND NOT participants.direct_attested""",
+        (handle, entry.kind, now, peer, int(directly_attested)),
+    )
+    return handle
+
+
 def taken(
     handle: str, kind: ParticipantKind, previous: Participant | None, session: "Session"
 ) -> str | None:
@@ -600,6 +1313,8 @@ def join_participant(
     now: str,
     session: Session = Session(),
 ) -> JoinOutcome:
+    if NAME.fullmatch(handle) is None:
+        raise CallboardError("joining requires a local handle", code="usage")
     routes = dict.fromkeys([*([route] if route else []), *session.routes])
     with write(conn):
         previous = participant(conn, handle, include_pruned=True)

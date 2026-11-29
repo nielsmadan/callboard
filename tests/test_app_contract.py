@@ -8,8 +8,10 @@ ROOT = Path(__file__).resolve().parent.parent
 FIXTURES = ROOT / "app" / "CallboardKit" / "Tests" / "CallboardKitTests" / "Fixtures"
 NAMES = [
     "admin-conversations.json",
+    "admin-federated-history.json",
     "admin-history.json",
     "admin-watch-snapshot.json",
+    "admin-watch-status.json",
     "admin-watch-messages.json",
 ]
 

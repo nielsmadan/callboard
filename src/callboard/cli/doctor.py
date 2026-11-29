@@ -12,13 +12,13 @@ from typing import Literal
 from callboard.attachments import Pruned, prune
 from callboard.bellhop_client import Caller, caller_for, executable
 from callboard.cli.presentation import diagnostic, emit
-from callboard.config import Config, load_config
+from callboard.config import Config, Federation, load_config
 from callboard.errors import CallboardError
 from callboard.identity import live_routes
 from callboard.jsonout import error_payload, ok_payload
 from callboard.models import Participant, Runtime
 from callboard.paths import attachments_dir, config_path, data_dir, store_path
-from callboard.ping import ring_messages
+from callboard.ping import ring_messages, ring_remote_messages
 from callboard.store import (
     MIGRATIONS,
     connect_readonly,
@@ -132,9 +132,17 @@ def _epoch(stamp: str) -> float:
     return datetime.fromisoformat(stamp).timestamp()
 
 
-def _reping(runtime: Runtime, bell: Caller) -> tuple[int, list[str]]:
-    with closing(open_store(store_path(runtime.env))) as conn:
-        return ring_messages(conn, None, bell, runtime.clock())
+def _reping(runtime: Runtime, bell: Caller, federation: Federation | None) -> tuple[int, list[str]]:
+    path = config_path(runtime.env)
+    with closing(open_store(store_path(runtime.env), check_same_thread=False)) as conn:
+        now = runtime.clock()
+        count, warnings = ring_messages(conn, None, bell, now)
+        if federation is not None:
+            remote_count, remote_warnings = ring_remote_messages(
+                conn, federation, bell, runtime.clock(), reload=lambda: load_config(path).federation
+            )
+            return count + remote_count, [*warnings, *remote_warnings]
+        return count, warnings
 
 
 def _prune(runtime: Runtime) -> Pruned:
@@ -188,7 +196,7 @@ def doctor(args: argparse.Namespace, runtime: Runtime) -> int:
     lines = _lines(checks, unresolved)
     warnings: list[str] = []
     if args.reping:
-        reping = _reping(runtime, bell) if store_check.status == "ok" else None
+        reping = _reping(runtime, bell, config.federation) if store_check.status == "ok" else None
         fields["repinged"] = None if reping is None else reping[0]
         warnings = [] if reping is None else reping[1]
         lines.append(

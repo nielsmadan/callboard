@@ -10,6 +10,7 @@ from callboard.cli.dispatch import run
 from callboard.models import Runtime
 from helpers import CLOCK, FAKES, Callboard, FakeBellhop, Result
 
+pytest_plugins = ("federation_ssh",)
 collect_ignore_glob = [] if find_spec("bellhop") else ["smoke/*"]
 
 

@@ -1,4 +1,5 @@
 import fcntl
+import ipaddress
 import json
 import os
 import re
@@ -11,6 +12,8 @@ from tempfile import NamedTemporaryFile
 from typing import Literal, cast
 
 from callboard.errors import CallboardError
+from callboard.paths import checked_directory, open_checked_file
+from callboard.refs import NAME
 
 DEFAULT_MAX_ATTACHMENT_BYTES = 50 * 1024 * 1024
 DEFAULT_PING_COMMAND = ("bellhop",)
@@ -22,7 +25,7 @@ DEFAULT_FLAG_THRESHOLD = 0.5
 DEFAULT_REJECT_THRESHOLD = 0.9
 MAX_MODEL_LENGTH = 256
 MAX_HELPER_LENGTH = 1024
-KEYS = frozenset({"max_attachment_bytes", "ping_command", "security"})
+KEYS = frozenset({"max_attachment_bytes", "ping_command", "security", "federation"})
 SECURITY_KEYS = frozenset(
     {
         "enabled",
@@ -37,6 +40,24 @@ SECURITY_KEYS = frozenset(
         "reject_threshold",
     }
 )
+FEDERATION_KEYS = frozenset({"machine", "peers"})
+PEER_KEYS = frozenset(
+    {
+        "user",
+        "addresses",
+        "port",
+        "identity_file",
+        "known_hosts_file",
+        "allow_wake",
+        "allow_interrupt",
+    }
+)
+SSH_USER = re.compile(r"[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,63}")
+DNS_LABEL = r"[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?"
+DNS_NAME = re.compile(rf"{DNS_LABEL}(?:\.{DNS_LABEL})*\.?")
+DNS_NAME_LIMIT = 253
+PORT_LIMIT = 65_535
+MAX_RECEIVER_CONFIG_BYTES = 256 * 1024
 _MODEL_ID = re.compile(r"[a-zA-Z0-9][\w.-]*/[a-zA-Z0-9][\w./:@+-]*", re.ASCII)
 _ROUTER_MODELS = frozenset(
     {
@@ -72,10 +93,29 @@ class SecurityConfig:
 
 
 @dataclass(frozen=True)
+class Peer:
+    name: str
+    user: str
+    addresses: tuple[str, ...]
+    port: int
+    identity_file: Path
+    known_hosts_file: Path
+    allow_wake: bool = False
+    allow_interrupt: bool = False
+
+
+@dataclass(frozen=True)
+class Federation:
+    machine: str
+    peers: tuple[Peer, ...]
+
+
+@dataclass(frozen=True)
 class Config:
     max_attachment_bytes: int = DEFAULT_MAX_ATTACHMENT_BYTES
     ping_command: tuple[str, ...] = DEFAULT_PING_COMMAND
     security: SecurityConfig = SecurityConfig()
+    federation: Federation | None = None
 
 
 @dataclass(frozen=True)
@@ -110,11 +150,13 @@ def _table_error(path: Path, detail: str) -> CallboardError:
     return CallboardError(f"{path}: security {detail}", code="invalid_config")
 
 
-def _unknown_keys(path: Path, raw: Mapping[str, object], keys: frozenset[str], prefix: str) -> None:
+def _unknown_keys(
+    raw: Mapping[str, object], keys: frozenset[str], context: str, prefix: str = ""
+) -> None:
     unknown = sorted(set(raw) - keys)
     if unknown:
         raise CallboardError(
-            f"{path}: unknown {prefix}key{'s' if len(unknown) > 1 else ''}"
+            f"{context}: unknown {prefix}key{'s' if len(unknown) > 1 else ''}"
             f" {', '.join(repr(key) for key in unknown)}",
             code="invalid_config",
         )
@@ -130,7 +172,7 @@ def _number(
 
 
 def parse_security(raw: Mapping[str, object], path: Path) -> SecurityConfig:
-    _unknown_keys(path, raw, SECURITY_KEYS, "security ")
+    _unknown_keys(raw, SECURITY_KEYS, str(path), "security ")
     enabled = raw.get("enabled")
     if not isinstance(enabled, bool):
         raise _table_error(path, "enabled must be true or false")
@@ -197,13 +239,103 @@ def _read_text(path: Path) -> str | None:
         raise CallboardError(f"cannot read {path}: {error}", code="invalid_config") from error
 
 
-def read_config(path: Path) -> ConfigDocument:
-    text = _read_text(path)
+def _invalid(field: str, expected: str) -> CallboardError:
+    return CallboardError(f"{field} must be {expected}", code="invalid_config")
+
+
+def _table(value: object, field: str) -> dict[str, object]:
+    if not isinstance(value, dict):
+        raise _invalid(field, "a table")
+    return value
+
+
+def _is_address(value: object) -> bool:
+    if not isinstance(value, str) or "%" in value:
+        return False
+    if len(value.rstrip(".")) <= DNS_NAME_LIMIT and DNS_NAME.fullmatch(value):
+        return True
     try:
-        raw = tomllib.loads(text or "")
+        ipaddress.ip_address(value)
+    except ValueError:
+        return False
+    return True
+
+
+def _addresses(value: object, field: str) -> tuple[str, ...]:
+    if (
+        not isinstance(value, list)
+        or not value
+        or not all(_is_address(address) for address in value)
+        or len(set(value)) != len(value)
+    ):
+        raise _invalid(field, "a non-empty list of distinct hostnames or IP addresses")
+    return tuple(value)
+
+
+def _ssh_file(value: object, field: str) -> Path:
+    if (
+        not isinstance(value, str)
+        or not value.isprintable()
+        or "%" in value
+        or "${" in value
+        or not Path(value).is_absolute()
+    ):
+        raise _invalid(field, "an absolute path without SSH expansion tokens or control characters")
+    return Path(value)
+
+
+def _boolean(value: object, field: str) -> bool:
+    if not isinstance(value, bool):
+        raise _invalid(field, "a boolean")
+    return value
+
+
+def _peer(name: str, raw: object, field: str) -> Peer:
+    if NAME.fullmatch(name) is None:
+        raise _invalid(field, "a peer with a valid machine name")
+    table = _table(raw, field)
+    _unknown_keys(table, PEER_KEYS, field)
+    user, port = table.get("user"), table.get("port")
+    if not isinstance(user, str) or SSH_USER.fullmatch(user) is None:
+        raise _invalid(f"{field}.user", "an SSH user name")
+    if isinstance(port, bool) or not isinstance(port, int) or not 1 <= port <= PORT_LIMIT:
+        raise _invalid(f"{field}.port", f"an integer between 1 and {PORT_LIMIT}")
+    return Peer(
+        name,
+        user,
+        _addresses(table.get("addresses"), f"{field}.addresses"),
+        port,
+        _ssh_file(table.get("identity_file"), f"{field}.identity_file"),
+        _ssh_file(table.get("known_hosts_file"), f"{field}.known_hosts_file"),
+        _boolean(table.get("allow_wake", False), f"{field}.allow_wake"),
+        _boolean(table.get("allow_interrupt", False), f"{field}.allow_interrupt"),
+    )
+
+
+def _federation(value: object, path: Path) -> Federation:
+    field = f"{path}: federation"
+    table = _table(value, field)
+    _unknown_keys(table, FEDERATION_KEYS, field)
+    machine = table.get("machine")
+    if not isinstance(machine, str) or NAME.fullmatch(machine) is None:
+        raise _invalid(f"{field}.machine", "a valid machine name")
+    peers = _table(table.get("peers", {}), f"{field}.peers")
+    if machine in peers:
+        raise CallboardError(
+            f"{field}.peers: '{machine}' is the local machine", code="invalid_config"
+        )
+    return Federation(
+        machine,
+        tuple(_peer(name, peer, f"{field}.peers.{name!r}") for name, peer in sorted(peers.items())),
+    )
+
+
+def _parse_config(text: str | None, path: Path) -> ConfigDocument:
+    try:
+        raw: dict[str, object] = tomllib.loads(text or "")
     except tomllib.TOMLDecodeError as error:
         raise CallboardError(f"cannot read {path}: {error}", code="invalid_config") from error
-    _unknown_keys(path, raw, KEYS, "")
+    _unknown_keys(raw, KEYS, str(path))
     limit = raw.get("max_attachment_bytes", DEFAULT_MAX_ATTACHMENT_BYTES)
     if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
         raise CallboardError(
@@ -223,8 +355,18 @@ def read_config(path: Path) -> ConfigDocument:
     security = raw.get("security", {"enabled": False})
     if not isinstance(security, dict):
         raise _table_error(path, "must be a table")
-    config = Config(limit, tuple(command), parse_security(security, path))
+    federation = _federation(raw["federation"], path) if "federation" in raw else None
+    config = Config(
+        max_attachment_bytes=limit,
+        ping_command=tuple(command),
+        security=parse_security(security, path),
+        federation=federation,
+    )
     return ConfigDocument(text, "security" in raw, config)
+
+
+def read_config(path: Path) -> ConfigDocument:
+    return _parse_config(_read_text(path), path)
 
 
 def load_config(path: Path) -> Config:
@@ -256,37 +398,41 @@ def _inline_comment(statement: str) -> str:
     return ""
 
 
-def _base_text(document: ConfigDocument) -> tuple[str, bool]:
-    text = document.text or ""
-    if not document.has_security:
-        return text, False
-    retained: list[str] = []
-    in_security = False
-    for statement, parsed in _statements(text):
-        if "security" in parsed and statement.lstrip().startswith("["):
-            in_security = True
-            retained.append(statement)
-        elif "security" in parsed or (in_security and parsed):
-            retained.append(_inline_comment(statement))
-        else:
-            retained.append(statement)
-    return "".join(retained), in_security
-
-
 def _toml_values(fields: Mapping[str, object]) -> str:
     encoded = ((key, json.dumps(value, ensure_ascii=False)) for key, value in fields.items())
     return "".join(f"{key} = {value}\n" for key, value in encoded).replace("\x7f", r"\u007f")
 
 
-def write_security(path: Path, previous: ConfigDocument, fields: Mapping[str, object]) -> None:
-    parse_security(fields, path)
-    base, has_header = _base_text(previous)
+def _with_security(document: ConfigDocument, values: str) -> str:
+    base = document.text or ""
+    has_header = in_security = False
+    if document.has_security:
+        retained: list[str] = []
+        for statement, parsed in _statements(base):
+            if statement.lstrip().startswith("["):
+                if in_security:
+                    retained.append(values)
+                in_security = "security" in parsed
+                has_header |= in_security
+                retained.append(statement)
+            elif "security" in parsed or (in_security and parsed):
+                retained.append(_inline_comment(statement))
+            else:
+                retained.append(statement)
+        base = "".join(retained)
+    if has_header and not in_security:
+        return base
     if base and not base.endswith("\n"):
         base += "\n"
     if not has_header:
         separator = "\n" if base and not base.endswith(("\n\n", "\r\n\r\n")) else ""
         base += f"{separator}[security]\n"
-    text = base + _toml_values(fields)
+    return base + values
+
+
+def write_security(path: Path, previous: ConfigDocument, fields: Mapping[str, object]) -> None:
+    parse_security(fields, path)
+    text = _with_security(previous, _toml_values(fields))
     try:
         path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
@@ -306,3 +452,17 @@ def write_security(path: Path, previous: ConfigDocument, fields: Mapping[str, ob
             os.close(directory)
     except OSError as error:
         raise CallboardError(f"cannot write {path}: {error}", code="invalid_config") from error
+
+
+def load_receiver_config(path: Path) -> Config:
+    try:
+        with (
+            checked_directory(path.parent) as directory,
+            os.fdopen(open_checked_file(directory, path.name, os.O_RDONLY), "rb") as source,
+        ):
+            data = source.read(MAX_RECEIVER_CONFIG_BYTES + 1)
+        if len(data) > MAX_RECEIVER_CONFIG_BYTES:
+            raise ValueError("config exceeds the maximum size")
+        return _parse_config(data.decode("utf-8"), path).config
+    except (OSError, ValueError) as error:
+        raise CallboardError(f"cannot read {path}: {error}", code="invalid_config") from error

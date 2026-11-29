@@ -1,4 +1,6 @@
 import argparse
+import fcntl
+import os
 import sqlite3
 from collections.abc import Iterator, Sequence
 from contextlib import closing, contextmanager
@@ -112,6 +114,26 @@ def admit(
             extra={"attempt_id": draft.id},
         )
     return Admitted(result, attach(sources, runtime, config))
+
+
+@contextmanager
+def group_attachment_guard(runtime: Runtime) -> Iterator[None]:
+    try:
+        directory = os.open(store_path(runtime.env).parent, os.O_RDONLY | os.O_DIRECTORY)
+    except OSError as error:
+        raise CallboardError(
+            f"cannot open the store directory: {error}", code="store_unavailable"
+        ) from error
+    try:
+        try:
+            fcntl.flock(directory, fcntl.LOCK_EX)
+        except OSError as error:
+            raise CallboardError(
+                f"cannot lock the store directory: {error}", code="store_unavailable"
+            ) from error
+        yield
+    finally:
+        os.close(directory)
 
 
 def bellhop(runtime: Runtime, config: Config) -> Caller:

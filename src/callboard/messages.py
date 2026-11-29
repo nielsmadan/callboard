@@ -1,26 +1,38 @@
+# ruff: noqa: S608 — query fragments are fixed; all values are bound.
 import sqlite3
 from collections.abc import Mapping, Sequence
 from dataclasses import replace
 
 from callboard.attachments import insert_attachments
-from callboard.conversations import active_members, ensure_dm, require_member, require_participants
+from callboard.conversations import (
+    active_members,
+    conversation,
+    conversation_of,
+    ensure_dm,
+    require_member,
+    require_participants,
+)
 from callboard.errors import CallboardError
+from callboard.group_store import CALLER_CAN_READ_POST, GROUP_POST_JOINS
 from callboard.mentions import mentioned
-from callboard.models import Attachment, AuditOutcome, Conversation, Message, Ping
+from callboard.models import Attachment, AuditOutcome, Conversation, Delivery, Message, Ping
 from callboard.receipts import insert_receipts, mark_read, ping_for, ring_level
-from callboard.store import insert_audit, participant, write
+from callboard.store import durable_write, insert_audit, participant, write
 
 
 def message_of(row: sqlite3.Row) -> Message:
     columns = row.keys()
+    state = row["submission"] if "submission" in columns else None
     return Message(
         row["id"],
         row["conversation_id"],
         row["sender"],
         row["body"],
-        row["parent_id"],
+        row["visible_parent"] if "visible_parent" in columns else row["parent_id"],
         row["created_at"],
-        "flagged" in columns and bool(row["flagged"]),
+        flagged="flagged" in columns and bool(row["flagged"]),
+        group_position=row["group_position"] if "group_position" in columns else None,
+        submission=None if state is None else Delivery(state, row["submission_error"]),
     )
 
 
@@ -29,26 +41,112 @@ def message(conn: sqlite3.Connection, message_id: str) -> Message | None:
     return None if row is None else message_of(row)
 
 
+_MESSAGE_VIEW = (
+    """
+SELECT m.*, CASE WHEN i.shared THEN g.position END AS group_position,
+  i.shared, g.submission, g.error AS submission_error,
+  CASE WHEN i.shared IS NOT 1 OR EXISTS (
+    SELECT 1 FROM group_post_audience WHERE message_id = m.parent_id AND handle = :caller
+  ) THEN m.parent_id END AS visible_parent
+FROM messages AS m """
+    + GROUP_POST_JOINS
+)
+_GROUP_ORDER = """
+coalesce(i.version, 0) DESC, coalesce(g.position, 9223372036854775807) DESC, m.seq DESC
+"""
+
+
 def require_message(
     conn: sqlite3.Connection, message_id: str, caller: str
 ) -> tuple[Conversation, Message]:
-    found = message(conn, message_id)
+    row = conn.execute(
+        _MESSAGE_VIEW + " WHERE m.id = :id AND (i.shared IS NOT 1 OR " + CALLER_CAN_READ_POST + ")",
+        {"id": message_id, "caller": caller},
+    ).fetchone()
+    if row is None:
+        raise CallboardError(f"no message {message_id}", code="message_not_found")
+    item = message_of(row)
+    if not row["shared"]:
+        return require_member(conn, item.conversation_id, caller), item
+    found = conversation(conn, item.conversation_id)
     if found is None:
         raise CallboardError(f"no message {message_id}", code="message_not_found")
-    return require_member(conn, found.conversation_id, caller), found
+    return found, item
 
 
-def check_parent(conn: sqlite3.Connection, parent_id: str | None, conversation_id: str) -> None:
+def _history_access(
+    conn: sqlite3.Connection, conversation_id: str, caller: str
+) -> tuple[Conversation, bool]:
+    params = {"conversation": conversation_id, "caller": caller}
+    access = conn.execute(
+        """SELECT c.*, EXISTS (
+            SELECT 1 FROM members WHERE conversation_id = c.id AND handle = :caller
+          ) AS member, CASE WHEN c.kind = 'group' THEN EXISTS (
+            SELECT 1 FROM group_instances WHERE conversation_id = c.id AND shared
+          ) ELSE 0 END AS shared
+          FROM conversations AS c WHERE id = :conversation""",
+        params,
+    ).fetchone()
+    shared = access is not None and bool(access["shared"])
+    if access is not None and access["member"]:
+        return conversation_of(access), shared
+    if access is not None and shared:
+        prior = conn.execute(
+            """SELECT 1 FROM group_instances AS i
+               WHERE i.conversation_id = :conversation AND i.shared AND EXISTS (
+                 SELECT 1 FROM group_posts AS g WHERE g.instance_id = i.id AND EXISTS (
+                   SELECT 1 FROM group_post_audience WHERE message_id = g.message_id
+                     AND handle = :caller
+                 )
+               ) LIMIT 1""",
+            params,
+        ).fetchone()
+        if prior is not None:
+            return conversation_of(access), True
+    return require_member(conn, conversation_id, caller), shared
+
+
+def check_parent(
+    conn: sqlite3.Connection,
+    parent_id: str | None,
+    conversation_id: str,
+    *,
+    caller: str,
+) -> None:
     if parent_id is None:
         return
-    parent = message(conn, parent_id)
-    if parent is None:
-        raise CallboardError(f"--reply-to: no message {parent_id}", code="message_not_found")
+    try:
+        _, parent = require_message(conn, parent_id, caller)
+    except CallboardError as error:
+        if error.code not in ("message_not_found", "not_a_member", "conversation_not_found"):
+            raise
+        raise CallboardError(
+            f"--reply-to: no message {parent_id}", code="message_not_found"
+        ) from error
     if parent.conversation_id != conversation_id:
         raise CallboardError(
             f"--reply-to: {parent_id} is in another conversation ({parent.conversation_id})",
             code="usage",
         )
+
+
+def insert_message(
+    conn: sqlite3.Connection, draft: Message, attachments: Sequence[Attachment] = ()
+) -> None:
+    conn.execute(
+        "INSERT INTO messages (id, conversation_id, sender, body, parent_id, created_at, flagged)"
+        " VALUES (?, ?, ?, ?, ?, ?, ?)",
+        (
+            draft.id,
+            draft.conversation_id,
+            draft.sender,
+            draft.body,
+            draft.parent_id,
+            draft.created_at,
+            draft.flagged,
+        ),
+    )
+    insert_attachments(conn, draft.id, attachments)
 
 
 def insert_delivery(
@@ -57,23 +155,12 @@ def insert_delivery(
     attachments: Sequence[Attachment],
     pings: Mapping[str, Ping],
     flag: AuditOutcome | None,
+    *,
+    inline_allowed: bool = True,
 ) -> Message:
-    stored = replace(draft, flagged=flag is not None)
-    conn.execute(
-        "INSERT INTO messages (id, conversation_id, sender, body, parent_id, created_at, flagged)"
-        " VALUES (?, ?, ?, ?, ?, ?, ?)",
-        (
-            stored.id,
-            stored.conversation_id,
-            stored.sender,
-            stored.body,
-            stored.parent_id,
-            stored.created_at,
-            stored.flagged,
-        ),
-    )
-    insert_attachments(conn, stored.id, attachments)
-    insert_receipts(conn, stored, pings, attached=bool(attachments))
+    stored = replace(draft, flagged=True) if flag is not None else draft
+    insert_message(conn, stored, attachments)
+    insert_receipts(conn, stored, pings, attached=bool(attachments), inline_allowed=inline_allowed)
     if flag is not None:
         conn.execute(
             "UPDATE conversations SET subject_flagged = 1"
@@ -96,7 +183,7 @@ def send_direct(
     with write(conn):
         require_participants(conn, [recipient])
         conversation_id = ensure_dm(conn, draft.sender, recipient, draft.created_at)
-        check_parent(conn, draft.parent_id, conversation_id)
+        check_parent(conn, draft.parent_id, conversation_id, caller=draft.sender)
         return insert_delivery(
             conn,
             replace(draft, conversation_id=conversation_id),
@@ -119,63 +206,92 @@ def send_group(
     now: bool,
     flag: AuditOutcome | None = None,
 ) -> tuple[Message, tuple[str, ...]]:
-    with write(conn):
-        require_member(conn, draft.conversation_id, draft.sender)
-        check_parent(conn, draft.parent_id, draft.conversation_id)
-        handles = active_members(conn, draft.conversation_id)
-        tagged = mentioned(draft.body, handles, draft.sender)
-        stored = insert_delivery(
-            conn,
-            draft,
-            attachments,
-            {
-                handle: ping_for(
-                    ring_level(now=now) if handle in tagged else "none",
-                    route_of_handle(conn, handle),
-                )
-                for handle in handles
-                if handle != draft.sender
-            },
-            flag,
-        )
-        conn.executemany(
-            "INSERT INTO mentions (message_id, handle) VALUES (?, ?)",
-            [(stored.id, handle) for handle in tagged],
-        )
+    require_member(conn, draft.conversation_id, draft.sender)
+    check_parent(conn, draft.parent_id, draft.conversation_id, caller=draft.sender)
+    handles = active_members(conn, draft.conversation_id)
+    tagged = mentioned(draft.body, handles, draft.sender)
+    stored = insert_delivery(
+        conn,
+        draft,
+        attachments,
+        {
+            handle: ping_for(
+                ring_level(now=now) if handle in tagged else "none",
+                route_of_handle(conn, handle),
+            )
+            for handle in handles
+            if handle != draft.sender
+        },
+        flag,
+    )
+    insert_mentions(conn, stored.id, tagged)
     return stored, tagged
 
 
-def history(conn: sqlite3.Connection, conversation_id: str, limit: int) -> list[Message]:
-    rows = conn.execute(
-        "SELECT * FROM (SELECT * FROM messages WHERE conversation_id = ? ORDER BY seq DESC"
-        " LIMIT ?) ORDER BY seq",
-        (conversation_id, limit),
+def insert_mentions(conn: sqlite3.Connection, message_id: str, handles: Sequence[str]) -> None:
+    conn.executemany(
+        "INSERT INTO mentions (message_id, handle) VALUES (?, ?)",
+        [(message_id, handle) for handle in handles],
     )
-    return [message_of(row) for row in rows]
+
+
+def history(
+    conn: sqlite3.Connection,
+    conversation_id: str,
+    limit: int,
+    caller: str,
+    *,
+    anchor: str | None = None,
+) -> tuple[Conversation, list[Message]]:
+    params = {"conversation": conversation_id, "caller": caller, "anchor": anchor, "limit": limit}
+    found, shared = _history_access(conn, conversation_id, caller)
+    if shared:
+        rows = conn.execute(
+            _MESSAGE_VIEW
+            + " LEFT JOIN group_posts AS a ON a.message_id = :anchor"
+            + " WHERE m.conversation_id = :conversation AND "
+            + CALLER_CAN_READ_POST
+            + " AND (a.instance_id IS NULL OR g.instance_id = a.instance_id)"
+            + " ORDER BY "
+            + _GROUP_ORDER
+            + " LIMIT :limit",
+            params,
+        )
+    else:
+        rows = conn.execute(
+            "SELECT * FROM messages WHERE conversation_id = :conversation"
+            " ORDER BY seq DESC LIMIT :limit",
+            params,
+        )
+    return found, [message_of(row) for row in reversed(rows.fetchall())]
 
 
 def read_conversation(
     conn: sqlite3.Connection, conversation_id: str, caller: str, now: str, *, peek: bool
 ) -> tuple[Conversation, list[Message]]:
-    with write(conn):
-        conversation = require_member(conn, conversation_id, caller)
+    with write(conn) if peek else durable_write(conn):
+        found, shared = _history_access(conn, conversation_id, caller)
+        view = _MESSAGE_VIEW if shared else "SELECT m.* FROM messages AS m"
+        visible = " AND " + CALLER_CAN_READ_POST if shared else ""
+        order = _GROUP_ORDER if shared else "m.seq DESC"
         rows = conn.execute(
-            "SELECT m.* FROM messages m JOIN receipts r ON r.message_id = m.id"
-            " WHERE m.conversation_id = ? AND r.recipient = ? AND r.read_at IS NULL"
-            " ORDER BY m.seq",
-            (conversation_id, caller),
+            view
+            + " JOIN receipts AS r ON r.message_id = m.id"
+            + " WHERE m.conversation_id = :conversation AND r.recipient = :caller"
+            " AND r.read_at IS NULL" + visible + " ORDER BY " + order,
+            {"conversation": conversation_id, "caller": caller},
         )
-        unread = [message_of(row) for row in rows]
+        unread = [message_of(row) for row in reversed(rows.fetchall())]
         if not peek:
             mark_read(conn, [item.id for item in unread], caller, now)
-    return conversation, unread
+    return found, unread
 
 
 def read_message(
     conn: sqlite3.Connection, message_id: str, caller: str, now: str, *, peek: bool
 ) -> tuple[Conversation, Message]:
-    with write(conn):
-        conversation, found = require_message(conn, message_id, caller)
+    with write(conn) if peek else durable_write(conn):
+        thread, found = require_message(conn, message_id, caller)
         if not peek:
             mark_read(conn, [found.id], caller, now)
-    return conversation, found
+    return thread, found

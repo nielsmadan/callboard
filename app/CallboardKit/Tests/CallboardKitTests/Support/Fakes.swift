@@ -3,7 +3,8 @@ import Foundation
 import Synchronization
 
 final class Gate: Sendable {
-    private let state = Mutex<(open: Bool, waiters: [CheckedContinuation<Void, Never>])>((false, []))
+    private typealias Waiter = AsyncStream<Void>.Continuation
+    private let state = Mutex<(open: Bool, waiters: [Waiter])>((false, []))
 
     func open() {
         let waiters = state.withLock { state in
@@ -11,16 +12,34 @@ final class Gate: Sendable {
             defer { state.waiters = [] }
             return state.waiters
         }
-        waiters.forEach { $0.resume() }
+        waiters.forEach { $0.finish() }
     }
 
     func wait() async {
-        await withCheckedContinuation { continuation in
-            let resumeNow = state.withLock { state in
-                if !state.open { state.waiters.append(continuation) }
-                return state.open
+        let (stream, continuation) = AsyncStream<Void>.makeStream()
+        let open = state.withLock { state in
+            if !state.open { state.waiters.append(continuation) }
+            return state.open
+        }
+        if open { return }
+        var iterator = stream.makeAsyncIterator()
+        _ = await iterator.next()
+    }
+
+    func wait(releasing release: Gate, within limit: Duration = .seconds(5)) async -> Bool {
+        await withTaskGroup(of: Bool.self) { group in
+            group.addTask {
+                await self.wait()
+                return !Task.isCancelled
             }
-            if resumeNow { continuation.resume() }
+            group.addTask {
+                try? await Task.sleep(for: limit)
+                return false
+            }
+            let arrived = await group.next() ?? false
+            group.cancelAll()
+            if !arrived { release.open() }
+            return arrived
         }
     }
 }
@@ -28,16 +47,26 @@ final class Gate: Sendable {
 struct HistoryRequest: Sendable, Equatable {
     let conversationId: String
     let before: Int64?
+    let limit: Int
+}
+
+struct StatusRequest: Sendable {
+    let conversationId: String
+    let ids: [String]
 }
 
 actor FakeReader: CallboardReading {
     typealias Handler = @Sendable (HistoryRequest) async throws -> HistoryPage
+    typealias StatusHandler = @Sendable (StatusRequest) async throws -> [MessageStatusUpdate]
 
     private let handler: Handler
+    private let statusHandler: StatusHandler?
     private(set) var requests: [HistoryRequest] = []
+    private(set) var statusRequests: [StatusRequest] = []
 
-    init(_ handler: @escaping Handler) {
+    init(statuses: StatusHandler? = nil, _ handler: @escaping Handler) {
         self.handler = handler
+        statusHandler = statuses
     }
 
     init(pages: [String: HistoryPage]) {
@@ -52,10 +81,16 @@ actor FakeReader: CallboardReading {
         }
     }
 
-    func history(conversationId: String, before: Int64?, limit _: Int) async throws -> HistoryPage {
-        let request = HistoryRequest(conversationId: conversationId, before: before)
+    func history(conversationId: String, before: Int64?, limit: Int) async throws -> HistoryPage {
+        let request = HistoryRequest(conversationId: conversationId, before: before, limit: limit)
         requests.append(request)
         return try await handler(request)
+    }
+
+    func messageStatuses(conversationId: String, ids: [String]) async throws -> [MessageStatusUpdate]? {
+        let request = StatusRequest(conversationId: conversationId, ids: ids)
+        statusRequests.append(request)
+        return try await statusHandler?(request)
     }
 }
 

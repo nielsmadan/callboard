@@ -7,21 +7,32 @@ from pathlib import Path
 import pytest
 
 from callboard.errors import CallboardError
+from callboard.messages import message, read_message, send_direct
+from callboard.models import Message, Participant, RosterEntry
+from callboard.receipts import receipts
 from callboard.store import (
     BUSY_TIMEOUT_SECONDS,
     MIGRATIONS,
     WAL_RETRY_SECONDS,
+    addressable_participant,
     connect,
     enable_wal,
+    export_local_roster,
     join_participant,
+    local_roster_revision,
     migrate,
     migrate_invitations,
     open_readonly,
     open_store,
+    participant,
+    participants,
+    peer_snapshot,
+    pin_machine,
     prune_candidates,
     prune_participants,
     read_transaction,
     record_agent_activity,
+    replace_peer_snapshot,
     require_invitation,
     schema_version,
     write,
@@ -31,12 +42,29 @@ from helpers import CLOCK, NEXT_WEEK
 TABLES = [
     "attachments",
     "conversations",
+    "federation_capacity",
+    "federation_deliveries",
+    "federation_outbox",
+    "group_audience",
+    "group_changes",
+    "group_instances",
+    "group_legacy_members",
+    "group_memberships",
+    "group_posts",
+    "group_reports",
+    "group_revocations",
     "invitations",
+    "local_roster_revision",
     "members",
     "mentions",
+    "message_origins",
     "messages",
     "meta",
+    "observer_messages",
     "participants",
+    "peer_directory",
+    "peer_refresh",
+    "peer_roster",
     "receipts",
     "screening_audit",
 ]
@@ -138,6 +166,208 @@ def test_an_invitation_only_v4_store_gains_participant_activity(tmp_path: Path) 
         )
 
 
+def test_federation_preserves_pruning_screening_and_invitations_from_v5(tmp_path: Path) -> None:
+    path = tmp_path / "callboard.sqlite"
+    with closing(connect(path)) as conn:
+        migrate(conn, MIGRATIONS[:5])
+        migrate_invitations(conn)
+        conn.executescript(
+            """INSERT INTO participants (handle, kind, created_at, last_active_at, pruned_at) VALUES
+                ('lead', 'agent', 'created', 'active', 'pruned'),
+                ('reader', 'human', 'created', 'active', NULL);
+            INSERT INTO conversations (id, kind, created_by, created_at)
+                VALUES ('dm:lead:reader', 'dm', 'lead', 't');
+            INSERT INTO messages (id, conversation_id, sender, body, created_at, flagged)
+                VALUES ('cb_000000000001', 'dm:lead:reader', 'lead', 'checked', 't', 1);
+            INSERT INTO screening_audit (attempt_id, conversation_id, sender, recipients,
+                created_at, action)
+                VALUES ('cb_000000000001', 'dm:lead:reader', 'lead', '["reader"]', 't', 'flag');
+            INSERT INTO invitations (id, sender, session_id, body, created_at, effective_ping)
+                VALUES ('ci_000000000001', 'lead', 'session', 'kept', 't', 'idle');"""
+        )
+
+    with closing(open_store(path)) as conn:
+        item = require_invitation(conn, "ci_000000000001")
+        assert (item.body, item.effective_ping) == ("kept", "idle")
+        sent = message(conn, "cb_000000000001")
+        assert sent is not None and (sent.body, sent.flagged) == ("checked", True)
+        assert [
+            tuple(row) for row in conn.execute("SELECT attempt_id, action FROM screening_audit")
+        ] == [("cb_000000000001", "flag")]
+        assert participant(conn, "lead", include_pruned=True) == Participant(
+            "lead", "agent", None, "created", "pruned"
+        )
+        assert export_local_roster(conn) == (RosterEntry("reader", "human"),)
+
+
+def _seed_roster(conn: sqlite3.Connection, refreshed_at: str) -> None:
+    conn.execute("INSERT INTO peer_directory VALUES ('studio', ?)", (refreshed_at,))
+    conn.execute(
+        "INSERT INTO participants (handle, kind, created_at, peer)"
+        " VALUES ('studio/alex', 'agent', ?, 'studio')",
+        (refreshed_at,),
+    )
+    conn.execute("INSERT INTO peer_roster VALUES ('studio', 'studio/alex')")
+
+
+@pytest.mark.parametrize("version", [4, 5, 12])
+def test_federation_preview_gains_screening_and_pruning(tmp_path: Path, version: int) -> None:
+    path = tmp_path / "callboard.sqlite"
+    with closing(connect(path)) as conn:
+        migrate(conn, MIGRATIONS[:3])
+        with write(conn):
+            for statements in MIGRATIONS[5 : version + 2]:
+                for statement in statements:
+                    conn.execute(statement)
+            conn.execute("UPDATE meta SET value = ? WHERE key = 'schema_version'", (version,))
+        pin_machine(conn, "laptop")
+        _seed_roster(conn, "before-upgrade")
+        conn.executescript(
+            """INSERT INTO participants (handle, kind, created_at)
+                VALUES ('lead', 'agent', 'before-upgrade');
+            INSERT INTO conversations (id, kind, created_by, created_at)
+                VALUES ('dm:lead:studio/alex', 'dm', 'lead', 'before-upgrade');
+            INSERT INTO messages (id, conversation_id, sender, body, created_at)
+                VALUES ('cb_000000000001', 'dm:lead:studio/alex', 'lead', 'hello', 'latest');"""
+        )
+
+    observer = open_readonly(path)
+    assert observer is not None
+    with closing(observer):
+        assert schema_version(observer) == version + 2
+        assert [item.handle for item in prune_candidates(observer, "z")] == ["lead"]
+
+    with closing(open_store(path)) as conn:
+        assert schema_version(conn) == len(MIGRATIONS)
+        assert peer_snapshot(conn, "studio").roster == (RosterEntry("alex", "agent"),)
+        sent = message(conn, "cb_000000000001")
+        assert sent is not None and (sent.body, sent.flagged) == ("hello", False)
+        [candidate] = prune_candidates(conn, "z")
+        assert (candidate.handle, candidate.last_active_at) == ("lead", "latest")
+        assert prune_participants(conn, [candidate], "now") == [candidate]
+        assert conn.execute("PRAGMA foreign_key_check").fetchall() == []
+
+
+def test_refresh_tracking_migration_preserves_existing_peer_directory(tmp_path: Path) -> None:
+    path = tmp_path / "callboard.sqlite"
+    roster = (RosterEntry("alex", "agent"),)
+    with closing(connect(path)) as conn:
+        migrate(conn, MIGRATIONS[:6])
+        pin_machine(conn, "laptop")
+        _seed_roster(conn, "before-upgrade")
+
+    with closing(open_store(path)) as conn:
+        snapshot = peer_snapshot(conn, "studio")
+        assert (snapshot.last_refresh, snapshot.roster) == ("before-upgrade", roster)
+
+
+def test_delivery_migration_preserves_existing_chat_and_directory(tmp_path: Path) -> None:
+    path = tmp_path / "callboard.sqlite"
+    prior = "2026-11-13T09:00:00Z"
+    later = "2026-11-14T09:00:00Z"
+    roster = (RosterEntry("alex", "agent"),)
+    draft = Message("cb_000000000001", "", "alex", "before upgrade", None, prior)
+    with closing(connect(path)) as conn:
+        migrate(conn, MIGRATIONS[:7])
+        pin_machine(conn, "laptop")
+        _seed_roster(conn, prior)
+        for handle in ("alex", "sam"):
+            join_participant(conn, handle, "human", None, prior)
+        sent = send_direct(conn, draft, "sam", level="none")
+
+    with closing(open_store(path)) as conn:
+        assert read_message(conn, sent.id, "sam", later, peek=False)[1] == sent
+        (receipt,) = receipts(conn, sent.id)
+        assert (receipt.read_at, receipt.delivery) == (later, None)
+        assert peer_snapshot(conn, "studio").roster == roster
+        assert conn.execute("SELECT seq FROM messages WHERE id = ?", (sent.id,)).fetchone()[0] == 1
+
+
+def test_addressability_migration_preserves_attribution_and_direct_peer_proofs(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "callboard.sqlite"
+    with closing(connect(path)) as conn:
+        migrate(conn, MIGRATIONS[:12])
+        pin_machine(conn, "laptop")
+        _seed_roster(conn, "t")
+        join_participant(conn, "local", "human", None, "t")
+        conn.executemany(
+            "INSERT INTO participants (handle, kind, created_at, peer) VALUES (?, 'human', 't', ?)",
+            [("studio/direct", "studio"), ("studio/relayed", "studio"), ("office/home", "office")],
+        )
+        conn.execute(
+            "INSERT INTO conversations (id, kind, created_by, created_at)"
+            " VALUES ('dm:local:studio/direct', 'dm', 'studio/direct', 't'),"
+            " ('group:office/ops', 'group', 'office/home', 't')"
+        )
+        conn.execute(
+            "INSERT INTO group_instances"
+            " (id, conversation_id, home, name, version, shared, remote_open)"
+            " VALUES ('ops-id', 'group:office/ops', 'office', 'ops', 1, 1, 1)"
+        )
+        conn.execute(
+            "INSERT INTO messages (id, conversation_id, sender, body, created_at)"
+            " VALUES ('cb_000000000001', 'dm:local:studio/direct', 'studio/direct', 'direct', 't'),"
+            " ('cb_000000000002', 'group:office/ops', 'studio/relayed', 'relayed', 't')"
+        )
+        conn.executemany(
+            "INSERT INTO message_origins (machine, wire_id, message_id, fingerprint, relay_peer)"
+            " VALUES ('studio', ?, ?, 'fingerprint', ?)",
+            [("1" * 32, "cb_000000000001", "studio"), ("2" * 32, "cb_000000000002", "office")],
+        )
+
+    with closing(open_store(path)) as conn:
+        assert [
+            handle
+            for handle in ("studio/alex", "studio/direct", "studio/relayed", "office/home")
+            if addressable_participant(conn, handle) is not None
+        ] == ["studio/alex", "studio/direct", "office/home"]
+        historical = message(conn, "cb_000000000002")
+        assert historical is not None
+        assert historical.sender == "studio/relayed"
+
+
+@pytest.mark.parametrize("version", [12, 13])
+def test_capacity_migration_accounts_for_pending_outbox_work(tmp_path: Path, version: int) -> None:
+    path = tmp_path / "callboard.sqlite"
+    payload = '{"body":"bonjour café"}'
+    with closing(connect(path)) as conn:
+        migrate(conn, MIGRATIONS[:version])
+        pending = conn.execute(
+            "INSERT INTO federation_outbox (peer, operation, payload)"
+            " VALUES ('studio', 'deliver_dm', ?) RETURNING seq",
+            (payload,),
+        ).fetchone()[0]
+
+    def capacity(conn: sqlite3.Connection) -> tuple[object, ...]:
+        return tuple(
+            conn.execute(
+                "SELECT pending_count, pending_bytes, relay_count, relay_bytes"
+                " FROM federation_capacity"
+            ).fetchone()
+        )
+
+    with closing(open_store(path)) as conn:
+        assert capacity(conn) == (1, len(payload.encode()), 0, 0)
+        relayed = conn.execute(
+            "INSERT INTO federation_outbox (peer, operation, payload, relay)"
+            " VALUES ('studio', 'group_report', '{}', 1) RETURNING seq"
+        ).fetchone()[0]
+        assert capacity(conn) == (2, len(payload.encode()) + 2, 1, 2)
+        conn.execute("UPDATE federation_outbox SET payload = ? WHERE seq = ?", (payload, relayed))
+        assert capacity(conn) == (2, 2 * len(payload.encode()), 1, len(payload.encode()))
+        assert (
+            conn.execute(
+                "DELETE FROM federation_outbox WHERE seq = ? RETURNING payload", (pending,)
+            ).fetchone()[0]
+            == payload
+        )
+        assert capacity(conn) == (1, len(payload.encode()), 1, len(payload.encode()))
+        conn.execute("DELETE FROM federation_outbox WHERE seq = ?", (relayed,))
+        assert capacity(conn) == (0, 0, 0, 0)
+
+
 def test_a_newer_schema_is_refused(tmp_path: Path) -> None:
     path = tmp_path / "callboard.sqlite"
     newer = len(MIGRATIONS) + 1
@@ -150,8 +380,8 @@ def test_a_newer_schema_is_refused(tmp_path: Path) -> None:
         "schema_too_new",
         1,
         (
-            f"store schema version {newer} is newer than this callboard supports ({len(MIGRATIONS)});"
-            " upgrade callboard"
+            f"store schema version {newer} is newer than this callboard supports"
+            f" ({len(MIGRATIONS)}); upgrade callboard"
         ),
     )
 
@@ -368,3 +598,195 @@ def test_pruning_rolls_back_the_sweep_when_a_later_update_fails(tmp_path: Path) 
             "first",
             "second",
         ]
+
+
+def test_store_pins_the_first_machine_across_connections(tmp_path: Path) -> None:
+    path = tmp_path / "callboard.sqlite"
+    with closing(open_store(path)) as conn:
+        pin_machine(conn, "laptop")
+    with closing(open_store(path)) as conn:
+        pin_machine(conn, "laptop")
+        with pytest.raises(CallboardError, match="pinned to 'laptop'") as caught:
+            pin_machine(conn, "studio")
+        assert caught.value.code == "invalid_config"
+        replace_peer_snapshot(conn, "studio", (RosterEntry("alex", "agent"),), "t")
+        assert peer_snapshot(conn, "studio").roster == (RosterEntry("alex", "agent"),)
+
+
+def test_checking_the_machine_pin_can_read_during_another_write(tmp_path: Path) -> None:
+    path = tmp_path / "callboard.sqlite"
+    with closing(open_store(path)) as conn, closing(open_store(path)) as writer:
+        pin_machine(conn, "laptop")
+        conn.execute("PRAGMA busy_timeout = 0")
+        with write(writer):
+            pin_machine(conn, "laptop")
+            with pytest.raises(CallboardError, match="pinned to 'laptop'"):
+                pin_machine(conn, "studio")
+
+
+def test_snapshots_lie_in_distinct_namespaces_and_preserve_historic_shadows(tmp_path: Path) -> None:
+    with closing(open_store(tmp_path / "callboard.sqlite")) as conn:
+        pin_machine(conn, "laptop")
+        join_participant(conn, "alex", "agent", "alex-route", "joined")
+        join_participant(conn, "lee", "human", None, "joined")
+        first = RosterEntry("alex", "agent")
+        second = RosterEntry("alex", "human")
+        replace_peer_snapshot(conn, "studio", (first,), "first")
+        replace_peer_snapshot(conn, "office", (second,), "second")
+        assert addressable_participant(conn, "studio/alex") == Participant(
+            "studio/alex", "agent", None, "first"
+        )
+        conn.execute(
+            "INSERT INTO conversations (id, kind, created_by, created_at)"
+            " VALUES ('dm:lee:studio/alex', 'dm', 'studio/alex', 't')"
+        )
+        replace_peer_snapshot(conn, "studio", (), "third")
+        assert export_local_roster(conn) == (first, RosterEntry("lee", "human"))
+        studio = peer_snapshot(conn, "studio")
+        office = peer_snapshot(conn, "office")
+        assert (studio.last_refresh, studio.roster) == ("third", ())
+        assert (office.last_refresh, office.roster) == ("second", (second,))
+        assert participant(conn, "studio/alex") == Participant(
+            "studio/alex", "agent", None, "first"
+        )
+        assert addressable_participant(conn, "studio/alex") is None
+        assert participant(conn, "office/alex") == Participant(
+            "office/alex", "human", None, "second"
+        )
+        assert participant(conn, "alex") == Participant("alex", "agent", "alex-route", "joined")
+
+
+def test_refresh_collects_only_unlisted_shadows_without_references(tmp_path: Path) -> None:
+    with closing(open_store(tmp_path / "callboard.sqlite")) as conn:
+        pin_machine(conn, "laptop")
+        retained = ("audience", "creator", "former", "member", "mention", "recipient", "sender")
+        roster = tuple(RosterEntry(handle, "agent") for handle in (*retained, "unused"))
+        replace_peer_snapshot(conn, "studio", roster, "first")
+        conn.execute(
+            "INSERT INTO conversations (id, kind, created_by, created_at)"
+            " VALUES ('group:ops', 'group', 'studio/creator', 't')"
+        )
+        conn.execute(
+            "INSERT INTO members (conversation_id, handle, role, joined_at)"
+            " VALUES ('group:ops', 'studio/member', 'member', 't')"
+        )
+        conn.execute(
+            "INSERT INTO messages (id, conversation_id, sender, body, created_at)"
+            " VALUES ('cb_000000000001', 'group:ops', 'studio/sender', 'hello', 't')"
+        )
+        conn.execute(
+            "INSERT INTO receipts (message_id, recipient, ping, ping_state)"
+            " VALUES ('cb_000000000001', 'studio/recipient', 'idle', 'pending')"
+        )
+        conn.execute(
+            "INSERT INTO mentions (message_id, handle) VALUES ('cb_000000000001', 'studio/mention')"
+        )
+        conn.execute(
+            "INSERT INTO group_instances (id, conversation_id, home, name, version, shared, remote_open)"
+            " VALUES ('ops-id', 'group:ops', 'laptop', 'ops', 1, 1, 0)"
+        )
+        conn.execute(
+            "INSERT INTO group_memberships (instance_id, handle, revision, active)"
+            " VALUES ('ops-id', 'studio/former', 1, 0)"
+        )
+        conn.execute(
+            "INSERT INTO group_posts (message_id, instance_id, position)"
+            " VALUES ('cb_000000000001', 'ops-id', 2)"
+        )
+        conn.execute(
+            "INSERT INTO group_audience (message_id, handle, revision)"
+            " VALUES ('cb_000000000001', 'studio/audience', 1)"
+        )
+
+        current = (RosterEntry("alex", "human"),)
+        replace_peer_snapshot(conn, "studio", current, "second")
+        assert peer_snapshot(conn, "studio").roster == current
+        rows = conn.execute("SELECT handle FROM participants ORDER BY handle")
+        assert [row["handle"] for row in rows] == [f"studio/{h}" for h in ("alex", *retained)]
+
+
+def test_snapshot_write_rolls_back_if_listing_fails(tmp_path: Path) -> None:
+    with closing(open_store(tmp_path / "callboard.sqlite")) as conn:
+        pin_machine(conn, "laptop")
+        alex = RosterEntry("alex", "agent")
+        replace_peer_snapshot(conn, "studio", (alex,), "first")
+        original = peer_snapshot(conn, "studio")
+        conn.execute(
+            "CREATE TRIGGER reject_new_roster BEFORE INSERT ON peer_roster "
+            "BEGIN SELECT RAISE(ABORT, 'simulated failure'); END"
+        )
+        with pytest.raises(sqlite3.IntegrityError, match="simulated failure"):
+            replace_peer_snapshot(conn, "studio", (RosterEntry("lee", "human"),), "second")
+        assert peer_snapshot(conn, "studio") == original
+        assert participant(conn, "studio/lee") is None
+
+
+def test_unchanged_roster_refresh_only_writes_the_new_timestamp(tmp_path: Path) -> None:
+    with closing(open_store(tmp_path / "callboard.sqlite")) as conn:
+        pin_machine(conn, "laptop")
+        roster = (RosterEntry("alex", "agent"), RosterEntry("lee", "human"))
+        replace_peer_snapshot(conn, "studio", roster, "first")
+
+        prior_changes = conn.total_changes
+        replace_peer_snapshot(conn, "studio", tuple(reversed(roster)), "second")
+        snapshot = peer_snapshot(conn, "studio")
+        assert (snapshot.last_refresh, snapshot.roster) == ("second", roster)
+        assert conn.total_changes - prior_changes == 1
+
+
+def test_a_transitive_roster_entry_does_not_replace_the_snapshot(tmp_path: Path) -> None:
+    with closing(open_store(tmp_path / "callboard.sqlite")) as conn:
+        pin_machine(conn, "laptop")
+        alex = RosterEntry("alex", "agent")
+        replace_peer_snapshot(conn, "studio", (alex,), "first")
+        with pytest.raises(CallboardError, match="invalid peer roster"):
+            replace_peer_snapshot(conn, "studio", (RosterEntry("office/alex", "agent"),), "second")
+        studio = peer_snapshot(conn, "studio")
+        assert (studio.last_refresh, studio.roster) == ("first", (alex,))
+
+
+def test_a_peer_roster_cannot_claim_the_local_namespace(tmp_path: Path) -> None:
+    with closing(open_store(tmp_path / "callboard.sqlite")) as conn:
+        pin_machine(conn, "laptop")
+        local = RosterEntry("alex", "human")
+        join_participant(conn, local.handle, local.kind, None, "t")
+        with pytest.raises(CallboardError, match="distinct pinned local machine"):
+            replace_peer_snapshot(conn, "laptop", (RosterEntry("alex", "agent"),), "t")
+        assert export_local_roster(conn) == (local,)
+
+
+def test_a_shadow_cannot_be_given_a_local_route(tmp_path: Path) -> None:
+    with closing(open_store(tmp_path / "callboard.sqlite")) as conn:
+        pin_machine(conn, "laptop")
+        replace_peer_snapshot(conn, "studio", (RosterEntry("alex", "agent"),), "t")
+        with pytest.raises(sqlite3.IntegrityError, match="CHECK constraint failed"):
+            conn.execute("UPDATE participants SET route = 'enki' WHERE handle = 'studio/alex'")
+        assert participant(conn, "studio/alex") == Participant("studio/alex", "agent", None, "t")
+
+
+def test_pruning_updates_the_exported_roster_without_pruning_peer_shadows(tmp_path: Path) -> None:
+    with closing(open_store(tmp_path / "callboard.sqlite")) as conn:
+        join_participant(conn, "alex", "agent", "alex-route", CLOCK)
+        join_participant(conn, "reader", "human", None, CLOCK)
+        pin_machine(conn, "laptop")
+        replace_peer_snapshot(conn, "studio", (RosterEntry("alex", "agent"),), CLOCK)
+        before = local_roster_revision(conn)
+
+        [candidate] = prune_candidates(conn, NEXT_WEEK)
+        assert candidate.handle == "alex"
+        assert prune_participants(conn, [candidate], NEXT_WEEK) == [candidate]
+        assert export_local_roster(conn) == (RosterEntry("reader", "human"),)
+        [member] = participants(conn)
+        assert member.handle == "reader"
+        pruned = local_roster_revision(conn)
+        assert pruned != before
+        assert addressable_participant(conn, "studio/alex") == Participant(
+            "studio/alex", "agent", None, CLOCK
+        )
+
+        join_participant(conn, "alex", "agent", "alex-route", NEXT_WEEK)
+        assert export_local_roster(conn) == (
+            RosterEntry("alex", "agent"),
+            RosterEntry("reader", "human"),
+        )
+        assert local_roster_revision(conn) != pruned

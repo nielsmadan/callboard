@@ -20,6 +20,7 @@ struct CallboardWatchTests {
                 switch event {
                 case let .snapshot(snapshot): snapshot.cursor
                 case let .messages(batch): batch.cursor
+                case let .messageStatus(batch): batch.cursor
                 }
             }
         }
@@ -199,6 +200,23 @@ struct CallboardWatchTests {
             #expect(reply.attachments.isEmpty)
             #expect(batch.conversations.map(\.messages) == [3])
             #expect(batch.conversations.first?.last?.id == "cb_000000000004")
+        }
+    }
+
+    @Test func aStatusLineDecodesWithoutRequiringNewMessages() async throws {
+        let line = try WatchLine.golden("admin-watch-status")
+        try await WatchStub.with(lines: [line], script: Self.serveThenWait) { stub in
+            let events = try await first(1, of: CallboardWatch(command: stub.command).events())
+            guard case let .messageStatus(changed) = events.first else {
+                Issue.record("expected message status, got \(events)")
+                return
+            }
+            let update = try #require(changed.updates.first)
+            #expect(changed.cursor == 2)
+            #expect(changed.statusCursor == 2)
+            #expect(update.id == "cb_000000000002")
+            #expect(update.seq == 2)
+            #expect(update.deliveries?.first?.delivery.label == "Received")
         }
     }
 

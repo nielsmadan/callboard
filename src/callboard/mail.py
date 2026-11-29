@@ -2,9 +2,9 @@ import sqlite3
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
 
-from callboard.conversations import active_members, require_member, require_participants
+from callboard.conversations import active_members, require_participants
 from callboard.errors import CallboardError
-from callboard.messages import insert_delivery, message, route_of_handle
+from callboard.messages import insert_delivery, require_message, route_of_handle
 from callboard.models import Attachment, AuditOutcome, Conversation, MemberRole, Message, Ping
 from callboard.receipts import ping_for
 from callboard.store import write
@@ -66,10 +66,7 @@ def send_mail(
 def require_mail_thread(
     conn: sqlite3.Connection, parent_id: str, sender: str
 ) -> tuple[Conversation, list[str]]:
-    parent = message(conn, parent_id)
-    if parent is None:
-        raise CallboardError(f"no message {parent_id}", code="message_not_found")
-    thread = require_member(conn, parent.conversation_id, sender)
+    thread, _ = require_message(conn, parent_id, sender)
     if thread.kind != "mail":
         raise CallboardError(f"{parent_id} is not mail; reply with dm or group send", code="usage")
     recipients = [handle for handle in active_members(conn, thread.id) if handle != sender]

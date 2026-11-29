@@ -28,10 +28,13 @@ from callboard.cli.admin import (
     text_formats,
 )
 from callboard.errors import CallboardError
-from callboard.models import ADMIN_BODY_LIMIT
+from callboard.federation import queue_direct, receive_direct
+from callboard.federation_store import next_work, settle_work
+from callboard.federation_wire import Direct, Origin
+from callboard.models import ADMIN_BODY_LIMIT, Batch, Message
 from callboard.observe import MAX_BATCH, MAX_BODY_BYTES, batch, fingerprint
 from callboard.paths import attachments_dir, store_path
-from callboard.store import open_readonly
+from callboard.store import MIGRATIONS, connect, migrate, open_readonly, open_store, pin_machine
 from helpers import CLOCK, Callboard, FakeBellhop, chat_scenario, load_golden, seed
 
 type Step = Callable[[], None]
@@ -237,6 +240,52 @@ def test_the_fingerprint_stays_after_a_plain_send(cb: Callboard) -> None:
     assert fingerprint_now() == before
 
 
+def test_batch_checks_historical_visibility_without_scanning_relay_history(tmp_path: Path) -> None:
+    path = tmp_path / "store.sqlite"
+    with closing(connect(path)) as conn:
+        migrate(conn, MIGRATIONS[:11])
+        conn.execute(
+            "INSERT INTO participants (handle, kind, created_at, peer)"
+            " VALUES ('enki', 'human', ?, NULL), ('studio/alex', 'human', ?, 'studio')",
+            (CLOCK, CLOCK),
+        )
+        for name in ("admitted", "relay"):
+            conversation = f"group:{name}"
+            conn.execute(
+                "INSERT INTO conversations (id, kind, created_by, created_at)"
+                " VALUES (?, 'group', 'studio/alex', ?)",
+                (conversation, CLOCK),
+            )
+            conn.execute(
+                "INSERT INTO group_instances"
+                " (id, conversation_id, home, name, version, shared, remote_open)"
+                " VALUES (?, ?, 'studio', ?, 1, 1, 0)",
+                (name, conversation, name),
+            )
+        conn.execute(
+            """WITH RECURSIVE posts(seq) AS (VALUES(1) UNION ALL SELECT seq + 1 FROM posts WHERE seq < 2000)
+               INSERT INTO messages (id, conversation_id, sender, body, created_at)
+               SELECT 'post-' || seq, CASE seq WHEN 1 THEN 'group:admitted' ELSE 'group:relay' END,
+                      'studio/alex', 'hello', ? FROM posts""",
+            (CLOCK,),
+        )
+        conn.execute(
+            """INSERT INTO group_posts (message_id, instance_id, position)
+               SELECT id, substr(conversation_id, 7), seq FROM messages"""
+        )
+        conn.execute("INSERT INTO group_audience SELECT id, 'studio/alex', 1 FROM messages")
+        conn.execute("INSERT INTO group_audience VALUES ('post-1', 'enki', 1)")
+        legacy = observe.snapshot(conn)
+        migrate(conn)
+        current = observe.snapshot(conn)
+        assert current.conversations == legacy.conversations
+        assert [item.conversation.id for item in current.conversations] == ["group:admitted"]
+
+        conn.set_progress_handler(lambda: 1, 5000)
+        result, _ = batch(conn, current.cursor)
+        assert (result.scanned, result.messages) == (2000, ())
+
+
 @pytest.mark.usefixtures("scenario")
 def test_watch_starts_with_a_snapshot_and_exits_on_eof() -> None:
     events, script = watched()
@@ -269,7 +318,112 @@ def test_watch_lines_match_the_goldens(cb: Callboard) -> None:
     events, _ = watched(ok(cb, *reply))
     snapshot = load_golden("admin-watch-snapshot.json")
     assert isinstance(snapshot, dict)
-    assert events == [{**snapshot, "store": str(store())}, load_golden("admin-watch-messages.json")]
+    identity = file_identity(store())
+    assert identity is not None
+    assert events == [
+        {**snapshot, "store": str(store()), "store_identity": f"{identity[0]}:{identity[1]}"},
+        load_golden("admin-watch-messages.json"),
+    ]
+
+
+def settle_studio_delivery() -> None:
+    with closing(open_store(store())) as conn:
+        work = next_work(conn, "studio", ())
+        assert work is not None
+        assert settle_work(conn, work)
+
+
+def test_watch_emits_delivery_changes_with_the_same_message_cursor(cb: Callboard) -> None:
+    seed(("enki", None))
+    first, second = "cb_000000000001", "cb_000000000002"
+    conversation = "dm:enki:studio/alex"
+    with closing(open_store(store())) as conn:
+        pin_machine(conn, "laptop")
+        incoming = Direct(
+            Origin("studio", "1" * 32),
+            "studio/alex",
+            "laptop/enki",
+            "human",
+            "I can reproduce it here",
+            None,
+            CLOCK,
+            "none",
+        )
+        receive_direct(conn, incoming, first)
+        draft = Message(second, conversation, "enki", "Thanks, I have the logs", first, CLOCK)
+        queue_direct(conn, "laptop", draft, "studio/alex", ping="none")
+
+    def mark_read() -> None:
+        assert cb("--as", "enki", "read", first).code == 0
+
+    initial, _ = watched()
+    assert summary(initial[0], conversation)["last"]["deliveries"] == [
+        {"recipient": "studio/alex", "delivery": {"state": "queued", "error": None}},
+    ]
+    events, _ = watched(settle_studio_delivery, mark_read)
+    assert events == [*initial, load_golden("admin-watch-status.json")]
+    history = cb("admin", "history", conversation, "--json").json()
+    assert {**history, "store": "/home/u/.local/share/callboard/callboard.sqlite"} == load_golden(
+        "admin-federated-history.json"
+    )
+    restarted, _ = watched()
+    updated = summary(restarted[0], conversation)
+    assert (restarted[0]["cursor"], updated["messages"], updated["last"]) == (
+        2,
+        2,
+        history["conversation"]["last"],
+    )
+
+
+def test_watch_keeps_a_delivery_settled_between_message_and_status_reads(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seed(("enki", None))
+    first, second = "cb_000000000001", "cb_000000000002"
+    conversation = "dm:enki:studio/alex"
+    with closing(open_store(store())) as conn:
+        pin_machine(conn, "laptop")
+        incoming = Direct(
+            Origin("studio", "1" * 32),
+            "studio/alex",
+            "laptop/enki",
+            "human",
+            "First message",
+            None,
+            CLOCK,
+            "none",
+        )
+        receive_direct(conn, incoming, first)
+
+    def send() -> None:
+        with closing(open_store(store())) as conn:
+            draft = Message(second, conversation, "enki", "Reply", first, CLOCK)
+            queue_direct(conn, "laptop", draft, "studio/alex", ping="none")
+
+    def batch_then_settle(conn: sqlite3.Connection, cursor: int) -> tuple[Batch, str]:
+        result = batch(conn, cursor)
+        if result[0].messages:
+            settle_studio_delivery()
+        return result
+
+    monkeypatch.setattr(admin, "batch", batch_then_settle)
+    events, _ = watched(send, lambda: None)
+    assert [(event["event"], event["cursor"]) for event in events] == [
+        ("snapshot", 1),
+        ("messages", 2),
+        ("message_status", 2),
+    ]
+    (sent,) = events[1]["messages"]
+    (settled,) = events[2]["updates"]
+    assert (sent["id"], sent["deliveries"]) == (
+        second,
+        [{"recipient": "studio/alex", "delivery": {"state": "queued", "error": None}}],
+    )
+    assert (settled["id"], settled["deliveries"]) == (
+        second,
+        [{"recipient": "studio/alex", "delivery": {"state": "received", "error": None}}],
+    )
+    assert sent["status_revision"] < settled["status_revision"]
 
 
 @pytest.mark.usefixtures("scenario")
@@ -278,6 +432,7 @@ def test_a_membership_change_emits_a_snapshot(cb: Callboard) -> None:
     events, _ = watched(ok(cb, "--as", "enki", "group", "add", "ops", "utu"))
     assert [event["event"] for event in events] == ["snapshot", "snapshot"]
     assert summary(events[1], "group:ops")["members"] == ["enki", "nanna", "niels", "utu"]
+    assert events[0]["store_identity"] == events[1]["store_identity"]
 
 
 @pytest.mark.usefixtures("ringing")
@@ -315,6 +470,25 @@ def test_a_replaced_store_emits_a_fresh_snapshot(cb: Callboard) -> None:
     ]
     assert [item["id"] for item in events[1]["conversations"]] == ["group:fresh"]
     assert events[2]["conversations"] == []
+    assert events[2]["store_identity"] is None
+
+
+@pytest.mark.usefixtures("scenario")
+def test_an_atomic_store_replacement_changes_identity_at_equal_cursors() -> None:
+    replacement = store().with_name("replacement.sqlite")
+    with opened() as original, closing(sqlite3.connect(replacement)) as copy:
+        original.backup(copy)
+
+    def replace() -> None:
+        replacement.replace(store())
+
+    events, _ = watched(replace)
+    assert [(event["event"], event["cursor"], event["status_cursor"]) for event in events] == [
+        ("snapshot", 3, 0),
+        ("snapshot", 3, 0),
+    ]
+    assert events[0]["store"] == events[1]["store"]
+    assert events[0]["store_identity"] != events[1]["store_identity"]
 
 
 @pytest.mark.usefixtures("scenario")

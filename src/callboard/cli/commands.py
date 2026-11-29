@@ -21,6 +21,7 @@ from callboard.jsonout import ok_payload
 from callboard.models import BellhopSession, Participant, ParticipantKind, Runtime
 from callboard.paths import store_path
 from callboard.store import (
+    PeerSnapshot,
     PruneCandidate,
     Session,
     join_participant,
@@ -28,8 +29,11 @@ from callboard.store import (
     open_store,
     participant,
     participants,
+    peer_snapshot,
+    pin_machine,
     prune_candidates,
     prune_participants,
+    read_transaction,
 )
 
 INACTIVITY = timedelta(days=7)
@@ -155,11 +159,37 @@ def _source_line(source: str | None) -> list[str]:
     return []
 
 
+def _peer_json(peer: PeerSnapshot) -> dict[str, object]:
+    return {
+        "name": peer.peer,
+        "last_refresh": peer.last_refresh,
+        "participants": [
+            {"handle": f"{peer.peer}/{entry.handle}", "kind": entry.kind} for entry in peer.roster
+        ],
+    }
+
+
+def _peer_lines(peer: PeerSnapshot) -> list[str]:
+    refresh = f"last refresh {peer.last_refresh}" if peer.last_refresh else "never refreshed"
+    return [
+        f"peer {peer.peer} ({refresh})",
+        *(f"  {peer.peer}/{entry.handle}  {entry.kind}" for entry in peer.roster),
+    ]
+
+
 def who(args: argparse.Namespace, runtime: Runtime) -> int:
     env = runtime.env
+    config = settings(runtime)
+    federation = config.federation
     with closing(open_store(store_path(env))) as conn:
-        you, warnings = _caller(conn, args, bellhop(runtime, settings(runtime)), runtime.clock())
-        members = participants(conn)
+        you, warnings = _caller(conn, args, bellhop(runtime, config), runtime.clock())
+        if federation is not None:
+            pin_machine(conn, federation.machine)
+        with read_transaction(conn):
+            members = participants(conn)
+            peers = (
+                [peer_snapshot(conn, peer.name) for peer in federation.peers] if federation else []
+            )
     for warning in warnings:
         diagnostic(warning)
     source = identity_source(args.as_handle, env) if you else None
@@ -171,11 +201,16 @@ def who(args: argparse.Namespace, runtime: Runtime) -> int:
         },
         warnings,
     )
+    if federation is not None:
+        payload["peers"] = [_peer_json(peer) for peer in peers]
+    local = "local " if peers else ""
     lines = (
         [*_who_lines(members, you), *_source_line(source)]
         if members
-        else ["no participants yet; run: callboard join <handle>"]
+        else [f"no {local}participants yet; run: callboard join <handle>"]
     )
+    for peer in peers:
+        lines.extend(["", *_peer_lines(peer)])
     emit(payload, lines, json_mode=args.json)
     return 0
 

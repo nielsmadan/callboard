@@ -42,12 +42,26 @@ enum Make {
         decode(object)
     }
 
-    static func snapshot(_ conversations: [JSONObject], store: String = Make.store) -> WatchEvent {
-        .snapshot(decode(["store": store, "cursor": 0, "conversations": conversations]))
+    static func snapshot(
+        _ conversations: [JSONObject], store: String = Make.store, statusCursor: Int64? = nil,
+        storeIdentity: String? = nil
+    ) -> WatchEvent {
+        var payload: JSONObject = ["store": store, "cursor": 0, "conversations": conversations]
+        payload["status_cursor"] = statusCursor
+        payload["store_identity"] = storeIdentity
+        return .snapshot(decode(payload))
     }
 
     static func batch(_ messages: [JSONObject], touching conversations: [JSONObject]) -> WatchEvent {
         .messages(decode(["cursor": messages.last?["seq"] ?? 0, "messages": messages, "conversations": conversations]))
+    }
+
+    static func status(_ updates: [JSONObject], cursor: Int64) -> WatchEvent {
+        .messageStatus(decode(["cursor": updates.last?["seq"] ?? 0, "status_cursor": cursor, "updates": updates]))
+    }
+
+    static func statusUpdates(_ updates: [JSONObject]) -> [MessageStatusUpdate] {
+        updates.map { decode($0) }
     }
 
     static func page(_ conversation: JSONObject, _ messages: [JSONObject], more: Bool = false) -> HistoryPage {

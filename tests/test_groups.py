@@ -1,0 +1,1720 @@
+import itertools
+import json
+import os
+import sqlite3
+import subprocess
+import sys
+from collections.abc import Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from callboard.bellhop_client import Caller, Reply
+from callboard.cli.admin import Seams, file_identity, json_formats, open_watched, stream
+from callboard.cli.dispatch import run
+from callboard.cli.federation import _reply
+from callboard.config import Config, Peer, load_config
+from callboard.federation_store import Work, next_work
+from callboard.federation_wire import READ_ACK
+from callboard.group_wire import (
+    GROUP_CHANGE,
+    GROUP_EVENT,
+    GROUP_MEMBERSHIP,
+    GROUP_READ,
+    GROUP_REPORT,
+    GROUP_SUBMIT,
+)
+from callboard.models import RosterEntry, Runtime
+from callboard.observe import batch, status_changes
+from callboard.paths import attachments_dir, config_path, store_path
+from callboard.security import ScreenResult
+from callboard.store import join_participant, open_readonly, open_store, replace_peer_snapshot
+from callboard.transport import (
+    ExchangeError,
+    Request,
+    decode_response,
+    encode_refusal,
+    encode_request,
+)
+from helpers import CLOCK, FAKES, Result
+
+LOCAL = "group:ops"
+REMOTE = "group:laptop/ops"
+
+
+@dataclass(frozen=True)
+class Machine:
+    name: str
+    runtime: Runtime
+    capture: pytest.CaptureFixture[str]
+
+    @property
+    def config(self) -> Path:
+        return config_path(self.runtime.env)
+
+    @property
+    def store(self) -> Path:
+        return store_path(self.runtime.env)
+
+    def call(self, *argv: str) -> Result:
+        code = run([*argv, "--json"], self.runtime)
+        out, err = self.capture.readouterr()
+        return Result(code, out, err)
+
+    def ok(self, *argv: str) -> dict[str, Any]:
+        result = self.call(*argv)
+        assert result.code == 0, result
+        return result.json()
+
+    def as_(self, actor: str, *argv: str) -> dict[str, Any]:
+        return self.ok("--as", actor, *argv)
+
+    def history(self, actor: str, ref: str = REMOTE) -> list[dict[str, Any]]:
+        history: list[dict[str, Any]] = self.as_(actor, "history", ref)["messages"]
+        return history
+
+    def join(self, handle: str, route: str | None = None) -> None:
+        with closing(open_store(self.store)) as conn:
+            join_participant(conn, handle, "agent" if route else "human", route, CLOCK)
+
+    def rows(self, query: str, *params: object) -> list[tuple[Any, ...]]:
+        with closing(open_store(self.store)) as conn:
+            return [tuple(row) for row in conn.execute(query, params)]
+
+
+@dataclass(frozen=True)
+class Frame:
+    src: str
+    dst: str
+    request: Request
+
+
+class Network:
+    def __init__(self, home: Machine, *peers: Machine) -> None:
+        self.nodes = {node.name: node for node in (home, *peers)}
+        self.frames: list[Frame] = []
+        self.offline: set[str] = set()
+        self.lose_next_ack: str | None = None
+
+    def apply(self, src: str, dst: str, request: Request) -> dict[str, object]:
+        node = self.nodes[dst]
+        config = load_config(node.config)
+        fed = config.federation
+        assert fed is not None
+        if src not in {peer.name for peer in fed.peers}:
+            raise ExchangeError("ssh", "unpaired")
+        frame = encode_request(src, request.operation, request.payload)
+        return decode_response(_reply(frame, src, config, node.store, node.runtime), dst)
+
+    def exchange(
+        self,
+        peer: Peer,
+        source: str,
+        operation: str,
+        payload: Mapping[str, object],
+        **_options: object,
+    ) -> dict[str, object]:
+        if {source, peer.name} & self.offline:
+            raise ExchangeError("dial", "host offline")
+        request = Request(operation, dict(payload))
+        self.frames.append(Frame(source, peer.name, request))
+        reply = self.apply(source, peer.name, request)
+        if self.lose_next_ack == operation:
+            self.lose_next_ack = None
+            raise ExchangeError("dial", "reply lost after commit")
+        return reply
+
+    def queued(self, source: Machine, operation: str) -> list[Request]:
+        return [
+            Request(operation, json.loads(payload))
+            for (payload,) in source.rows(
+                "SELECT payload FROM federation_outbox WHERE operation = ? ORDER BY seq",
+                operation,
+            )
+        ]
+
+
+@pytest.fixture
+def nodes(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> tuple[Network, Machine, Machine, Machine]:
+    counter = itertools.count(1)
+
+    def node(name: str, *peers: str) -> Machine:
+        root = tmp_path.resolve() / name
+        env = {
+            "HOME": str(root),
+            "XDG_DATA_HOME": str(root / "data"),
+            "XDG_CONFIG_HOME": str(root / "config"),
+            "PATH": os.pathsep.join((str(FAKES), str(Path(sys.executable).parent), os.defpath)),
+            "FAKE_BELLHOP_LOG": str(root / "bell.jsonl"),
+            "FAKE_BELLHOP_SEND": "send-confirmed.json",
+            "FAKE_BELLHOP_STATUS": "status-confirmed.json",
+        }
+        runtime = Runtime(env, lambda: CLOCK, lambda: f"{next(counter):012x}", lambda: "")
+        machine = Machine(name, runtime, capsys)
+        machine.config.parent.mkdir(parents=True)
+        config = [f'[federation]\nmachine = "{name}"\n']
+        for peer in peers:
+            config.append(
+                f'[federation.peers.{peer}]\nuser = "tester"\naddresses = ["{peer}.local"]\nport = 22\n'
+                f'identity_file = "/test/identity/{peer}"\nknown_hosts_file = "/test/pins/{peer}"'
+            )
+        machine.config.write_text("\n\n".join(config), encoding="utf-8")
+        machine.join("sam", f"{name}-route")
+        return machine
+
+    home, studio, shed = (
+        node("laptop", "studio", "shed"),
+        node("studio", "laptop"),
+        node("shed", "laptop"),
+    )
+    network = Network(home, studio, shed)
+    monkeypatch.setattr("callboard.cli.federation.exchange", network.exchange)
+    monkeypatch.setattr("callboard.cli.chat.exchange", network.exchange)
+    home.ok("federation", "sync")
+    return network, home, studio, shed
+
+
+def _create(home: Machine, *participants: str) -> None:
+    home.as_("sam", "group", "create", "ops", "--members", ",".join(participants))
+
+
+def _send(machine: Machine, body: str, *extra: str, actor: str = "sam", group: str = "ops") -> str:
+    result = machine.as_(actor, "group", "send", group, body, *extra)
+    return str(result["message"]["id"])
+
+
+def _error(machine: Machine, code: str, *argv: str) -> None:
+    outcome = machine.call(*argv)
+    assert outcome.code != 0, outcome
+    assert outcome.json()["error"]["code"] == code
+
+
+def test_shared_group_only_delivers_to_active_participants(
+    nodes: tuple[Network, Machine, Machine, Machine],
+) -> None:
+    _, home, _, _ = nodes
+    home.join("lee", "local-route")
+    _create(home, "lee", "studio/sam")
+    with closing(open_store(home.store)) as conn:
+        conn.execute("UPDATE participants SET pruned_at = ? WHERE handle = 'lee'", (CLOCK,))
+    sent = _send(home, "@lee before you return")
+    assert home.rows("SELECT recipient FROM receipts WHERE message_id = ?", sent) == [
+        ("studio/sam",)
+    ]
+    home.join("lee", "new-route")
+    later = _send(home, "@lee after you return")
+    assert home.rows(
+        "SELECT recipient FROM receipts WHERE message_id = ? ORDER BY recipient", later
+    ) == [("lee",), ("studio/sam",)]
+
+
+@pytest.mark.parametrize("operation", ["dm", "home-group", "replica-group"])
+def test_sender_persists_screening_for_a_queued_federated_message(
+    nodes: tuple[Network, Machine, Machine, Machine],
+    monkeypatch: pytest.MonkeyPatch,
+    operation: str,
+) -> None:
+    _, home, studio, _ = nodes
+    _create(home, "studio/sam")
+    home.ok("federation", "sync")
+    source = studio if operation == "replica-group" else home
+    argv = {
+        "dm": ("dm", "studio/sam"),
+        "home-group": ("group", "send", "ops"),
+        "replica-group": ("group", "send", "laptop/ops"),
+    }[operation]
+    monkeypatch.setattr(
+        "callboard.cli.context.screen",
+        lambda *_: ScreenResult("flag", "test/model", 0.72, "instruction_subversion"),
+    )
+    sent = source.as_("sam", *argv, "message for review")["message"]
+    assert sent["flagged"] is True
+    assert source.rows(
+        "SELECT m.flagged, a.action FROM messages m JOIN screening_audit a ON a.attempt_id = m.id"
+        " WHERE m.id = ?",
+        sent["id"],
+    ) == [(1, "flag")]
+
+
+def test_admin_observes_the_local_audience_of_a_relayed_group(
+    nodes: tuple[Network, Machine, Machine, Machine],
+) -> None:
+    _, home, studio, _ = nodes
+    _create(home, "studio/sam", "shed/sam")
+    admitted = _send(home, "Locally admitted")
+    home.as_("sam", "group", "remove", "ops", "sam")
+    home.as_("sam", "group", "create", "relay", "--members", "studio/sam,shed/sam")
+    home.as_("sam", "group", "remove", "relay", "sam")
+    home.ok("federation", "sync")
+    before = home.ok("admin", "conversations")
+
+    hidden = _send(studio, "Remote-only parent", group="laptop/ops")
+    _send(studio, "Remote-only conversation", group="laptop/relay")
+    studio.ok("federation", "sync")
+    home.ok("federation", "sync")
+
+    after = home.ok("admin", "conversations")
+    (only_local,) = after["conversations"]
+    assert (only_local["id"], only_local["messages"], only_local["last"]["id"]) == (
+        LOCAL,
+        1,
+        admitted,
+    )
+    assert before["conversations"][0]["last"]["preview"] == only_local["last"]["preview"]
+    _error(home, "conversation_not_found", "admin", "history", "group:relay")
+    (hidden_id,) = home.rows("SELECT id FROM messages WHERE body = 'Remote-only parent'")[0]
+    updates = home.ok("admin", "message-status", LOCAL, admitted, hidden_id)["updates"]
+    assert [item["id"] for item in updates] == [admitted]
+
+    conn = open_readonly(home.store)
+    assert conn is not None
+    with closing(conn):
+        hidden_batch, _ = batch(conn, before["cursor"])
+        assert hidden_batch.messages == ()
+        assert hidden_batch.scanned == after["cursor"]
+        changes = status_changes(conn, before["status_cursor"], hidden_batch).updates
+        assert {(item.id, item.seq) for item in changes} <= {(admitted, 1)}
+
+    studio.as_("sam", "group", "add", "laptop/ops", "laptop/sam")
+    studio.ok("federation", "sync")
+    _send(studio, "Reply after local admission", "--reply-to", hidden, group="laptop/ops")
+    studio.ok("federation", "sync")
+    latest = home.ok("admin", "history", LOCAL, "--limit", "1")
+    (reply,) = latest["messages"]
+    assert (reply["sender"], reply["body"], reply["parent_id"], latest["more"]) == (
+        "studio/sam",
+        "Reply after local admission",
+        None,
+        True,
+    )
+    older = home.ok("admin", "history", LOCAL, "--before", str(reply["seq"]))
+    assert [(item["seq"], item["id"]) for item in older["messages"]] == [(1, admitted)]
+    assert home.as_("sam", "inbox")["conversations"][0]["unread"] == 1
+
+
+def _enable_receiver_screening(node: Machine) -> None:
+    with node.config.open("a", encoding="utf-8") as destination:
+        destination.write('\n[security]\nenabled = true\nmode = "llm"\nmodel = "test/receiver"\n')
+
+
+def _record_screenings(monkeypatch: pytest.MonkeyPatch, result: ScreenResult) -> list[str]:
+    bodies: list[str] = []
+
+    def score(
+        _config: Config,
+        _subject: str | None,
+        body: str,
+        _filenames: tuple[str, ...],
+        _env: Mapping[str, str],
+    ) -> ScreenResult:
+        bodies.append(body)
+        return result
+
+    monkeypatch.setattr("callboard.cli.federation.screen", score)
+    return bodies
+
+
+def test_group_home_refuses_a_screened_submission_without_publishing(
+    nodes: tuple[Network, Machine, Machine, Machine], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    network, home, studio, _ = nodes
+    _create(home, "studio/sam", "shed/sam")
+    home.ok("federation", "sync")
+    _enable_receiver_screening(home)
+    bodies = _record_screenings(
+        monkeypatch, ScreenResult("reject", "test/receiver", 0.95, "instruction_subversion")
+    )
+    body = "remote submission for screening"
+    local_id = _send(studio, body, group="laptop/ops")
+    (submission,) = network.queued(studio, GROUP_SUBMIT)
+    with pytest.raises(ExchangeError) as refusal:
+        network.apply("studio", "laptop", submission)
+    assert (refusal.value.kind, refusal.value.code) == ("rejected", "screening_rejected")
+    assert studio.call("federation", "sync").code == 1
+    assert studio.as_("sam", "receipts", local_id)["message"]["submission"] == {
+        "state": "failed",
+        "error": "screening_rejected",
+    }
+    assert bodies == [body]
+    assert home.history("sam", LOCAL) == []
+    assert network.queued(home, GROUP_EVENT) == []
+    [audit] = home.ok("admin", "audit")["events"]
+    assert (audit["sender"], audit["recipients"], audit["action"]) == (
+        "studio/sam",
+        ["sam", "shed/sam"],
+        "reject",
+    )
+
+
+def test_group_replica_screens_a_post_once_for_all_its_local_recipients(
+    nodes: tuple[Network, Machine, Machine, Machine], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    network, home, studio, _ = nodes
+    studio.join("guest")
+    home.ok("federation", "sync", "studio")
+    _enable_receiver_screening(studio)
+    bodies = _record_screenings(
+        monkeypatch, ScreenResult("flag", "test/receiver", 0.72, "instruction_subversion")
+    )
+    _create(home, "studio/sam", "studio/guest")
+    home.ok("federation", "sync")
+    body = "one remote post for both recipients"
+    _send(home, body)
+    first, second = network.queued(home, GROUP_EVENT)
+    for event in (first, second, first):
+        assert network.apply("laptop", "studio", event)["operation"] == GROUP_EVENT
+    assert bodies == [body]
+    [audit] = studio.ok("admin", "audit")["events"]
+    assert (audit["sender"], audit["recipients"], audit["action"]) == (
+        "laptop/sam",
+        ["guest", "sam"],
+        "flag",
+    )
+    for recipient in ("sam", "guest"):
+        [stored] = studio.history(recipient)
+        assert (stored["id"], stored["body"], stored["flagged"]) == (
+            audit["message_id"],
+            body,
+            True,
+        )
+
+
+def test_max_length_handle_mention_distinguishes_punctuation_from_a_continuation(
+    nodes: tuple[Network, Machine, Machine, Machine],
+) -> None:
+    _, home, studio, _ = nodes
+    handle = "a" * 64
+    studio.join(handle)
+    home.ok("federation", "sync", "studio")
+    _create(home, f"studio/{handle}")
+    home.ok("federation", "sync")
+    _send(home, f"@studio/{handle}-suffix")
+    home.ok("federation", "sync")
+    (group,) = studio.as_(handle, "inbox")["conversations"]
+    assert (group["unread"], group["mentions"]) == (1, 0)
+    _send(home, f"@studio/{handle}-")
+    home.ok("federation", "sync")
+    (group,) = studio.as_(handle, "inbox")["conversations"]
+    assert (group["unread"], group["mentions"]) == (2, 1)
+
+
+def test_three_hosts_relay_replies_mentions_and_receipts_via_home(
+    nodes: tuple[Network, Machine, Machine, Machine],
+) -> None:
+    network, home, studio, shed = nodes
+    studio.join("guest")
+    home.ok("federation", "sync", "studio")
+    _create(home, "studio/sam", "studio/guest", "shed/sam")
+    home.ok("federation", "sync")
+    first_body = "@sam @studio/sam hello"
+    first = _send(home, first_body, "--now")
+    home.ok("federation", "sync")
+    (studio_first,) = studio.history("sam")
+    (shed_first,) = shed.history("sam")
+    assert studio_first["body"] == shed_first["body"] == first_body
+    assert studio_first["sender"] == shed_first["sender"] == "laptop/sam"
+    assert studio.as_("sam", "inbox")["conversations"][0]["mentions"] == 1
+    assert shed.as_("sam", "inbox")["conversations"][0]["mentions"] == 0
+    assert studio.ok("federation", "sync")["notifications"] == 1
+    notice = Path(studio.runtime.env["FAKE_BELLHOP_LOG"]).read_text(encoding="utf-8")
+    entry = json.loads(notice)
+    assert entry["argv"][:5] == ["send", "studio-route", "--urgency", "idle", "--or-hold"]
+    assert entry["stdin"] == (
+        f"callboard {studio_first['id']} remote group laptop/ops from laptop/sam;"
+        f" read: callboard read {studio_first['id']}"
+    )
+    reply_body = "@sam @guest @shed/sam action\n@dataclass and @package/name"
+    first_reply = _send(studio, reply_body, "--reply-to", studio_first["id"], group="laptop/ops")
+    provisional = studio.as_("sam", "receipts", first_reply)["message"]
+    assert provisional["submission"] == {"state": "queued", "error": None}
+    assert provisional["body"] == reply_body
+    (queued,) = network.queued(studio, GROUP_SUBMIT)
+    post = queued.payload["post"]
+    assert isinstance(post, dict)
+    assert post["body"] == reply_body
+    assert [item["body"] for item in shed.history("sam")] == [shed_first["body"]]
+    network.lose_next_ack = GROUP_SUBMIT
+    assert studio.call("federation", "sync").code == 1
+    assert not studio.as_("sam", "receipts", first_reply)["receipts"]
+    home.ok("federation", "sync")
+    home.ok("federation", "sync")
+    assert network.queued(studio, GROUP_SUBMIT) == []
+    origin, reply = shed.history("sam")
+    assert (reply["sender"], reply["body"], reply["parent_id"]) == (
+        "studio/sam",
+        reply_body,
+        origin["id"],
+    )
+    assert [item["id"] for item in studio.history("sam")] == [studio_first["id"], first_reply]
+    assert home.history("sam", LOCAL)[-1]["body"] == studio.history("sam")[-1]["body"] == reply_body
+    assert studio.as_("guest", "inbox")["conversations"][0]["mentions"] == 1
+    assert (
+        studio.as_("sam", "receipts", first_reply)["message"]["group_position"]
+        == reply["group_position"]
+    )
+    assert shed.as_("sam", "inbox")["conversations"][0]["mentions"] == 1
+    shed.as_("sam", "read", reply["id"])
+    home.as_("sam", "read", LOCAL)
+    shed.ok("federation", "sync")
+    home.ok("federation", "sync", "studio")
+    receipt = {
+        item["recipient"]: item for item in studio.as_("sam", "receipts", first_reply)["receipts"]
+    }
+    assert {handle: item["read_at"] for handle, item in receipt.items()} == {
+        "laptop/sam": CLOCK,
+        "guest": None,
+        "shed/sam": CLOCK,
+    }
+    assert receipt["shed/sam"]["delivery"]["state"] == "received"
+    assert home.as_("sam", "receipts", first)["receipts"][0]["delivery"]["state"] == "received"
+    who = studio.as_("sam", "who")
+    assert [item["name"] for item in who["peers"]] == ["laptop"]
+    _error(studio, "unknown_handle", "--as", "sam", "dm", "shed/sam", "same name")
+    assert all("laptop" in (frame.src, frame.dst) for frame in network.frames)
+
+
+def test_relayed_author_requires_own_peer_directory_for_independent_targets(
+    nodes: tuple[Network, Machine, Machine, Machine],
+) -> None:
+    _, home, studio, shed = nodes
+    for source, target in ((studio, shed), (shed, studio)):
+        with source.config.open("a", encoding="utf-8") as config:
+            config.write(
+                f'\n\n[federation.peers.{target.name}]\nuser = "tester"\n'
+                f'addresses = ["{target.name}.local"]\nport = 22\n'
+                f'identity_file = "/test/identity/{target.name}"\n'
+                f'known_hosts_file = "/test/pins/{target.name}"\n'
+            )
+    _create(home, "studio/sam", "shed/sam")
+    home.ok("federation", "sync")
+    _send(shed, "From a group peer", group="laptop/ops")
+    shed.ok("federation", "sync", "laptop")
+    home.ok("federation", "sync", "studio")
+    (relayed,) = studio.history("sam")
+    assert (relayed["sender"], relayed["body"]) == ("shed/sam", "From a group peer")
+
+    studio.as_("sam", "group", "create", "local-ops", "--open")
+    _error(studio, "unknown_handle", "--as", "sam", "dm", "shed/sam", "Direct message")
+    _error(studio, "unknown_handle", "--as", "sam", "group", "add", "local-ops", "shed/sam")
+
+    studio.ok("federation", "sync", "shed")
+    sent = studio.as_("sam", "dm", "shed/sam", "Direct message", "--no-ping")
+    assert sent["message"]["receipts"][0]["delivery"]["state"] == "queued"
+    added = studio.as_("sam", "group", "add", "local-ops", "shed/sam")
+    assert added["added"] is True
+
+
+def test_queued_group_notice_rechecks_active_admission(
+    nodes: tuple[Network, Machine, Machine, Machine], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    network, home, studio, _ = nodes
+    _create(home, "studio/sam")
+    _send(home, "@studio/sam first notice")
+    _send(home, "@studio/sam second notice")
+    home.ok("federation", "sync", "studio")
+    home.as_("sam", "group", "remove", "ops", "studio/sam")
+    (removal,) = network.queued(home, GROUP_MEMBERSHIP)
+    routes: list[str] = []
+
+    def send(_caller: Caller, args: Sequence[str], **_kwargs: object) -> Reply:
+        if not routes:
+            network.apply(home.name, studio.name, removal)
+        routes.append(args[1])
+        return Reply(0, {"status": "ok", "message": {"id": "bh_notice", "state": "sent"}})
+
+    monkeypatch.setattr("callboard.ping.call", send)
+    monkeypatch.setattr("callboard.ping.MAX_PARALLEL", 1)
+    assert studio.ok("doctor", "--reping")["repinged"] == 1
+    assert routes == ["studio-route"]
+    assert studio.rows(
+        "SELECT ping_state, count(*) FROM receipts WHERE ping != 'none' GROUP BY ping_state"
+    ) == [("pending", 1), ("sent", 1)]
+    assert [entry["body"] for entry in studio.history("sam")] == [
+        "@studio/sam first notice",
+        "@studio/sam second notice",
+    ]
+
+
+def test_removal_after_selection_prevents_dispatch_for_only_that_handle(
+    nodes: tuple[Network, Machine, Machine, Machine], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    network, home, studio, _ = nodes
+    studio.join("guest")
+    home.ok("federation", "sync", "studio")
+    _create(home, "studio/guest", "studio/sam")
+    home.ok("federation", "sync", "studio")
+    cutoff = _send(home, "membership cutoff")
+
+    def remove_after_selection(
+        conn: sqlite3.Connection, peer: str, attempted: Sequence[int], *, receipts: bool | None
+    ) -> Work | None:
+        work = next_work(conn, peer, attempted, receipts=receipts)
+        if (
+            work is not None
+            and work.request.operation == GROUP_EVENT
+            and work.request.payload["recipient"] == "studio/guest"
+        ):
+            home.as_("sam", "group", "remove", "ops", "studio/guest")
+        return work
+
+    monkeypatch.setattr("callboard.federation.next_work", remove_after_selection)
+    home.ok("federation", "sync", "studio")
+    assert [
+        frame.request.payload["recipient"]
+        for frame in network.frames
+        if frame.request.operation == GROUP_EVENT
+    ] == ["studio/sam"]
+    _error(studio, "not_a_member", "--as", "guest", "history", REMOTE)
+    assert [item["body"] for item in studio.history("sam")] == ["membership cutoff"]
+    assert {
+        item["recipient"]: item["delivery"]
+        for item in home.as_("sam", "receipts", cutoff)["receipts"]
+    } == {
+        "studio/guest": {"state": "failed", "error": "membership_ended"},
+        "studio/sam": {"state": "received", "error": None},
+    }
+
+
+def test_acknowledgement_can_complete_a_copy_already_dispatching_at_removal(
+    nodes: tuple[Network, Machine, Machine, Machine], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    network, home, studio, _ = nodes
+    _create(home, "studio/sam")
+    home.ok("federation", "sync")
+    message_id = _send(home, "claimed at the cutoff")
+
+    def remove_during_exchange(
+        peer: Peer, source: str, operation: str, payload: Mapping[str, object], **_options: object
+    ) -> dict[str, object]:
+        if operation == GROUP_EVENT:
+            home.as_("sam", "group", "remove", "ops", "studio/sam")
+            concurrent = home.ok("federation", "sync", "studio")["peers"][0]["outbox"]
+            assert concurrent == {"completed": 0, "failed": 0, "queued": 1}
+            pending = home.as_("sam", "receipts", message_id)["receipts"][0]
+            assert pending["delivery"] == {
+                "state": "failed",
+                "error": "membership_ended_unconfirmed",
+            }
+        return network.exchange(peer, source, operation, payload)
+
+    monkeypatch.setattr("callboard.cli.federation.exchange", remove_during_exchange)
+    home.ok("federation", "sync", "studio")
+    assert [item["body"] for item in studio.history("sam")] == ["claimed at the cutoff"]
+    settled = home.as_("sam", "receipts", message_id)["receipts"][0]
+    assert settled["delivery"] == {"state": "received", "error": None}
+
+
+def test_read_proves_delivery_after_lost_acknowledgement_and_removal(
+    nodes: tuple[Network, Machine, Machine, Machine],
+) -> None:
+    network, home, studio, shed = nodes
+    _create(home, "studio/sam", "shed/sam")
+    home.ok("federation", "sync")
+    original = _send(shed, "keep the delivered copy", group="laptop/ops")
+    shed.ok("federation", "sync")
+    network.lose_next_ack = GROUP_EVENT
+    assert home.call("federation", "sync", "studio").code == 1
+    home.as_("sam", "group", "remove", "ops", "studio/sam")
+    home.ok("federation", "sync", "studio")
+    home.ok("federation", "sync", "shed")
+
+    def receipt() -> dict[str, Any]:
+        rows = shed.as_("sam", "receipts", original)["receipts"]
+        found: dict[str, Any] = next(row for row in rows if row["recipient"] == "studio/sam")
+        return found
+
+    assert receipt()["delivery"] == {"state": "failed", "error": "membership_ended_unconfirmed"}
+    (observed,) = shed.ok("admin", "history", REMOTE)["messages"]
+    assert {item["recipient"]: item["delivery"] for item in observed["deliveries"]}[
+        "studio/sam"
+    ] == {"state": "failed", "error": "membership_ended_unconfirmed"}
+
+    def repair_delivery() -> None:
+        (retained,) = studio.history("sam")
+        studio.as_("sam", "read", retained["id"])
+        studio.ok("federation", "sync")
+        home.ok("federation", "sync", "shed")
+
+    scheduled = iter((repair_delivery,))
+
+    def wait(_seconds: float) -> bool:
+        action = next(scheduled, None)
+        if action is None:
+            return False
+        action()
+        return True
+
+    lines: list[str] = []
+    formats = json_formats(shed.store, attachments_dir(shed.runtime.env))
+    seams = Seams(wait, lines.append, file_identity, open_watched)
+    assert stream(shed.store, 0.25, formats, seams) == 0
+    snapshot, update = (json.loads(line) for line in lines)
+    assert update["event"] == "message_status"
+    assert update["cursor"] == snapshot["cursor"]
+    (settled,) = update["updates"]
+    assert settled["id"] == original
+    assert {item["recipient"]: item["delivery"] for item in settled["deliveries"]}[
+        "studio/sam"
+    ] == {"state": "received", "error": None}
+
+    repaired = receipt()
+    assert repaired["delivery"] == {"state": "received", "error": None}
+    assert repaired["read_at"] == CLOCK
+    assert [
+        frame.request.payload["recipient"]
+        for frame in network.frames
+        if frame.dst == "studio" and frame.request.operation == GROUP_EVENT
+    ] == ["studio/sam"]
+
+
+@pytest.mark.parametrize("read_before_refusal", [False, True])
+def test_refusal_after_removal_settles_claim_unless_read(
+    nodes: tuple[Network, Machine, Machine, Machine],
+    monkeypatch: pytest.MonkeyPatch,
+    read_before_refusal: bool,
+) -> None:
+    network, home, studio, shed = nodes
+    _create(home, "studio/sam", "shed/sam")
+    home.ok("federation", "sync")
+    original = _send(shed, "claimed before removal", group="laptop/ops")
+    shed.ok("federation", "sync")
+    home_message = home.history("sam", LOCAL)[0]["id"]
+
+    def author_receipt() -> dict[str, Any]:
+        rows = shed.as_("sam", "receipts", original)["receipts"]
+        found: dict[str, Any] = next(row for row in rows if row["recipient"] == "studio/sam")
+        return found
+
+    def remove_then_refuse(
+        peer: Peer, source: str, operation: str, payload: Mapping[str, object], **_options: object
+    ) -> dict[str, object]:
+        if operation != GROUP_EVENT or peer.name != "studio":
+            return network.exchange(peer, source, operation, payload)
+        home.as_("sam", "group", "remove", "ops", "studio/sam")
+        home.ok("federation", "sync", "shed")
+        assert author_receipt()["delivery"] == {
+            "state": "failed",
+            "error": "membership_ended_unconfirmed",
+        }
+        if read_before_refusal:
+            network.exchange(peer, source, operation, payload)
+            (retained,) = studio.history("sam")
+            studio.as_("sam", "read", retained["id"])
+            studio.ok("federation", "sync")
+        else:
+            network.frames.append(Frame(source, peer.name, Request(operation, dict(payload))))
+        return decode_response(
+            encode_refusal(peer.name, "rejected", "unknown_recipient"), peer.name
+        )
+
+    monkeypatch.setattr("callboard.cli.federation.exchange", remove_then_refuse)
+    synced = home.call("federation", "sync", "studio")
+    assert synced.code == (0 if read_before_refusal else 1)
+    assert synced.json()["peers"][0]["outbox"] == {
+        "completed": 1,
+        "failed": 0 if read_before_refusal else 1,
+        "queued": 0,
+    }
+    state, error, read_at = (
+        ("received", None, CLOCK) if read_before_refusal else ("failed", "unknown_recipient", None)
+    )
+    assert home.rows(
+        "SELECT d.state, d.error, r.read_at, d.dispatch"
+        " FROM federation_deliveries AS d JOIN receipts AS r USING (message_id, recipient)"
+        " WHERE d.message_id = ? AND d.recipient = 'studio/sam'",
+        home_message,
+    ) == [(state, error, read_at, None)]
+    home.ok("federation", "sync", "shed")
+    prior = next(
+        frame.request
+        for frame in network.frames
+        if frame.request.operation == GROUP_REPORT
+        and frame.request.payload["error"] == "membership_ended_unconfirmed"
+    )
+    network.apply(home.name, shed.name, prior)
+    received = author_receipt()
+    assert received["delivery"] == {"state": state, "error": error}
+    assert received["read_at"] == read_at
+    home.ok("federation", "sync", "studio")
+    assert [
+        frame.request.payload["recipient"]
+        for frame in network.frames
+        if frame.dst == "studio" and frame.request.operation == GROUP_EVENT
+    ] == ["studio/sam"]
+
+
+def test_process_exit_during_dispatch_releases_worker_and_keeps_cutoff(
+    nodes: tuple[Network, Machine, Machine, Machine],
+) -> None:
+    _, home, studio, _ = nodes
+    studio.join("guest")
+    home.ok("federation", "sync", "studio")
+    _create(home, "studio/guest", "studio/sam")
+    home.ok("federation", "sync", "studio")
+    message_id = _send(home, "interrupted dispatch")
+    crashed = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            """
+import os
+import callboard.cli.federation as federation
+from callboard.cli import main
+from callboard.group_wire import GROUP_EVENT
+from callboard.models import RosterEntry
+from callboard.transport import DIRECTORY, directory_payload
+
+def exchange(peer, source, operation, payload, **options):
+    if operation == DIRECTORY:
+        return directory_payload((RosterEntry("guest", "human"), RosterEntry("sam", "agent")))
+    if operation == GROUP_EVENT and payload["recipient"] == "studio/guest":
+        os._exit(42)
+    raise RuntimeError(f"unexpected request {operation}")
+
+federation.exchange = exchange
+raise SystemExit(main(["federation", "sync", "studio"]))
+""",
+        ],
+        env={**home.runtime.env, "PYTHONPATH": str(Path(__file__).resolve().parents[1] / "src")},
+        capture_output=True,
+        timeout=10,
+        check=False,
+    )
+    assert crashed.returncode == 42, crashed.stderr.decode()
+    home.as_("sam", "group", "remove", "ops", "studio/guest")
+    home.ok("federation", "sync", "studio")
+    _error(studio, "not_a_member", "--as", "guest", "history", REMOTE)
+    assert [item["body"] for item in studio.history("sam")] == ["interrupted dispatch"]
+    assert {
+        item["recipient"]: item["delivery"]
+        for item in home.as_("sam", "receipts", message_id)["receipts"]
+    } == {
+        "studio/guest": {"state": "failed", "error": "membership_ended_unconfirmed"},
+        "studio/sam": {"state": "received", "error": None},
+    }
+
+
+def test_reply_parent_mismatch_only_identifies_groups_the_caller_can_view(
+    nodes: tuple[Network, Machine, Machine, Machine],
+) -> None:
+    _, home, studio, _ = nodes
+    studio.join("guest")
+    home.ok("federation", "sync", "studio")
+    _create(home, "studio/sam", "studio/guest")
+    home.as_("sam", "group", "create", "private", "--members", "studio/guest")
+    _send(home, "private parent", group="private")
+    home.ok("federation", "sync", "studio")
+    (private,) = studio.history("guest", "group:laptop/private")
+    args = ("group", "send", "laptop/ops", "test", "--reply-to", private["id"])
+    hidden = studio.call("--as", "sam", *args).json()["error"]
+    assert hidden == {
+        "code": "message_not_found",
+        "message": f"--reply-to: no message {private['id']}",
+    }
+    visible = studio.call("--as", "guest", *args).json()["error"]
+    assert visible == {
+        "code": "usage",
+        "message": f"--reply-to: {private['id']} is in another conversation (group:laptop/private)",
+    }
+
+
+def test_historical_audience_is_per_handle_and_undelivered_copies_are_canceled(
+    nodes: tuple[Network, Machine, Machine, Machine],
+) -> None:
+    network, home, studio, _ = nodes
+    studio.join("guest")
+    home.ok("federation", "sync", "studio")
+    _create(home, "studio/sam")
+    before = _send(home, "before guest, never disclose")
+    home.ok("federation", "sync")
+    home.as_("sam", "group", "add", "ops", "studio/guest")
+    home.ok("federation", "sync")
+    kept = _send(home, "guest can keep this", "--reply-to", before)
+    home.ok("federation", "sync")
+    (guest_message,) = studio.history("guest")
+    assert (guest_message["body"], guest_message["parent_id"]) == ("guest can keep this", None)
+    before_copy, reply_copy = studio.history("sam")
+    assert reply_copy["parent_id"] == before_copy["id"]
+    _error(studio, "message_not_found", "--as", "guest", "read", before_copy["id"])
+    _error(studio, "message_not_found", "--as", "guest", "receipts", before_copy["id"])
+    _error(studio, "message_not_found", "--as", "guest", "mail", "reply", before_copy["id"], "x")
+    _error(
+        studio,
+        "message_not_found",
+        "--as",
+        "guest",
+        "group",
+        "send",
+        "laptop/ops",
+        "x",
+        "--reply-to",
+        before_copy["id"],
+    )
+
+    cutoff = _send(home, "queued when guest was removed")
+    frame = next(
+        request
+        for request in network.queued(home, GROUP_EVENT)
+        if request.payload["recipient"] == "studio/guest"
+    )
+    home.as_("sam", "group", "remove", "ops", "studio/guest")
+    _send(home, "posted in guest's absence")
+    home.ok("federation", "sync")
+    assert [item["id"] for item in studio.history("guest")] == [guest_message["id"]]
+    removed = {
+        item["recipient"]: item["delivery"]
+        for item in home.as_("sam", "receipts", cutoff)["receipts"]
+    }
+    assert removed == {
+        "studio/guest": {"state": "failed", "error": "membership_ended"},
+        "studio/sam": {"state": "received", "error": None},
+    }
+
+    home.as_("sam", "group", "add", "ops", "studio/guest")
+    _send(home, "admitted again", "--reply-to", kept)
+    home.ok("federation", "sync")
+    with pytest.raises(ExchangeError) as rejected:
+        network.apply("laptop", "studio", frame)
+    assert rejected.value.code == "membership_ended"
+    history = studio.history("guest")
+    assert [item["body"] for item in history] == ["guest can keep this", "admitted again"]
+    assert history[1]["parent_id"] == history[0]["id"]
+    assert [item["body"] for item in studio.history("sam")] == [
+        "before guest, never disclose",
+        "guest can keep this",
+        "queued when guest was removed",
+        "posted in guest's absence",
+        "admitted again",
+    ]
+
+
+def test_disconnected_submissions_reconcile_idempotently_and_keep_home_order(
+    nodes: tuple[Network, Machine, Machine, Machine],
+) -> None:
+    network, home, studio, shed = nodes
+    _create(home, "studio/sam", "shed/sam")
+    home.ok("federation", "sync")
+    network.offline.add("laptop")
+    pending = _send(studio, "offline post", group="laptop/ops")
+    child = _send(studio, "pending reply", "--reply-to", pending, group="laptop/ops")
+    offline = studio.call("federation", "sync")
+    assert (offline.code, offline.json()["peers"][0]["outbox"]["queued"]) == (1, 2)
+    assert [(item["id"], item["submission"]["state"]) for item in studio.history("sam")] == [
+        (pending, "queued"),
+        (child, "queued"),
+    ]
+    observed_pending = studio.ok("admin", "history", REMOTE)["messages"]
+    assert [
+        (item["seq"], item["id"], item["submission"]["state"]) for item in observed_pending
+    ] == [
+        (1, pending, "queued"),
+        (2, child, "queued"),
+    ]
+    _send(home, "home orders this first")
+    network.offline.clear()
+    network.lose_next_ack = GROUP_SUBMIT
+    lost = studio.call("federation", "sync")
+    assert (lost.code, lost.json()["peers"][0]["outbox"]["queued"]) == (1, 2)
+    assert [item["body"] for item in home.history("sam", LOCAL)] == [
+        "home orders this first",
+        "offline post",
+    ]
+    assert studio.ok("federation", "sync")["peers"][0]["outbox"]["completed"] == 2
+    home.ok("federation", "sync")
+    for node, ref in ((home, LOCAL), (studio, REMOTE), (shed, REMOTE)):
+        history = node.history("sam", ref)
+        assert [item["body"] for item in history] == [
+            "home orders this first",
+            "offline post",
+            "pending reply",
+        ]
+        assert history[2]["parent_id"] == history[1]["id"]
+        assert [item["group_position"] for item in history] == [4, 5, 6]
+    assert [item["id"] for item in studio.history("sam")[1:]] == [pending, child]
+    observed = studio.ok("admin", "history", REMOTE)["messages"]
+    assert [(item["seq"], item["id"], item["submission"]["state"]) for item in observed[:2]] == [
+        (1, pending, "received"),
+        (2, child, "received"),
+    ]
+    assert observed[2]["sender"] == "laptop/sam"
+
+
+def test_old_admission_and_old_generation_cannot_publish_again(
+    nodes: tuple[Network, Machine, Machine, Machine],
+) -> None:
+    network, home, studio, _ = nodes
+    _create(home, "studio/sam")
+    accepted = _send(home, "old generation")
+    home.ok("federation", "sync")
+    (previous,) = studio.history("sam")
+    stale = _send(studio, "stale admission", group="laptop/ops")
+    home.as_("sam", "group", "remove", "ops", "studio/sam")
+    home.as_("sam", "group", "add", "ops", "studio/sam")
+    refused = studio.call("federation", "sync")
+    assert (refused.code, refused.json()["peers"][0]["outbox"]["failed"]) == (1, 1)
+    assert studio.as_("sam", "receipts", stale)["message"]["submission"] == {
+        "state": "failed",
+        "error": "not_a_member",
+    }
+    home.ok("federation", "sync")
+    retired = _send(studio, "old generation submission", group="laptop/ops")
+    old_key = network.queued(studio, GROUP_SUBMIT)[0].payload["group"]
+    home.as_("sam", "group", "remove", "ops", "studio/sam")
+    assert home.as_("sam", "group", "remove", "ops", "sam")["group_deleted"]
+    _create(home, "studio/sam")
+    new_membership = network.queued(home, GROUP_MEMBERSHIP)[-1]
+    assert new_membership.payload["group"] != old_key
+    home.ok("federation", "sync")
+    gone = studio.call("federation", "sync")
+    assert (gone.code, gone.json()["peers"][0]["outbox"]["failed"]) == (1, 1)
+    assert studio.as_("sam", "receipts", retired)["message"]["submission"]["error"] == "group_gone"
+    _error(
+        studio,
+        "usage",
+        "--as",
+        "sam",
+        "group",
+        "send",
+        "laptop/ops",
+        "cross group",
+        "--reply-to",
+        previous["id"],
+    )
+    assert home.as_("sam", "read", accepted)["messages"][0]["body"] == "old generation"
+    _send(home, "new instance")
+    home.ok("federation", "sync")
+    assert [item["body"] for item in studio.history("sam", previous["id"])] == [
+        "old generation",
+        "stale admission",
+        "old generation submission",
+    ]
+    assert studio.history("sam")[-1]["body"] == "new instance"
+
+
+def test_only_remote_open_allows_join_and_the_home_applies_peer_member_edits(
+    nodes: tuple[Network, Machine, Machine, Machine],
+) -> None:
+    network, home, studio, shed = nodes
+    home.as_("sam", "group", "create", "closed", "--open")
+    _error(studio, "group_closed", "--as", "sam", "group", "join", "laptop/closed")
+    home.as_("sam", "group", "create", "ops", "--remote-open")
+    assert studio.as_("sam", "group", "join", "laptop/ops")["queued"]
+    network.lose_next_ack = GROUP_CHANGE
+    assert studio.call("federation", "sync").code == 1
+    assert studio.ok("federation", "sync")["peers"][0]["outbox"]["completed"] == 1
+    assert len(network.queued(home, GROUP_MEMBERSHIP)) == 1
+    _error(studio, "conversation_not_found", "--as", "sam", "group", "send", "laptop/ops", "wait")
+    home.ok("federation", "sync")
+    assert studio.as_("sam", "group", "join", "laptop/ops")["joined"] is False
+    assert studio.as_("sam", "group", "add", "laptop/ops", "shed/sam")["queued"]
+    studio.ok("federation", "sync")
+    home.ok("federation", "sync")
+    assert shed.history("sam") == []
+    assert studio.as_("sam", "group", "remove", "laptop/ops", "shed/sam")["queued"]
+    studio.ok("federation", "sync")
+    home.ok("federation", "sync")
+    _error(shed, "not_a_member", "--as", "sam", "group", "send", "laptop/ops", "try again")
+
+
+def test_a_remote_open_join_uses_a_known_generation_when_the_home_is_offline(
+    nodes: tuple[Network, Machine, Machine, Machine],
+) -> None:
+    network, home, studio, shed = nodes
+    home.as_(
+        "sam",
+        "group",
+        "create",
+        "ops",
+        "--remote-open",
+        "--members",
+        "studio/sam",
+    )
+    home.ok("federation", "sync")
+    studio.join("late")
+    network.offline.add("laptop")
+    assert studio.as_("late", "group", "join", "laptop/ops")["queued"]
+    _error(shed, "federation_failed", "--as", "sam", "group", "join", "laptop/ops")
+    network.offline.clear()
+    studio.ok("federation", "sync")
+    home.ok("federation", "sync")
+    assert studio.history("late") == []
+    _send(home, "welcome")
+    home.ok("federation", "sync")
+    assert [item["body"] for item in studio.history("late")] == ["welcome"]
+
+
+def test_mixed_attachments_rejected_without_copy_or_queue_and_legacy_history_frozen(
+    nodes: tuple[Network, Machine, Machine, Machine],
+    tmp_path: Path,
+) -> None:
+    _, home, studio, _ = nodes
+    home.join("legacy")
+    _create(home, "legacy")
+    originals = _send(home, "pre federation")
+    home.as_("sam", "group", "add", "ops", "studio/sam")
+    home.ok("federation", "sync")
+    assert home.history("legacy", LOCAL)[0]["id"] == originals
+    assert home.rows(
+        "SELECT handle FROM group_legacy_members WHERE instance_id = ("
+        " SELECT instance_id FROM group_posts WHERE message_id = ?) ORDER BY handle",
+        originals,
+    ) == [("legacy",), ("sam",)]
+    assert home.rows("SELECT count(*) FROM group_audience WHERE message_id = ?", originals) == [
+        (0,)
+    ]
+    assert studio.history("sam") == []
+    file = tmp_path / "note"
+    file.write_text("private local bytes", encoding="utf-8")
+    for machine, name in ((home, "ops"), (studio, "laptop/ops")):
+        _error(machine, "usage", "--as", "sam", "group", "send", name, "--attach", str(file))
+        assert not attachments_dir(machine.runtime.env).exists()
+        assert machine.rows("SELECT count(*) FROM federation_outbox") == [(0,)]
+
+
+def test_a_returning_member_has_no_unread_for_messages_hidden_at_promotion(
+    nodes: tuple[Network, Machine, Machine, Machine],
+) -> None:
+    _, home, _, _ = nodes
+    home.join("reader")
+    _create(home, "reader")
+    hidden = _send(home, "unread before promotion")
+    assert home.as_("reader", "inbox")["conversations"][0]["unread"] == 1
+    home.as_("sam", "group", "remove", "ops", "reader")
+    home.as_("sam", "group", "add", "ops", "studio/sam")
+    home.as_("sam", "group", "add", "ops", "reader")
+    current = _send(home, "visible after rejoining")
+    assert [item["id"] for item in home.history("reader", LOCAL)] == [current]
+    assert home.as_("reader", "inbox")["conversations"][0]["unread"] == 1
+    assert [item["id"] for item in home.as_("reader", "read", LOCAL)["messages"]] == [current]
+    assert home.as_("reader", "inbox")["conversations"] == []
+    _error(home, "message_not_found", "--as", "reader", "read", hidden)
+
+
+def test_cli_and_admin_prefer_the_local_group_receipt_over_the_queued_report(
+    nodes: tuple[Network, Machine, Machine, Machine],
+) -> None:
+    network, home, studio, _ = nodes
+    studio.join("guest")
+    home.ok("federation", "sync", "studio")
+    _create(home, "studio/guest", "studio/sam")
+    home.ok("federation", "sync", "studio")
+    posted = _send(studio, "same-machine recipient", group="laptop/ops")
+    studio.ok("federation", "sync", "laptop")
+    copy = next(
+        request
+        for request in network.queued(home, GROUP_EVENT)
+        if request.payload["recipient"] == "studio/guest"
+    )
+    report = next(
+        request
+        for request in network.queued(home, GROUP_REPORT)
+        if request.payload["reader"] == "studio/guest"
+    )
+    assert report.payload["state"] == "queued"
+    network.apply("laptop", "studio", copy)
+    network.apply("laptop", "studio", report)
+    receipts = studio.as_("sam", "receipts", posted)["receipts"]
+    (view,) = studio.ok("admin", "history", REMOTE)["messages"]
+    assert {item["recipient"]: item["delivery"] for item in receipts}["guest"] == {
+        "state": "received",
+        "error": None,
+    }
+    assert {item["recipient"]: item["delivery"] for item in view["deliveries"]}["guest"] == {
+        "state": "received",
+        "error": None,
+    }
+
+
+def test_a_recreated_local_group_keeps_local_history_and_attachment_behavior(
+    nodes: tuple[Network, Machine, Machine, Machine],
+    tmp_path: Path,
+) -> None:
+    _, home, studio, _ = nodes
+    _create(home, "studio/sam")
+    _send(home, "previous group")
+    home.ok("federation", "sync")
+    home.as_("sam", "group", "remove", "ops", "studio/sam")
+    home.as_("sam", "group", "remove", "ops", "sam")
+    home.join("new")
+    home.join("late")
+    home.as_("new", "group", "create", "ops", "--open")
+    file = tmp_path / "retained.txt"
+    file.write_text("local attachment", encoding="utf-8")
+    local = _send(home, "new local group", "--attach", str(file), actor="new")
+    _error(home, "not_a_member", "--as", "sam", "read", local, "--peek")
+    assert [item["body"] for item in home.history("sam", LOCAL)] == ["previous group"]
+    assert home.as_("late", "group", "join", "ops")["joined"]
+    (seen,) = home.history("late", LOCAL)
+    assert (seen["id"], seen["attachments"][0]["filename"]) == (local, file.name)
+    home.as_("new", "group", "add", "ops", "studio/sam")
+    outgoing = _send(home, "new shared post", "--reply-to", local, actor="new")
+    home.ok("federation", "sync")
+    assert [item["body"] for item in studio.history("sam")] == ["previous group", "new shared post"]
+    assert studio.history("sam")[-1]["parent_id"] is None
+    assert home.as_("late", "read", outgoing)["messages"][0]["parent_id"] == local
+
+
+def test_a_replica_waits_for_admission_and_parent_before_accepting_a_reply(
+    nodes: tuple[Network, Machine, Machine, Machine],
+) -> None:
+    network, home, studio, _ = nodes
+    _create(home, "studio/sam")
+    original = _send(home, "parent")
+    _send(home, "child", "--reply-to", original)
+    (grant,) = network.queued(home, GROUP_MEMBERSHIP)
+    parent, child = network.queued(home, GROUP_EVENT)
+    with pytest.raises(ExchangeError) as awaiting_grant:
+        network.apply("laptop", "studio", child)
+    assert (awaiting_grant.value.kind, awaiting_grant.value.code) == (
+        "temporary",
+        "missing_group_state",
+    )
+    network.apply("laptop", "studio", grant)
+    with pytest.raises(ExchangeError) as awaiting_parent:
+        network.apply("laptop", "studio", child)
+    assert (awaiting_parent.value.kind, awaiting_parent.value.code) == (
+        "temporary",
+        "missing_parent",
+    )
+    home.ok("federation", "sync")
+    assert network.apply("laptop", "studio", parent)["operation"] == GROUP_EVENT
+    first, reply = studio.history("sam")
+    assert reply["parent_id"] == first["id"]
+
+
+def test_home_authenticates_group_actor_and_serializes_concurrent_memberships(
+    nodes: tuple[Network, Machine, Machine, Machine],
+) -> None:
+    network, home, studio, _ = nodes
+    _create(home, "studio/sam", "shed/sam")
+    home.ok("federation", "sync")
+    _send(studio, "untrusted text", group="laptop/ops")
+    (request,) = network.queued(studio, GROUP_SUBMIT)
+    with pytest.raises(ExchangeError) as spoof:
+        network.apply("shed", "laptop", request)
+    assert spoof.value.code == "invalid_request"
+    studio.as_("sam", "group", "remove", "laptop/ops", "shed/sam")
+    (removal,) = network.queued(studio, GROUP_CHANGE)
+
+    def apply(src: str, message: Request) -> str:
+        try:
+            network.apply(src, "laptop", message)
+        except ExchangeError as error:
+            return error.code
+        return "ok"
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        futures = [pool.submit(apply, "studio", event) for event in (removal, request)]
+        assert [future.result() for future in futures] == ["ok", "ok"]
+    assert home.rows("SELECT handle FROM members ORDER BY handle") == [("sam",), ("studio/sam",)]
+    assert home.rows(
+        "SELECT r.recipient, d.state FROM receipts AS r LEFT JOIN federation_deliveries AS d USING (message_id, recipient)"
+    ) in [
+        [("sam", None)],
+        [("sam", None), ("shed/sam", "failed")],
+    ]
+
+
+@pytest.mark.parametrize(
+    ("column", "limit"),
+    [("relay_count", "MAX_RELAY_WORK"), ("relay_bytes", "MAX_RELAY_BYTES")],
+)
+def test_relay_budget_rolls_back_new_work_and_preserves_cancellation(
+    nodes: tuple[Network, Machine, Machine, Machine],
+    monkeypatch: pytest.MonkeyPatch,
+    column: str,
+    limit: str,
+) -> None:
+    network, home, studio, _ = nodes
+    _create(home, "studio/sam", "shed/sam")
+    home.ok("federation", "sync")
+    _send(studio, "waiting for two destinations", group="laptop/ops")
+    studio.ok("federation", "sync")
+    [(count, size)] = home.rows("SELECT relay_count, relay_bytes FROM federation_capacity")
+    assert count == 4
+    monkeypatch.setattr(
+        f"callboard.federation_store.{limit}", count if column == "relay_count" else size
+    )
+    monkeypatch.setattr("callboard.federation_store.MAX_PENDING_WORK", 1)
+    remote = _send(studio, "publish after capacity recovers", group="laptop/ops")
+    (submission,) = network.queued(studio, GROUP_SUBMIT)
+
+    with pytest.raises(ExchangeError) as full:
+        network.apply("studio", "laptop", submission)
+    assert (full.value.kind, full.value.code) == ("temporary", "outbox_capacity")
+    assert [post["body"] for post in home.history("sam", LOCAL)] == ["waiting for two destinations"]
+    assert home.rows("SELECT relay_count, relay_bytes FROM federation_capacity") == [(count, size)]
+    assert len(network.queued(home, GROUP_EVENT)) == 2
+    _error(home, "outbox_capacity", "--as", "sam", "group", "send", "ops", "another local post")
+
+    home.join("friend")
+    home.as_("sam", "dm", "friend", "ordinary local message")
+    home.as_("sam", "group", "remove", "ops", "shed/sam")
+    home.ok("federation", "sync")
+    assert home.rows("SELECT relay_count, relay_bytes FROM federation_capacity") == [(0, 0)]
+    studio.ok("federation", "sync")
+    assert studio.as_("sam", "receipts", remote)["message"]["submission"]["state"] == "received"
+    assert [post["body"] for post in home.history("sam", LOCAL)] == [
+        "waiting for two destinations",
+        "publish after capacity recovers",
+    ]
+    assert network.apply("studio", "laptop", submission)["operation"] == GROUP_SUBMIT
+
+
+def test_two_full_stores_relay_posts_and_replay_after_reopen(
+    nodes: tuple[Network, Machine, Machine, Machine], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    network, laptop, studio, shed = nodes
+    studio.ok("federation", "sync")
+    _create(laptop, "studio/sam")
+    _create(studio, "laptop/sam")
+    laptop.ok("federation", "sync", "studio")
+    studio.ok("federation", "sync", "laptop")
+
+    monkeypatch.setattr("callboard.federation_store.MAX_PENDING_WORK", 2)
+    monkeypatch.setattr("callboard.federation_store.MAX_RELAY_WORK", 2)
+    monkeypatch.setattr("callboard.cli.federation.MAX_WORK_PER_PEER", 1)
+    from_laptop = [_send(laptop, f"from laptop {i}", group="studio/ops") for i in (1, 2)]
+    from_studio = [_send(studio, f"from studio {i}", group="laptop/ops") for i in (1, 2)]
+    for machine in (laptop, studio):
+        assert machine.rows("SELECT pending_count, relay_count FROM federation_capacity") == [
+            (2, 0)
+        ]
+    network.lose_next_ack = GROUP_SUBMIT
+    lost = laptop.call("federation", "sync", "studio")
+    assert lost.code == 1
+    assert lost.json()["peers"][0]["outbox"]["queued"] == 2
+    assert studio.rows("SELECT pending_count, relay_count FROM federation_capacity") == [(4, 2)]
+
+    restarted = Network(laptop, studio, shed)
+    monkeypatch.setattr("callboard.cli.federation.exchange", restarted.exchange)
+    studio.ok("federation", "sync", "laptop")
+    assert laptop.rows("SELECT pending_count, relay_count FROM federation_capacity") == [(4, 2)]
+
+    replay = laptop.ok("federation", "sync", "studio")["peers"][0]["outbox"]
+    assert replay == {"completed": 1, "failed": 0, "queued": 3}
+    assert [post["body"] for post in studio.history("sam", LOCAL)] == ["from laptop 1"]
+    blocked = laptop.ok("federation", "sync", "studio")["peers"][0]["outbox"]
+    assert blocked == {"completed": 0, "failed": 0, "queued": 3}
+    assert laptop.rows(
+        "SELECT deferrals FROM federation_outbox WHERE operation = ?", GROUP_SUBMIT
+    ) == [(1,)]
+    progressed = laptop.ok("federation", "sync", "studio")["peers"][0]["outbox"]
+    assert progressed == {"completed": 1, "failed": 0, "queued": 2}
+    assert restarted.frames[-1].request.operation == GROUP_EVENT
+
+    monkeypatch.setattr("callboard.cli.federation.MAX_WORK_PER_PEER", 16)
+    for _ in range(3):
+        studio.ok("federation", "sync", "laptop")
+        laptop.ok("federation", "sync", "studio")
+    assert [post["body"] for post in laptop.history("sam", LOCAL)] == [
+        "from studio 1",
+        "from studio 2",
+    ]
+    assert [post["body"] for post in studio.history("sam", LOCAL)] == [
+        "from laptop 1",
+        "from laptop 2",
+    ]
+    for machine, ids in ((laptop, from_laptop), (studio, from_studio)):
+        assert machine.rows("SELECT pending_count, relay_count FROM federation_capacity") == [
+            (0, 0)
+        ]
+        assert [
+            machine.as_("sam", "receipts", sent)["message"]["submission"]["state"] for sent in ids
+        ] == ["received", "received"]
+
+
+def test_outbox_payload_budget_recovers_when_work_drains(
+    nodes: tuple[Network, Machine, Machine, Machine], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    network, home, studio, _ = nodes
+    _create(home, "studio/sam")
+    home.ok("federation", "sync")
+    _send(home, "first post uses the payload budget")
+    [(size,)] = home.rows("SELECT pending_bytes FROM federation_capacity")
+    monkeypatch.setattr("callboard.federation_store.MAX_PENDING_BYTES", size)
+
+    _error(home, "outbox_capacity", "--as", "sam", "group", "send", "ops", "next post")
+    assert len(network.queued(home, GROUP_EVENT)) == 1
+    home.ok("federation", "sync")
+    _send(home, "next post")
+    home.ok("federation", "sync")
+    assert [post["body"] for post in studio.history("sam")] == [
+        "first post uses the payload budget",
+        "next post",
+    ]
+
+
+@pytest.mark.parametrize(("limit", "size"), [("MAX_INTAKE_WORK", 1), ("MAX_INTAKE_BYTES", 1000)])
+def test_replica_intake_allows_accepted_replay_and_recovers_after_the_window(
+    nodes: tuple[Network, Machine, Machine, Machine],
+    monkeypatch: pytest.MonkeyPatch,
+    limit: str,
+    size: int,
+) -> None:
+    network, home, studio, _ = nodes
+    _create(home, "studio/sam")
+    home.ok("federation", "sync")
+    first_body, second_body = "first " * 100, "later " * 100
+    _send(home, first_body)
+    _send(home, second_body)
+    first, second = network.queued(home, GROUP_EVENT)
+    now = 60
+    monkeypatch.setattr("callboard.federation_store.time", lambda: now)
+    monkeypatch.setattr(f"callboard.federation_store.{limit}", size)
+    accepted = network.apply("laptop", "studio", first)
+    with pytest.raises(ExchangeError) as full:
+        network.apply("laptop", "studio", second)
+    assert (full.value.kind, full.value.code) == ("temporary", "intake_capacity")
+    assert network.apply("laptop", "studio", first) == accepted
+    assert [post["body"] for post in studio.history("sam")] == [first_body]
+    now += 60
+    network.apply("laptop", "studio", second)
+    assert [post["body"] for post in studio.history("sam")] == [first_body, second_body]
+
+
+def test_distinct_recipients_of_one_copy_use_separate_intake_capacity(
+    nodes: tuple[Network, Machine, Machine, Machine], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    network, home, studio, _ = nodes
+    studio.join("guest")
+    home.ok("federation", "sync", "studio")
+    _create(home, "studio/guest", "studio/sam")
+    home.ok("federation", "sync")
+    _send(home, "one post for two members on the same peer")
+    guest, sam = network.queued(home, GROUP_EVENT)
+    with monkeypatch.context() as limits:
+        limits.setattr("callboard.federation_store.INTAKE_WINDOW_SECONDS", 2**40)
+        limits.setattr("callboard.federation_store.MAX_INTAKE_WORK", 1)
+        accepted = network.apply("laptop", "studio", guest)
+        with pytest.raises(ExchangeError) as full:
+            network.apply("laptop", "studio", sam)
+        assert (full.value.kind, full.value.code) == ("temporary", "intake_capacity")
+        assert network.apply("laptop", "studio", guest) == accepted
+    network.apply("laptop", "studio", sam)
+    (first,) = studio.history("guest")
+    (second,) = studio.history("sam")
+    assert first["id"] == second["id"]
+
+
+def test_read_progress_continues_with_a_full_outbox_and_low_disk_space(
+    nodes: tuple[Network, Machine, Machine, Machine], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    network, home, studio, _ = nodes
+    _create(home, "studio/sam")
+    home.ok("federation", "sync")
+    group_ids = [_send(home, f"group message {i}") for i in range(3)]
+    dm_ids = [
+        home.as_("sam", "dm", "studio/sam", f"direct message {i}")["message"]["id"]
+        for i in range(3)
+    ]
+    home.ok("federation", "sync")
+    studio.ok("federation", "sync")
+    received = next(
+        frame.request for frame in network.frames if frame.request.operation == GROUP_EVENT
+    )
+    _send(home, "pause on disk")
+    (waiting,) = network.queued(home, GROUP_EVENT)
+
+    monkeypatch.setattr("callboard.federation_store.MAX_PENDING_WORK", 1)
+    studio.as_("sam", "dm", "laptop/sam", "this queued DM fills the outbox")
+    monkeypatch.setattr("callboard.cli.federation.MIN_INTAKE_DISK_BYTES", 2**63)
+    assert network.apply("laptop", "studio", received)["operation"] == GROUP_EVENT
+    with pytest.raises(ExchangeError) as low_disk:
+        network.apply("laptop", "studio", waiting)
+    assert (low_disk.value.kind, low_disk.value.code) == ("temporary", "intake_capacity")
+
+    assert len(studio.as_("sam", "read", REMOTE)["messages"]) == 3
+    assert len(studio.as_("sam", "read", "@laptop/sam")["messages"]) == 3
+    assert len(network.queued(studio, GROUP_READ)) == 3
+    assert len(network.queued(studio, READ_ACK)) == 3
+    result = studio.ok("federation", "sync")
+    assert result["peers"][0]["outbox"]["queued"] == 1
+    for sent in group_ids + dm_ids:
+        (receipt,) = home.as_("sam", "receipts", sent)["receipts"]
+        assert receipt["read_at"] == CLOCK
+
+
+def test_larger_local_group_can_share_after_it_shrinks(
+    nodes: tuple[Network, Machine, Machine, Machine], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, home, studio, _ = nodes
+    monkeypatch.setattr("callboard.groups.MAX_GROUP_AUDIENCE", 2)
+    home.join("local_one")
+    home.join("local_two")
+    _create(home, "local_one", "local_two")
+    before = _send(home, "local group works before promotion")
+    _error(home, "group_limit", "--as", "sam", "group", "add", "ops", "studio/sam")
+    assert home.history("local_one", LOCAL)[0]["id"] == before
+
+    home.as_("sam", "group", "remove", "ops", "local_one")
+    home.as_("sam", "group", "remove", "ops", "local_two")
+    home.as_("sam", "group", "add", "ops", "studio/sam")
+    _error(home, "group_limit", "--as", "sam", "group", "add", "ops", "shed/sam")
+    _send(home, "first shared post")
+    home.ok("federation", "sync")
+    assert [post["body"] for post in studio.history("sam")] == ["first shared post"]
+
+
+def test_oversized_preview_cohort_settles_after_the_home_applies_the_new_limit(
+    nodes: tuple[Network, Machine, Machine, Machine], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    network, home, studio, _ = nodes
+    guests = [f"worker_{i:02d}" for i in range(64)]
+    with closing(open_store(studio.store)) as conn:
+        for handle in guests:
+            join_participant(conn, handle, "human", None, CLOCK)
+    home.ok("federation", "sync", "studio")
+    with monkeypatch.context() as preview:
+        preview.setattr("callboard.groups.MAX_GROUP_AUDIENCE", 66)
+        _create(home, "studio/sam", *(f"studio/{handle}" for handle in guests))
+        preview.setattr("callboard.cli.federation.MAX_WORK_PER_PEER", 64)
+        home.ok("federation", "sync", "studio")
+        submitted = _send(studio, "accepted for the whole preview cohort", group="laptop/ops")
+        studio.ok("federation", "sync")
+
+    assert studio.rows("SELECT count(*) FROM members") == [(64,)]
+    (pending,) = network.queued(home, GROUP_MEMBERSHIP)
+    assert pending.payload["recipient"] == f"studio/{guests[-1]}"
+    assert len(network.queued(home, GROUP_EVENT)) == 65
+    assert len(network.queued(home, GROUP_REPORT)) == 65
+    _error(home, "group_limit", "--as", "sam", "group", "send", "ops", "new post")
+
+    monkeypatch.setattr("callboard.cli.federation.MAX_WORK_PER_PEER", 256)
+    drained = home.ok("federation", "sync", "studio")["peers"][0]["outbox"]
+    assert drained == {"completed": 195, "failed": 0, "queued": 0}
+    assert [post["id"] for post in studio.history(guests[-1])] == [submitted]
+    assert studio.rows("SELECT count(*) FROM group_audience WHERE message_id = ?", submitted) == [
+        (65,)
+    ]
+    deliveries = studio.as_("sam", "receipts", submitted)["receipts"]
+    assert {item["recipient"]: item["delivery"]["state"] for item in deliveries} == dict.fromkeys(
+        ["laptop/sam", *guests], "received"
+    )
+
+
+def test_replica_limits_new_members_and_copy_audiences_with_exact_replay(
+    nodes: tuple[Network, Machine, Machine, Machine], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    network, home, studio, _ = nodes
+    studio.join("alex")
+    studio.join("guest")
+    home.ok("federation", "sync", "studio")
+    _create(home, "studio/alex", "studio/guest", "studio/sam")
+    alex, guest, sam = network.queued(home, GROUP_MEMBERSHIP)
+    monkeypatch.setattr("callboard.groups.MAX_SETTLEMENT_AUDIENCE", 2)
+    network.apply("laptop", "studio", alex)
+    network.apply("laptop", "studio", guest)
+    with pytest.raises(ExchangeError) as admission_full:
+        network.apply("laptop", "studio", sam)
+    assert (admission_full.value.kind, admission_full.value.code) == ("temporary", "group_limit")
+
+    _send(home, "a single post with three admitted recipients")
+    first, second, third = network.queued(home, GROUP_EVENT)
+    accepted = network.apply("laptop", "studio", first)
+    network.apply("laptop", "studio", second)
+    home.as_("sam", "group", "remove", "ops", "studio/alex")
+    revocation = network.queued(home, GROUP_MEMBERSHIP)[-1]
+    network.apply("laptop", "studio", revocation)
+    network.apply("laptop", "studio", sam)
+    with pytest.raises(ExchangeError) as audience_full:
+        network.apply("laptop", "studio", third)
+    assert (audience_full.value.kind, audience_full.value.code) == ("rejected", "audience_limit")
+    assert network.apply("laptop", "studio", first) == accepted
+    assert studio.rows("SELECT handle FROM group_audience ORDER BY handle") == [
+        ("alex",),
+        ("guest",),
+    ]
+
+
+def test_group_report_limit_allows_read_updates_to_known_destinations(
+    nodes: tuple[Network, Machine, Machine, Machine], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    network, home, studio, _ = nodes
+    _create(home, "studio/sam", "shed/sam")
+    home.ok("federation", "sync")
+    submitted = _send(studio, "message with several destinations", group="laptop/ops")
+    studio.ok("federation", "sync")
+    reports = {report.payload["reader"]: report for report in network.queued(home, GROUP_REPORT)}
+
+    monkeypatch.setattr("callboard.groups.MAX_SETTLEMENT_AUDIENCE", 1)
+    received = reports["laptop/sam"]
+    accepted = network.apply("laptop", "studio", received)
+    with pytest.raises(ExchangeError) as full:
+        network.apply("laptop", "studio", reports["shed/sam"])
+    assert (full.value.kind, full.value.code) == ("rejected", "report_limit")
+    assert network.apply("laptop", "studio", received) == accepted
+
+    home.as_("sam", "read", LOCAL)
+    updated = network.queued(home, GROUP_REPORT)[-1]
+    network.apply("laptop", "studio", updated)
+    (receipt,) = studio.as_("sam", "receipts", submitted)["receipts"]
+    assert (receipt["recipient"], receipt["read_at"]) == ("laptop/sam", CLOCK)
+
+
+@pytest.mark.parametrize("missing_grant", [False, True])
+def test_queued_admission_and_copies_recover_after_the_recipient_joins(
+    nodes: tuple[Network, Machine, Machine, Machine], missing_grant: bool
+) -> None:
+    network, home, studio, _ = nodes
+    with closing(open_store(home.store)) as conn:
+        replace_peer_snapshot(
+            conn, "studio", (RosterEntry("late", "human"), RosterEntry("sam", "agent")), CLOCK
+        )
+    _create(home, "studio/late")
+    original = _send(home, "post after the original admission")
+    (grant,) = network.queued(home, GROUP_MEMBERSHIP)
+    if missing_grant:
+        home.rows("DELETE FROM federation_outbox WHERE operation = ?", GROUP_MEMBERSHIP)
+
+    home.ok("federation", "sync")
+    assert network.queued(home, GROUP_MEMBERSHIP) == [grant]
+    assert len(network.queued(home, GROUP_EVENT)) == 1
+    studio.join("late")
+    home.ok("federation", "sync")
+    assert [post["body"] for post in studio.history("late")] == [
+        "post after the original admission"
+    ]
+    (receipt,) = home.as_("sam", "receipts", original)["receipts"]
+    assert receipt["delivery"]["state"] == "received"
+
+
+def test_removal_at_capacity_cancels_a_grant_that_has_not_arrived(
+    nodes: tuple[Network, Machine, Machine, Machine], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    network, home, studio, _ = nodes
+    _create(home, "studio/sam")
+    posted = _send(home, "before admission arrives")
+    monkeypatch.setattr("callboard.federation_store.MAX_PENDING_WORK", 1)
+
+    home.as_("sam", "group", "remove", "ops", "studio/sam")
+    (revocation,) = network.queued(home, GROUP_MEMBERSHIP)
+    assert revocation.payload["active"] is False
+    home.ok("federation", "sync")
+    _error(studio, "not_a_member", "--as", "sam", "group", "send", "laptop/ops", "hello")
+    (receipt,) = home.as_("sam", "receipts", posted)["receipts"]
+    assert receipt["delivery"] == {"state": "failed", "error": "membership_ended"}
+
+
+def test_fresh_removal_uses_sender_and_receiver_capacity(
+    nodes: tuple[Network, Machine, Machine, Machine], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    network, home, studio, _ = nodes
+    _create(home, "studio/sam", "shed/sam")
+    home.ok("federation", "sync")
+    now = 60
+    monkeypatch.setattr("callboard.federation_store.time", lambda: now)
+    monkeypatch.setattr("callboard.federation_store.MAX_PENDING_WORK", 1)
+    monkeypatch.setattr("callboard.federation_store.MAX_INTAKE_WORK", 1)
+
+    _send(studio, "use the remaining intake", group="laptop/ops")
+    remove = ("--as", "sam", "group", "remove", "laptop/ops", "shed/sam")
+    _error(studio, "outbox_capacity", *remove)
+    assert studio.rows("SELECT operation FROM federation_outbox") == [(GROUP_SUBMIT,)]
+    studio.ok("federation", "sync")
+    studio.ok(*remove)
+    (proposal,) = network.queued(studio, GROUP_CHANGE)
+
+    with pytest.raises(ExchangeError) as full:
+        network.apply("studio", "laptop", proposal)
+    assert (full.value.kind, full.value.code) == ("temporary", "intake_capacity")
+    assert home.rows("SELECT handle FROM members ORDER BY handle") == [
+        ("sam",),
+        ("shed/sam",),
+        ("studio/sam",),
+    ]
+    now += 60
+    accepted = network.apply("studio", "laptop", proposal)
+    assert network.apply("studio", "laptop", proposal) == accepted
+    assert home.rows("SELECT handle FROM members ORDER BY handle") == [("sam",), ("studio/sam",)]
+    (revocation,) = network.queued(home, GROUP_MEMBERSHIP)
+    assert (revocation.payload["recipient"], revocation.payload["active"]) == ("shed/sam", False)
+    assert home.rows("SELECT intake_count FROM federation_capacity") == [(1,)]
+
+
+def test_full_home_outbox_leaves_room_for_a_remote_membership_grant(
+    nodes: tuple[Network, Machine, Machine, Machine], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    network, home, studio, shed = nodes
+    _create(home, "studio/sam")
+    home.ok("federation", "sync")
+    monkeypatch.setattr("callboard.federation_store.MAX_PENDING_WORK", 1)
+    monkeypatch.setattr("callboard.federation_store.MAX_RELAY_WORK", 1)
+    home.as_("sam", "dm", "studio/sam", "fills the home outbox")
+
+    studio.as_("sam", "group", "add", "laptop/ops", "shed/sam")
+    studio.ok("federation", "sync")
+    assert studio.rows("SELECT pending_count FROM federation_capacity") == [(0,)]
+    (grant,) = network.queued(home, GROUP_MEMBERSHIP)
+    assert (grant.payload["recipient"], grant.payload["active"]) == ("shed/sam", True)
+    assert home.rows("SELECT pending_count, relay_count FROM federation_capacity") == [(2, 1)]
+    home.ok("federation", "sync", "shed")
+    assert shed.rows("SELECT handle FROM members WHERE conversation_id = ?", REMOTE) == [("sam",)]
+    assert home.rows("SELECT pending_count, relay_count FROM federation_capacity") == [(1, 0)]
+
+
+def test_revocation_for_an_unopened_replica_supersedes_in_flight_work(
+    nodes: tuple[Network, Machine, Machine, Machine],
+) -> None:
+    network, home, studio, _ = nodes
+    with closing(open_store(home.store)) as conn:
+        replace_peer_snapshot(conn, "studio", (RosterEntry("late", "human"),), CLOCK)
+    _create(home, "studio/late")
+    _send(home, "before the missing recipient was removed")
+    (first_grant,) = network.queued(home, GROUP_MEMBERSHIP)
+    (old_copy,) = network.queued(home, GROUP_EVENT)
+    with pytest.raises(ExchangeError) as missing:
+        network.apply("laptop", "studio", first_grant)
+    assert (missing.value.kind, missing.value.code) == ("temporary", "missing_group_state")
+    assert studio.rows("SELECT count(*) FROM group_instances") == [(0,)]
+
+    home.as_("sam", "group", "remove", "ops", "studio/late")
+    home.as_("sam", "group", "add", "ops", "studio/late")
+    home.as_("sam", "group", "remove", "ops", "studio/late")
+    (revocation,) = network.queued(home, GROUP_MEMBERSHIP)
+    assert revocation.payload["active"] is False
+    assert home.ok("federation", "sync", "studio")["peers"][0]["outbox"] == {
+        "completed": 1,
+        "failed": 0,
+        "queued": 0,
+    }
+    assert studio.rows("SELECT handle, revision FROM group_revocations") == [
+        ("late", revocation.payload["revision"])
+    ]
+
+    studio.join("late")
+    assert network.apply("laptop", "studio", first_grant)["operation"] == GROUP_MEMBERSHIP
+    with pytest.raises(ExchangeError) as ended:
+        network.apply("laptop", "studio", old_copy)
+    assert (ended.value.kind, ended.value.code) == ("rejected", "membership_ended")
+    home.ok("federation", "sync", "studio")
+    home.as_("sam", "group", "add", "ops", "studio/late")
+    _send(home, "after the new admission")
+    home.ok("federation", "sync", "studio")
+    assert [post["body"] for post in studio.history("late")] == ["after the new admission"]
+
+
+def test_sync_identifies_a_rejected_membership_request(
+    nodes: tuple[Network, Machine, Machine, Machine],
+) -> None:
+    _, home, studio, _ = nodes
+    _create(home, "studio/sam")
+    home.ok("federation", "sync")
+    queued = studio.as_("sam", "group", "add", "laptop/ops", "shed/missing")
+    rejected = studio.call("federation", "sync")
+    assert rejected.code == 1
+    assert rejected.json()["peers"][0]["outbox"]["membership_rejections"] == [
+        {
+            "id": queued["id"],
+            "action": "add",
+            "group": REMOTE,
+            "target": "shed/missing",
+            "error": "unknown_handle",
+        }
+    ]

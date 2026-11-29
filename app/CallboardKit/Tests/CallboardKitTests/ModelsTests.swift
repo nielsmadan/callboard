@@ -14,6 +14,7 @@ struct ModelsTests {
         let snapshot = try decoder.decode(Snapshot.self, from: Fixture.data("admin-conversations"))
         #expect(snapshot.store == "/home/u/.local/share/callboard/callboard.sqlite")
         #expect(snapshot.cursor == 3)
+        #expect(snapshot.statusCursor == 0)
         #expect(snapshot.conversations.map(\.id) == ["group:ops", "dm:enki:nanna"])
         let ops = snapshot.conversations[0]
         #expect(ops.kind == .group)
@@ -46,17 +47,44 @@ struct ModelsTests {
         #expect(reply.parentId == "cb_000000000002")
         #expect(page.messages[0].parentId == nil)
         #expect(page.messages[0].attachments.isEmpty)
+        #expect(reply.deliveries == nil)
+        #expect(reply.submission == nil)
+    }
+
+    @Test func federatedHistoryDecodesWithQualifiedAuthorsAndNamedDestinations() throws {
+        let page = try decoder.decode(HistoryPage.self, from: Fixture.data("admin-federated-history"))
+        #expect(ListArrangement.title(of: page.conversation) == "enki ↔ studio/alex")
+        let incoming = page.messages[0]
+        let reply = page.messages[1]
+        #expect(incoming.sender == "studio/alex")
+        #expect(incoming.deliveries?.map(\.recipient) == ["enki"])
+        #expect(reply.deliveries?.map(\.recipient) == ["studio/alex"])
+        #expect(reply.deliveries?.map(\.delivery.label) == ["Received"])
+        #expect(reply.statusRevision == 2)
+        #expect(Formatting.replyQuote(for: reply, in: page.messages) == .parent(
+            sender: "studio/alex", line: "I can reproduce it here"
+        ))
+    }
+
+    @Test(arguments: [
+        (#"{"state":"queued","error":null}"#, "Queued", nil),
+        (#"{"state":"failed","error":"membership_ended_unconfirmed"}"#, "Unconfirmed", "membership ended unconfirmed"),
+        (#"{"state":"failed","error":"membership_ended"}"#, "Failed", "membership ended"),
+        (#"{"state":"recalled","future":true}"#, "Unknown delivery status", nil)
+    ] as [(String, String, String?)])
+    func deliveryLabelsKeepUnknownStatesAndFailureReasonsReadable(
+        json: String, label: String, detail: String?
+    ) throws {
+        let status = try decoder.decode(DeliveryStatus.self, from: Data(json.utf8))
+        #expect(status.label == label)
+        #expect(status.detail == detail)
     }
 
     @Test func snapshotLineDecodesWithItsEventKey() throws {
-        let line = try watchLine(
-            event: "snapshot",
-            from: "admin-conversations",
-            drop: ["schema_version", "status", "warnings"]
-        )
-        let snapshot = try decoder.decode(Snapshot.self, from: line)
+        let snapshot = try decoder.decode(Snapshot.self, from: Fixture.data("admin-watch-snapshot"))
         #expect(snapshot.cursor == 3)
         #expect(snapshot.conversations.count == 2)
+        #expect(snapshot.storeIdentity == "1:2")
     }
 
     @Test func messagesLineDecodesWithItsEventKey() throws {
@@ -116,12 +144,5 @@ struct ModelsTests {
          "created_by": "a", "created_at": "2026-11-14T09:00:00Z", "members": ["a"],
          "messages": 0, "first_seq": null, "last": null}
         """
-    }
-
-    private func watchLine(event: String, from fixture: String, drop: [String]) throws -> Data {
-        var object = try JSONSerialization.jsonObject(with: Fixture.data(fixture)) as? [String: Any] ?? [:]
-        drop.forEach { object[$0] = nil }
-        object["event"] = event
-        return try JSONSerialization.data(withJSONObject: object)
     }
 }

@@ -103,7 +103,7 @@ def test_sending_to_a_missing_group_is_not_found(cb: Callboard) -> None:
 
 
 def test_only_mentioned_members_ring(cb: Callboard, ops: None) -> None:
-    result = cb("--as", "enki", "group", "send", "ops", "@nanna look; cc @utu and enki@x.com")
+    result = cb("--as", "enki", "group", "send", "ops", "@nanna/ look; cc @utu and enki@x.com")
     assert result == (0, "sent cb_000000000001 to group:ops (mentions @nanna)\n", "")
     assert rows("SELECT message_id, handle FROM mentions") == [("cb_000000000001", "nanna")]
     assert _receipts() == [("nanna", "idle", "pending"), ("niels", "none", None)]
@@ -168,6 +168,7 @@ def test_group_text_comes_from_stdin_and_reply_to_stays_in_the_group(
         ("@nanna-X", ()),
         ("@nanna\u2019s turn", ("nanna",)),
         ("@nanna@utu", ()),
+        ("@nanna/ @utu/path", ("nanna", "utu")),
         ("@re-view-", ("re-view-",)),
         ("@re-view- and @re-view", ("re-view-", "re-view")),
     ],

@@ -10,7 +10,8 @@ import pytest
 
 from callboard.bellhop_client import Caller
 from callboard.cli.dispatch import run
-from callboard.paths import store_path
+from callboard.models import RosterEntry
+from callboard.paths import config_path, store_path
 from callboard.store import (
     MIGRATIONS,
     connect,
@@ -20,6 +21,8 @@ from callboard.store import (
     prune_candidates,
     prune_participants,
     record_agent_activity,
+    replace_peer_snapshot,
+    schema_version,
     write,
 )
 from helpers import CLOCK, NEXT_WEEK, Callboard, FakeBellhop, rows, runtime, seed
@@ -191,6 +194,157 @@ def test_who_outside_a_session_shows_no_caller(capsys: pytest.CaptureFixture[str
 def test_who_with_no_participants_says_how_to_join(capsys: pytest.CaptureFixture[str]) -> None:
     assert _callboard("who") == 0
     assert capsys.readouterr().out == "no participants yet; run: callboard join <handle>\n"
+
+
+def _configure_peers(*peers: str, machine: str = "laptop") -> None:
+    path = config_path(os.environ)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        f'[federation]\nmachine = "{machine}"\n'
+        + "".join(
+            f"\n[federation.peers.{peer}]\n"
+            'user = "niels"\n'
+            f'addresses = ["{peer}.local"]\n'
+            "port = 22\n"
+            'identity_file = "/tmp/disposable-key"\n'
+            'known_hosts_file = "/tmp/disposable-pins"\n'
+            for peer in peers
+        ),
+        encoding="utf-8",
+    )
+
+
+def test_who_keeps_local_routes_and_lists_only_configured_peer_snapshots(
+    cb: Callboard, bellhop: FakeBellhop
+) -> None:
+    _configure_peers("studio", "office", "offline")
+    seed(("enki", "enki"))
+    assert cb("--as", "enki", "who").code == 0
+    with closing(open_store(store_path(os.environ))) as conn:
+        replace_peer_snapshot(conn, "studio", (RosterEntry("enki", "human"),), CLOCK)
+        replace_peer_snapshot(conn, "office", (RosterEntry("enki", "agent"),), CLOCK)
+    bellhop.replay("whoami", "whoami.json")
+    result = cb("who", "--json", clock=NEXT_WEEK)
+    assert (result.code, result.err) == (0, "")
+    payload = result.json()
+    assert payload["you"] == "enki"
+    assert payload["participants"] == [
+        {"handle": "enki", "kind": "agent", "route": "enki", "created_at": CLOCK}
+    ]
+    assert rows("SELECT last_active_at FROM participants WHERE handle = 'enki'") == [(NEXT_WEEK,)]
+    office = {
+        "name": "office",
+        "last_refresh": CLOCK,
+        "participants": [{"handle": "office/enki", "kind": "agent"}],
+    }
+    assert payload["peers"] == [
+        office,
+        {"name": "offline", "last_refresh": None, "participants": []},
+        {
+            "name": "studio",
+            "last_refresh": CLOCK,
+            "participants": [{"handle": "studio/enki", "kind": "human"}],
+        },
+    ]
+    assert cb("who").out.splitlines()[3:] == [
+        f"peer office (last refresh {CLOCK})",
+        "  office/enki  agent",
+        "",
+        "peer offline (never refreshed)",
+        "",
+        f"peer studio (last refresh {CLOCK})",
+        "  studio/enki  human",
+    ]
+    _configure_peers("office")
+    assert cb("who", "--json").json()["peers"] == [office]
+
+
+def test_who_detects_a_machine_rename_after_using_the_directory(cb: Callboard) -> None:
+    _configure_peers("studio")
+    seed(("enki", None))
+    assert cb("--as", "enki", "who").code == 0
+    _configure_peers("studio", machine="renamed")
+    result = cb("--as", "enki", "who", "--json")
+    assert result.code == 2
+    assert result.json()["error"] == {
+        "code": "invalid_config",
+        "message": "federation machine is pinned to 'laptop'; configured 'renamed'",
+    }
+
+
+def test_who_pins_the_machine_after_resolving_an_explicit_caller(cb: Callboard) -> None:
+    _configure_peers("studio", machine="lapotp")
+    failed = cb("--as", "unjoined", "who", "--json")
+    assert (failed.code, failed.json()["error"]["code"]) == (3, "unknown_handle")
+
+    _configure_peers("studio")
+    seed(("enki", None))
+    result = cb("--as", "enki", "who", "--json")
+    assert (result.code, result.json()["you"]) == (0, "enki")
+
+
+def test_remote_shadow_cannot_join_or_act_locally(
+    cb: Callboard, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _configure_peers("studio")
+    seed(("alex", None))
+    assert cb("--as", "alex", "who").code == 0
+    with closing(open_store(store_path(os.environ))) as conn:
+        replace_peer_snapshot(conn, "studio", (RosterEntry("alex", "agent"),), CLOCK)
+    joined = cb("join", "studio/alex", "--human", "--json")
+    assert (joined.code, joined.json()["error"]["code"]) == (2, "usage")
+    explicit = cb("--as", "studio/alex", "who", "--json")
+    assert (explicit.code, explicit.json()["error"]["code"]) == (2, "usage")
+    monkeypatch.setenv("CALLBOARD_AS", "studio/alex")
+    from_env = cb("who", "--json")
+    assert (from_env.code, from_env.json()["error"]["code"]) == (2, "usage")
+    assert cb("--as", "alex", "who", "--json").json()["you"] == "alex"
+
+
+def test_a_v3_store_keeps_its_local_dm_history_after_migration(cb: Callboard) -> None:
+    path = store_path(os.environ)
+    path.parent.mkdir(parents=True)
+    old_id = "cb_00000000000a"
+    dm = "dm:alex:lee"
+    with closing(connect(path)) as conn:
+        migrate(conn, MIGRATIONS[:3])
+        conn.executemany(
+            "INSERT INTO participants (handle, kind, created_at) VALUES (?, 'human', ?)",
+            [("alex", CLOCK), ("lee", CLOCK)],
+        )
+        conn.execute(
+            "INSERT INTO conversations (id, kind, created_by, created_at) VALUES (?, 'dm', 'alex', ?)",
+            (dm, CLOCK),
+        )
+        conn.executemany(
+            "INSERT INTO members (conversation_id, handle, role, joined_at) VALUES (?, ?, 'member', ?)",
+            [(dm, "alex", CLOCK), (dm, "lee", CLOCK)],
+        )
+        conn.execute(
+            "INSERT INTO messages (seq, id, conversation_id, sender, body, created_at)"
+            " VALUES (10, ?, ?, 'alex', 'original', ?)",
+            (old_id, dm, CLOCK),
+        )
+        conn.execute(
+            "INSERT INTO receipts (message_id, recipient, ping) VALUES (?, 'lee', 'none')",
+            (old_id,),
+        )
+
+    _configure_peers("studio")
+    assert cb("--as", "lee", "who").code == 0
+    with closing(open_store(path)) as conn:
+        assert schema_version(conn) == len(MIGRATIONS)
+        replace_peer_snapshot(conn, "studio", (RosterEntry("alex", "agent"),), CLOCK)
+    unread = cb("--as", "lee", "read", "@alex", "--json")
+    assert (unread.code, unread.json()["messages"][0]["id"]) == (0, old_id)
+    reply = cb("--as", "lee", "dm", "alex", "reply", "--reply-to", old_id, "--json")
+    assert reply.code == 0
+    assert reply.json()["message"]["conversation"] == dm
+    history = cb("--as", "alex", "history", "@lee", "--json").json()["messages"]
+    assert [(item["sender"], item["body"], item["parent_id"]) for item in history] == [
+        ("alex", "original", None),
+        ("lee", "reply", old_id),
+    ]
 
 
 def test_who_warns_when_the_session_is_joined_twice(

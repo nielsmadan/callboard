@@ -5,7 +5,8 @@ from callboard.errors import CallboardError
 
 MESSAGE_ID = re.compile(r"cb_[0-9a-f]{12}")
 INVITATION_ID = re.compile(r"ci_[0-9a-f]{12}")
-NAME = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}")
+NAME_LIMIT = 64
+NAME = re.compile(rf"[a-z0-9][a-z0-9_-]{{0,{NAME_LIMIT - 1}}}")
 
 
 @dataclass(frozen=True)
@@ -19,6 +20,17 @@ class MessageRef:
 
 
 type Ref = ConversationRef | MessageRef
+
+
+def split_qualified_name(text: str) -> tuple[str, str] | None:
+    machine, slash, name = text.partition("/")
+    if slash and NAME.fullmatch(machine) and NAME.fullmatch(name):
+        return machine, name
+    return None
+
+
+def is_target_name(text: str) -> bool:
+    return NAME.fullmatch(text) is not None or split_qualified_name(text) is not None
 
 
 def dm_id(one: str, other: str) -> str:
@@ -35,10 +47,10 @@ def ref_of(conversation_id: str, caller: str) -> str:
 
 
 def parse_ref(text: str, caller: str) -> Ref:
-    if text.startswith("@") and NAME.fullmatch(text[1:]):
+    if text.startswith("@") and is_target_name(text[1:]):
         return ConversationRef(dm_id(caller, text[1:]))
     kind, _, value = text.partition(":")
-    if kind in {"group", "mail"} and NAME.fullmatch(value):
+    if (kind == "group" and is_target_name(value)) or (kind == "mail" and NAME.fullmatch(value)):
         return ConversationRef(text)
     if MESSAGE_ID.fullmatch(text):
         return MessageRef(text)

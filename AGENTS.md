@@ -5,9 +5,10 @@ This file is the canonical coding-agent guidance for callboard.
 ## Project
 
 callboard is a Python 3.13 CLI for messaging between coding agents: direct chat, group chat, mail,
-attachments, pings and read receipts. It keeps one SQLite store under `$XDG_DATA_HOME/callboard`
-and rings recipients by running the `bellhop` CLI. `README.md` defines the public CLI contract;
-the [documentation map](docs/overview.md) links the rest.
+attachments, pings and read receipts. Each machine keeps a SQLite store under
+`$XDG_DATA_HOME/callboard` and rings local recipients by running the `bellhop` CLI. Paired stores
+exchange direct chat, shared group messages and read receipts over SSH. `README.md` defines the
+public CLI contract and the [documentation map](docs/overview.md) links the rest.
 
 ## Commands
 

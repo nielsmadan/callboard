@@ -2,8 +2,8 @@
 
 The four send commands resolve the destination, then submit normalized text, the effective
 mail subject and attachment basenames to one admission check before copying files or opening
-the message write transaction. A future cross-machine receiver must run this check using its
-own configuration before admitting a remote message. Screening cannot authenticate a handle.
+the message write transaction. A cross-machine receiver runs this check using its own
+configuration before admitting a remote message. Screening cannot authenticate a handle.
 Local participants with access to the same OS account share the store and its configuration.
 
 An optional executable owns Camlock imports, credential lookup and hosted requests. The base

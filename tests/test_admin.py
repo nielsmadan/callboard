@@ -7,11 +7,12 @@ from typing import Any
 import pytest
 
 from callboard.cli import main
-from callboard.models import ADMIN_BODY_LIMIT
-from callboard.observe import MAX_BODY_BYTES
+from callboard.models import ADMIN_BODY_LIMIT, ADMIN_STATUS_LIMIT
+from callboard.observe import MAX_BODY_BYTES, MAX_DELIVERIES
+from callboard.observe import page as observe_page
 from callboard.paths import store_path
-from callboard.store import MIGRATIONS, open_readonly
-from helpers import Callboard, FakeBellhop, chat_scenario, load_golden, rows, seed
+from callboard.store import MIGRATIONS, migrate, open_readonly
+from helpers import CLOCK, Callboard, FakeBellhop, chat_scenario, load_golden, rows, seed
 
 
 @pytest.fixture
@@ -106,9 +107,45 @@ def test_reading_leaves_the_store_file_untouched(cb: Callboard) -> None:
     assert (path.read_bytes(), path.stat().st_mtime_ns) == before
 
 
+def test_admin_reads_a_legacy_store_without_migrating_it(cb: Callboard) -> None:
+    path = Path(store())
+    path.parent.mkdir(parents=True)
+    with closing(sqlite3.connect(path, isolation_level=None)) as conn:
+        migrate(conn, MIGRATIONS[:3])
+        conn.execute("INSERT INTO participants VALUES ('enki', 'human', NULL, ?)", (CLOCK,))
+        conn.execute(
+            "INSERT INTO conversations VALUES ('group:ops', 'group', 'ops', NULL, NULL, 'enki', ?, 0)",
+            (CLOCK,),
+        )
+        conn.execute("INSERT INTO members VALUES ('group:ops', 'enki', 'member', ?)", (CLOCK,))
+        conn.execute(
+            "INSERT INTO messages (id, conversation_id, sender, body, created_at)"
+            " VALUES ('cb_legacy', 'group:ops', 'enki', 'saved before federation', ?)",
+            (CLOCK,),
+        )
+    before = path.read_bytes()
+    (ops,) = summaries(cb)
+    assert (ops["id"], ops["first_seq"], ops["last"]["preview"]) == (
+        "group:ops",
+        1,
+        "saved before federation",
+    )
+    (legacy,) = page(cb, "group:ops")["messages"]
+    assert (legacy["id"], legacy["seq"], legacy["sender"]) == ("cb_legacy", 1, "enki")
+    assert path.read_bytes() == before
+    assert rows("SELECT value FROM meta WHERE key = 'schema_version'") == [("3",)]
+
+
 @pytest.mark.usefixtures("scenario")
 @pytest.mark.parametrize(
-    "command", [("audit",), ("conversations",), ("history", "group:ops"), ("watch",)]
+    "command",
+    [
+        ("audit",),
+        ("conversations",),
+        ("history", "group:ops"),
+        ("message-status", "group:ops", "cb_000000000001"),
+        ("watch",),
+    ],
 )
 def test_a_newer_store_schema_is_refused(cb: Callboard, command: tuple[str, ...]) -> None:
     newer = str(len(MIGRATIONS) + 1)
@@ -178,6 +215,134 @@ def test_history_pages_back_with_limit_and_before(cb: Callboard) -> None:
         (3, "on it"),
     ]
     assert older["more"] is False
+
+
+@pytest.mark.usefixtures("scenario")
+def test_messages_only_seeks_to_older_rows_without_summarizing_the_conversation(
+    cb: Callboard,
+) -> None:
+    with closing(sqlite3.connect(store())) as conn, conn:
+        conn.execute(
+            """WITH RECURSIVE posts(n) AS (VALUES (1) UNION ALL SELECT n + 1 FROM posts WHERE n < 25000)
+               INSERT INTO messages (id, conversation_id, sender, body, created_at)
+               SELECT 'cb_seed_' || n, 'group:ops', 'enki', 'history row', ? FROM posts""",
+            (CLOCK,),
+        )
+    result = page(cb, "group:ops", "--messages-only", "--before", "10", "--limit", "3")
+    assert result == {
+        "schema_version": 1,
+        "status": "ok",
+        "warnings": [],
+        "store": store(),
+        "messages": page(cb, "group:ops", "--before", "10", "--limit", "3")["messages"],
+        "more": True,
+    }
+    step_chunks = 0
+
+    def count_steps() -> int:
+        nonlocal step_chunks
+        step_chunks += 1
+        return 0
+
+    observer = open_readonly(Path(store()))
+    assert observer is not None
+    with closing(observer):
+        observer.set_progress_handler(count_steps, 100)
+        selected = observe_page(observer, "group:ops", before=10, limit=3, include_summary=False)
+    assert selected is not None
+    assert [item.seq for item in selected.messages] == [7, 8, 9]
+    assert step_chunks < 20
+
+
+@pytest.mark.usefixtures("scenario")
+def test_message_status_returns_only_requested_visible_versions(cb: Callboard) -> None:
+    with closing(sqlite3.connect(store())) as conn, conn:
+        conn.execute("INSERT INTO observer_messages (message_id) VALUES ('cb_000000000001')")
+        conn.execute("INSERT INTO observer_messages (message_id) VALUES ('cb_000000000002')")
+    result = cb(
+        "admin",
+        "message-status",
+        "group:ops",
+        "cb_000000000001",
+        "cb_000000000002",
+        "cb_000000000003",
+        "cb_absent",
+        "cb_000000000002",
+        "--json",
+    )
+    assert (result.code, result.err) == (0, "")
+    assert result.json()["updates"] == [
+        {
+            "id": "cb_000000000002",
+            "conversation_id": "group:ops",
+            "seq": 2,
+            "parent_id": None,
+            "group_position": None,
+            "status_revision": 2,
+            "submission": None,
+        }
+    ]
+    assert rows("SELECT read_at FROM receipts WHERE message_id = 'cb_000000000002'") == [
+        (None,),
+        (None,),
+    ]
+
+
+def test_message_status_limits_the_number_of_requested_ids(cb: Callboard) -> None:
+    result = cb(
+        "admin", "message-status", "group:ops", *(["cb_1"] * (ADMIN_STATUS_LIMIT + 1)), "--json"
+    )
+    assert result.code == 2
+    assert result.json()["error"]["message"] == f"at most {ADMIN_STATUS_LIMIT} message ids"
+
+
+@pytest.mark.usefixtures("scenario")
+def test_history_caps_delivery_details_across_a_full_page_of_existing_reports(
+    cb: Callboard,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    with closing(sqlite3.connect(store())) as conn, conn:
+        conn.execute(
+            "INSERT INTO group_instances (id, conversation_id, home, name, version, shared, remote_open)"
+            " VALUES ('instance', 'group:ops', 'studio', 'ops', 1, 1, 0)"
+        )
+        conn.execute(
+            """WITH RECURSIVE posts(n) AS (VALUES (1) UNION ALL SELECT n + 1 FROM posts WHERE n < 500)
+               INSERT INTO messages (id, conversation_id, sender, body, created_at)
+               SELECT 'cb_submitted_' || n, 'group:ops', 'enki', 'a post', ? FROM posts""",
+            (CLOCK,),
+        )
+        conn.execute(
+            "INSERT INTO group_posts (message_id, instance_id, position, submission)"
+            " SELECT id, 'instance', seq, 'received' FROM messages WHERE seq > 3"
+        )
+        conn.execute("INSERT INTO group_audience SELECT message_id, 'enki', 1 FROM group_posts")
+        conn.execute(
+            """WITH RECURSIVE names(n) AS (VALUES (1) UNION ALL SELECT n + 1 FROM names WHERE n < ?)
+               INSERT INTO group_reports (message_id, reader, state, error)
+               SELECT message_id, ? || '/' || printf('%064d', n), 'failed', ? FROM group_posts, names""",
+            (MAX_DELIVERIES + 1, "p" * 64, "e" * 64),
+        )
+    result = cb("admin", "history", "group:ops", "--messages-only", "--limit", "500", "--json")
+    assert (result.code, result.err) == (0, "")
+    body = result.json()
+    assert body["more"] is True
+    assert len(body["messages"]) == 500
+    assert all(item["deliveries_truncated"] for item in body["messages"])
+    assert {len(item["deliveries"]) for item in body["messages"]} == {MAX_DELIVERIES}
+    assert len(result.out.encode()) < 9_000_000
+    newest = body["messages"][-1]
+    status = cb("admin", "message-status", "group:ops", newest["id"], "--json").json()["updates"]
+    assert status[0]["deliveries"] == newest["deliveries"]
+    assert status[0]["deliveries_truncated"] is True
+    last = next(item["last"] for item in summaries(cb) if item["id"] == "group:ops")
+    assert last["deliveries"] == newest["deliveries"]
+    assert last["deliveries_truncated"] is True
+    monkeypatch.setattr("callboard.observe.MAX_TOTAL_DELIVERIES", MAX_DELIVERIES + 5)
+    sample = cb("admin", "history", "group:ops", "--messages-only", "--limit", "3", "--json")
+    rows = sample.json()["messages"]
+    assert sorted(len(row.get("deliveries", [])) for row in rows) == [0, 5, MAX_DELIVERIES]
+    assert all(row["deliveries_truncated"] for row in rows)
 
 
 @pytest.mark.usefixtures("scenario")
@@ -256,9 +421,14 @@ def test_history_caps_a_page_by_escaped_body_bytes_and_keeps_the_latest(cb: Call
             " VALUES (?, 'dm:enki:nanna', 'enki', ?, '2026-11-14T09:00:00Z')",
             [(f"cb_big{index}", escaped) for index in range(fits + 1)],
         )
-    latest = page(cb, "dm:enki:nanna")
-    assert (len(latest["messages"]), latest["more"]) == (fits, True)
-    assert latest["messages"][-1]["seq"] == fits + 4
+    latest = page(cb, "dm:enki:nanna", "--limit", "500")
+    assert [item["seq"] for item in latest["messages"]] == list(range(5, fits + 5))
+    assert latest["more"] is True
+    older = page(
+        cb, "dm:enki:nanna", "--limit", "500", "--before", str(latest["messages"][0]["seq"])
+    )
+    assert [item["seq"] for item in older["messages"]] == [1, 4]
+    assert older["more"] is False
 
 
 @pytest.mark.usefixtures("scenario")
@@ -340,4 +510,4 @@ def test_admin_help_lists_its_actions(capsys: pytest.CaptureFixture[str]) -> Non
         for line in help_text(capsys, "admin", "--help").splitlines()
         if line[:4] == " " * 4
     ]
-    assert listed == ["audit", "conversations", "history", "watch"]
+    assert listed == ["audit", "conversations", "history", "message-status", "watch"]

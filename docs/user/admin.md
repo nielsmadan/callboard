@@ -1,9 +1,10 @@
-# Admin: every conversation
+# Admin conversations and history
 
-The `admin` commands read every conversation in the store, whoever its members are. They are for
-a person looking over all of callboard (the Callboard app uses them) and are left out of
-callboard's own help. They only read the store: nothing is marked read, no receipt changes, and a
-missing store is not created. Like every command, each run appends a line to `trace.jsonl`.
+The `admin` commands read conversations on the local store for the Callboard app and other observers.
+Shared group history includes messages admitted to local participants. An earlier admission stays
+visible after a local member leaves. Remote authors appear as qualified handles such as `studio/alex`.
+The commands mark nothing read and are left out of callboard's own help. Like every command, each
+run appends a line to `trace.jsonl`.
 
 The admin commands act as nobody, so they refuse `--as` (exit 2).
 
@@ -28,7 +29,7 @@ dm:enki:nanna  2 messages  2026-11-20T23:42:15Z nanna: rebased, tests pass
 group:release  0 messages
 ```
 
-There is one line per conversation of every kind (direct, group and mail threads), with its
+There is one line per visible conversation (direct, group and mail threads), with its
 message count and its latest message, cut to 140 characters. Flagged messages have a warning in
 place of their preview. The most recent conversation comes first. Conversations without messages
 follow, by id. An empty or missing store prints
@@ -80,7 +81,11 @@ watching /home/u/.local/share/callboard/callboard.sqlite: 3 conversations, curso
 
 ## JSON
 
-All four commands take `--json`. The conversation feed includes the store path, the store's message
-cursor and each conversation's members. [JSON output](json.md#callboard-admin-conversations---json)
-describes the objects. `watch --json` prints one object per line, as described in
-[JSON output](json.md#callboard-admin-watch---json).
+The JSON includes the store path, message cursor, conversation members, known federation
+deliveries and group submission status. `watch --json` prints one object per line, including
+delivery updates. See the [JSON reference](json.md#callboard-admin-conversations---json).
+
+After a reconnect, clients can use `admin message-status <conversation-id> <message-id> ... --json`
+to refresh delivery and reply information for messages they already loaded. Use
+`admin history <conversation-id> --messages-only --json` to page through messages when the client
+already has the conversation summary. Both commands preserve the observer's read-only view.

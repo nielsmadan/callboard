@@ -1,4 +1,3 @@
-import re
 import sqlite3
 from collections import defaultdict
 from collections.abc import Callable, Mapping, Sequence
@@ -19,21 +18,30 @@ from callboard.bellhop_client import (
 from callboard.codes import USAGE_EXIT
 from callboard.errors import CallboardError
 from callboard.models import BellhopSession, LiveSession, Participant
+from callboard.refs import NAME, NAME_LIMIT, is_target_name
 from callboard.store import participant, participants_with_route
 
-HANDLE_LIMIT = 64
-HANDLE = re.compile(rf"[a-z0-9][a-z0-9_-]{{0,{HANDLE_LIMIT - 1}}}")
 JOIN_HINT = "run: callboard join <handle>"
 
 
 def validate_handle(handle: str, source: str = "handle") -> str:
-    if HANDLE.fullmatch(handle) is None:
+    if NAME.fullmatch(handle) is None:
         raise CallboardError(
-            f"{source} '{handle}' is not a valid handle; use up to {HANDLE_LIMIT} lowercase"
+            f"{source} '{handle}' is not a valid handle; use up to {NAME_LIMIT} lowercase"
             " letters, digits, '_' and '-', starting with a letter or digit",
             code="usage",
         )
     return handle
+
+
+def validate_target(handle: str, source: str = "handle") -> str:
+    if is_target_name(handle):
+        return handle
+    if "/" not in handle:
+        return validate_handle(handle, source)
+    raise CallboardError(
+        f"{source} '{handle}' is not a valid target; use handle or machine/handle", code="usage"
+    )
 
 
 def _bellhop(name: str, caller: Caller) -> dict[str, object]:

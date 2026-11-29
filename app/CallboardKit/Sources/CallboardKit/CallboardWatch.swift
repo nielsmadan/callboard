@@ -29,7 +29,9 @@ public struct CallboardWatch: EventSource {
             continuation: continuation
         )
         continuation.onTermination = { termination in
-            if case .cancelled = termination { session.cancel() } else { session.stop() }
+            Task {
+                if case .cancelled = termination { session.cancel() } else { session.stop() }
+            }
         }
         session.start()
         return stream
@@ -47,6 +49,8 @@ private struct WireEvent: Decodable {
             event = try .snapshot(Snapshot(from: decoder))
         case "messages":
             event = try .messages(MessageBatch(from: decoder))
+        case "message_status":
+            event = try .messageStatus(MessageStatusBatch(from: decoder))
         default:
             event = nil
         }

@@ -114,13 +114,12 @@ $ callboard group send release "@utu can you tag 0.2 once CI is green? nanna, fy
 sent cb_3e12ecfa07cf to group:release (mentions @utu)
 ```
 
-- The creator is always a member. `group add <name> <handle>` and `group remove <name> <handle>`
-  change members; only members can do that, and only members can send or read. A group name is
-  up to 64 lowercase letters, digits, `_` and `-`.
-- When the last member leaves, the group and its messages are deleted and its name can be used
-  again.
-- A group created with `--open` can be joined by anyone who has joined callboard; `--members` is
-  then optional. Every other group is closed: only a member can add someone.
+- The creator is always a member. Members can send messages and change membership with
+  `group add <name> <handle>` and `group remove <name> <handle>`. A group name is up to 64
+  lowercase letters, digits, `_` and `-`.
+- When the last member leaves a local group, callboard deletes its messages and frees its name.
+- A group created with `--open` can be joined by anyone on the same machine who has joined
+  callboard. The `--members` flag is then optional.
 
 ```
 $ callboard group create bellhop --open --project bellhop
@@ -152,6 +151,35 @@ group:release  1 unread, 1 mention
 $ callboard read group:release --peek
 cb_3e12ecfa07cf  2026-11-13T23:39:29Z  enki: @utu can you tag 0.2 once CI is green? nanna, fyi
 ```
+
+### Groups across machines
+
+Create a group with a paired participant such as `studio/nanna`, or add that participant to an
+existing group. The machine that created the group is its home and handles membership changes,
+message ordering, and delivery to the other machines.
+
+- Use the bare group name at its home. Elsewhere use `group send laptop/release` or
+  `history group:laptop/release`. Bare mentions refer to the author's machine. Use
+  `@studio/nanna` to mention a participant on another machine. History preserves the message as
+  written on every machine.
+- Use `--remote-open` on create to let participants on paired machines request to join
+  without an invitation. If your machine has never seen the group, callboard contacts the home
+  to identify it. The home applies remote joins and membership changes during federation sync.
+  Use `--json` to get a queued change's request ID. If the home refuses it, the sync
+  result or worker log identifies the request and gives the reason.
+- A shared group can have up to 64 active members. A larger local group can share once its
+  membership fits that limit.
+- Posts to a remote group are queued on your machine. `history` and `receipts` show whether the
+  home has accepted or rejected your post. Run `callboard federation sync` to exchange queued
+  work with a paired machine.
+- You receive messages posted after you join. After leaving you keep the messages already
+  delivered to you. If you rejoin, your history skips messages posted during your absence.
+  Leaving cancels queued deliveries to you. A delivery that was already attempted can still be
+  confirmed by the receiving machine.
+- A federated group's name becomes available when its last member leaves. Previously delivered
+  messages belong to the previous group.
+- Attachments are available in local groups. Remote notifications identify the sender and the
+  message to read.
 
 ## Receipts
 

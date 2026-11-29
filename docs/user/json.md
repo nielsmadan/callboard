@@ -1,7 +1,8 @@
 # JSON output
 
-Every command takes `--json` and then prints exactly one JSON object on stdout and nothing else.
-The one exception is `admin watch`, which prints one object per line until it stops.
+Commands with `--json` print exactly one JSON object on stdout. The streaming
+`admin watch` command prints one object per line. Under `federation`, use `sync --json`
+for directory refresh and outbox results. The worker reports through service logs.
 Diagnostics go to stderr, prefixed `callboard: `. The contract below is `schema_version` 1.
 
 ## Envelope
@@ -12,7 +13,8 @@ Success:
 {"schema_version": 1, "status": "ok", "warnings": [], "...": "command fields"}
 ```
 
-`warnings` holds non-fatal problems as strings. The same text also goes to stderr.
+`warnings` holds non-fatal problems as strings. Text mode prints warnings to stderr.
+Some commands also print them there in JSON mode.
 
 Failure:
 
@@ -36,7 +38,7 @@ in this envelope too, whenever `--json` appears on the command line.
 | Exit | Meaning | `error.code` values |
 |---|---|---|
 | 0 | ok | — |
-| 1 | failure | `attachment_missing`, `bellhop_failed`, `doctor_failed`, `group_closed`, `group_exists`, `handle_taken`, `internal_error`, `invalid_environment`, `no_active_recipients`, `schema_too_new`, `screening_input_too_large`, `screening_rejected`, `screening_unavailable`, `store_unavailable` |
+| 1 | failure | `attachment_missing`, `bellhop_failed`, `doctor_failed`, `federation_failed`, `group_closed`, `group_exists`, `group_limit`, `handle_taken`, `internal_error`, `invalid_environment`, `no_active_recipients`, `outbox_capacity`, `schema_too_new`, `screening_input_too_large`, `screening_rejected`, `screening_unavailable`, `store_unavailable` |
 | 2 | usage | `invalid_config`, `usage` |
 | 3 | not found or ambiguous | `attachment_not_found`, `conversation_not_found`, `identity_ambiguous`, `identity_not_found`, `message_not_found`, `not_a_member`, `not_in_session`, `session_ambiguous`, `session_field_missing`, `session_not_found`, `unknown_handle` |
 | 4 | no usable route | — (callboard rings with `--or-hold`, so bellhop's exit 4 becomes a warning) |
@@ -52,7 +54,8 @@ in this envelope too, whenever `--json` appears on the command line.
   `run: callboard join <handle>`.
 - `identity_ambiguous`: more than one handle is routed to the caller's session, or bellhop places
   the caller in more than one live session; pass `--as`.
-- `unknown_handle`: `--as`, `$CALLBOARD_AS`, a recipient or a group member names no active participant.
+- `unknown_handle`: `--as`, `$CALLBOARD_AS`, a recipient or a group member names no active participant,
+  or `federation sync` or `federation authorized-key` names an unconfigured peer.
 - `no_active_recipients`: a mail reply has zero other active thread members.
 - `session_not_found`: a command required one live session and the filters matched none.
 - `session_ambiguous`: a command required one live session and the filters matched multiple.
@@ -66,6 +69,9 @@ in this envelope too, whenever `--json` appears on the command line.
   does not know (the message names it).
 - `group_closed`: `group join` named a group that was not created with `--open`; a member has to
   run `group add`.
+- `group_limit` means the operation would exceed the active-member limit for a shared group.
+- `outbox_capacity` means the store's outgoing queue is full. Sync peers to clear space before
+  retrying the command.
 - `handle_taken`: `join --human` named an agent's handle whose route still resolves in bellhop
   (a live session or a configured agent; also when bellhop cannot say), or `join` from an agent
   session named a human's handle.
@@ -109,6 +115,11 @@ A message:
 copy, which `attachment get` also prints. `conversation_id` is `dm:<a>:<b>` (handles sorted), `group:<name>` or `mail:<id>`.
 Flagged messages include `flagged: true`.
 
+Remote handles can be qualified as `machine/handle`, and remote groups use
+`group:machine/name`. A shared group message can carry `group_position`, its integer position
+assigned by the home. A remote group post can also carry the home's acknowledgement in
+`submission`.
+
 A conversation, as listed by `inbox`:
 
 ```json
@@ -127,8 +138,91 @@ the id itself.
 
 `you` is the caller's handle, or `null` when the caller cannot be resolved. `you_from` says how it
 was found: `"--as"`, `"CALLBOARD_AS"` or `"session"` (`bellhop whoami`), or `null` with `you`. In that case,
-ambiguity, an hls outage or a bellhop failure is reported in `warnings`. `participants` lists active
+ambiguity, an hls outage or a bellhop failure is reported in `warnings`. `participants` lists active local
 participants sorted by handle.
+
+With federation configured, `peers` lists the directory cache for each configured peer.
+`name` is the machine name and `last_refresh` is the most recent successful refresh, or
+`null` before the first one. Each remote participant has a qualified `handle` and a `kind`.
+
+```json
+{"schema_version": 1, "status": "ok", "warnings": [], "you": "sam", "you_from": "--as",
+ "participants": [{"handle": "sam", "kind": "agent", "route": "laptop-route",
+                   "created_at": "2026-11-14T09:00:00Z"}],
+ "peers": [
+   {"name": "shed", "last_refresh": "2026-11-14T09:00:00Z",
+    "participants": [{"handle": "shed/sam", "kind": "agent"}]},
+   {"name": "studio", "last_refresh": "2026-11-14T09:00:00Z",
+    "participants": [{"handle": "studio/sam", "kind": "agent"}]}
+ ]}
+```
+
+## `callboard federation sync [PEER] --json`
+
+Sync first processes pending remote notifications on this machine, then refreshes directories and
+drains outgoing work for the selected peer or all configured peers. `peers` has one result per
+selected peer. Each result's `peer` names the machine and `status` describes the directory
+refresh. A `refreshed` result has `last_refresh` and the number of cached `participants`.
+A `failed` result has an `error` with `kind`, `code` and `message`.
+`kind` is one of `dial`, `ssh`, `timeout`, `protocol`, `rejected` or `temporary`.
+
+When there is outbox activity or work remains, the peer result also has `outbox` counts.
+`completed` is the number of acknowledgements settled, `failed` counts work that settled
+with a failure, and `queued` is the number of remaining work items. A batch that stops on
+an exchange error can also have `outbox.error`, with `kind`, `code` and `message`.
+When the home permanently refuses queued membership changes, `outbox.membership_rejections`
+lists the refused requests from this batch. Each entry has the request `id`, the `action`
+(`join`, `add` or `remove`), the qualified `group` and `target`, and the refusal code in
+`error`. Check worker logs for rejections handled by the worker.
+
+`notifications` counts pending remote notices that Bellhop accepted or refused, and is
+present if that count is positive or notice attempts produced warnings. A queued item can
+remain after a successful sync because each batch is bounded or an item is waiting for a
+dependency or receiver capacity.
+
+```json
+{"schema_version": 1, "status": "ok", "warnings": [],
+ "peers": [{"peer": "laptop", "status": "refreshed", "last_refresh": "2026-11-14T09:00:00Z",
+            "participants": 1}],
+ "notifications": 1}
+```
+
+A directory failure, permanently failed outbox work, or an outbox exchange error can
+produce the `federation_failed` envelope and exit 1. The envelope still carries `peers`,
+`warnings` and any `notifications` count. Inspect each peer's directory and outbox results
+before deciding what needs to be retried. For example, the outbox to studio drained even
+though the refresh of shed failed.
+
+```json
+{"schema_version": 1, "status": "error", "exit_code": 1,
+ "error": {"code": "federation_failed", "message": "could not complete federation sync"},
+ "peers": [
+   {"peer": "shed", "status": "failed",
+    "error": {"kind": "dial", "code": "dial", "message": "host offline"}},
+   {"peer": "studio", "status": "refreshed", "last_refresh": "2026-11-14T09:00:00Z",
+    "participants": 1, "outbox": {"completed": 1, "failed": 0, "queued": 0}}
+ ], "warnings": []}
+```
+
+An invalid peer name is `usage` (exit 2). A valid peer name missing from an existing
+federation configuration is `unknown_handle` (exit 3).
+
+Here the directory refresh succeeded and the home refused a queued edit.
+
+```json
+{"schema_version": 1, "status": "error", "exit_code": 1,
+ "error": {"code": "federation_failed", "message": "could not complete federation sync"},
+ "peers": [
+   {"peer": "laptop", "status": "refreshed", "last_refresh": "2026-11-14T09:00:00Z",
+    "participants": 1, "outbox": {
+      "completed": 0, "failed": 1, "queued": 0,
+      "membership_rejections": [
+        {"id": "9c026dc0f2d3464eb6c0c4288fb63846", "action": "add", "group": "group:laptop/ops",
+         "target": "laptop/ghost", "error": "unknown_handle"}
+      ]
+    }}
+ ], "warnings": []}
+```
 
 ## `callboard sessions --json`
 
@@ -206,6 +300,15 @@ with `conversation_not_found` (exit 3). `add` says whether the handle was added
 (`false` when it was already a member). `remove` says whether the group was deleted because its
 last member left.
 
+An edit queued for a remote group's home returns `conversation`, `handle`,
+`queued: true`, and an `id` for the request. Use the ID to match any later refusal in
+the sync result or worker log.
+
+```json
+{"schema_version": 1, "status": "ok", "warnings": [], "conversation": "group:laptop/ops",
+ "handle": "laptop/ghost", "queued": true, "id": "9c026dc0f2d3464eb6c0c4288fb63846"}
+```
+
 ## `callboard attachment get <attachment-id> --json`
 
 ```json
@@ -262,7 +365,7 @@ With `--prune`, the object also has
 `"pruned": null` when the store check is not `ok` and nothing was pruned. With `--reping`, it has
 `"repinged": 2`, the number of receipts bellhop accepted or refused when rung again. Retries use
 pending receipts with a ping level, an active recipient with a route, and no `bellhop_id`.
-The value is `null` when the store check prevents a retry. Ringing problems go to `warnings`.
+Eligible remote notices also count. The value is `null` when the store check prevents a retry. Ringing problems go to `warnings`.
 An explicit `--reping` upgrades a supported older store before retrying its receipts.
 
 Each check's `status` is `ok`, `warn` or `fail`. A `config` file that cannot be read or has an
@@ -305,6 +408,20 @@ provider supplies no usage data. Otherwise it has `prompt_tokens`, `completion_t
 warning. Its pings carry the warning and message ID, so bellhop confirmation leaves it unread.
 Rejection and checker errors return `attempt_id`, which matches the audit event.
 
+A remote DM has a receipt whose `delivery` tracks the destination store's acknowledgement.
+A submitted post to a remote group initially has empty `receipts` and a `submission` that
+tracks the group home's acknowledgement. Both objects have a `state` of `queued`,
+`received` or `failed`, and an `error` string or `null`. The local send envelope can be
+`ok` while the remote delivery or submission is still queued.
+
+```json
+{"schema_version": 1, "status": "ok", "warnings": [], "message": {
+  "id": "cb_000000000004", "conversation": "group:laptop/ops", "sender": "sam",
+  "created_at": "2026-11-14T09:00:00Z", "parent_id": null, "attachments": [],
+  "receipts": [], "submission": {"state": "queued", "error": null}
+}}
+```
+
 Ringing never fails the command. Problems with a recipient's ping add strings to `warnings`
 (also printed to stderr), such as `"ping nanna for cb_000000000001: bellhop not found on PATH"`.
 Text from bellhop in them (error messages, details, warnings) shows control characters escaped
@@ -316,12 +433,13 @@ settles it`: the re-ring uses the same `--key`, and bellhop answers with the mes
 holds. A bellhop `usage` answer means callboard and bellhop do not match, so the receipt stays
 `pending` and the warning says so. A receipt becomes `failed` when bellhop refused the ping
 (`target_not_found`, `target_ambiguous` or `no_route`), rejected the push, or answered
-`launch_failed`. A receipt's `ping_state` never moves backwards: once `confirmed` or `read`, a
-late refusal or an older status does not change it. Other bellhop errors, such as `invalid_config` or
-`store_error`, leave it `pending` for `doctor --reping`. When bellhop had already stored the ping
-before failing (`interrupted`, `internal_error`), the receipt gets its `bellhop_id` and state and
-is refreshed rather than rung again; a stored ping bellhop reports `failed` (for example
-`expired`) is `failed` with a warning. A direct or group ping bellhop returns with urgency `hold`,
+`launch_failed`. When overlapping sends return a stored message and a refusal, the receipt keeps
+the stored message. For that `bellhop_id`, the receipt's `ping_state` only advances. Other bellhop
+errors, such as `invalid_config` or `store_error`, leave it `pending` for `doctor --reping`.
+When bellhop had already stored the ping before failing (`interrupted`, `internal_error`), the
+receipt gets its `bellhop_id` and state and can be refreshed. A stored ping reported as `failed`,
+such as an expired ping, keeps that state and adds a warning. A direct or group ping bellhop
+returns with urgency `hold`,
 because the target had no usable route, adds a warning ending in
 `held by bellhop; no usable route for idle`; a `--now` ping bellhop delivered as `idle` is not held
 and adds nothing. Warnings bellhop itself attached to a send, such as
@@ -379,9 +497,10 @@ message id selects that message's conversation.
 
 ## `callboard receipts <message-id> --json`
 
-Before answering, `receipts` and `inbox` refresh receipts that are `pending`, `sending` or `sent`,
-not `hold`, have a `bellhop_id` and belong to a message younger than 15 minutes, with one
-`bellhop status <id>... --json` call. A failed refresh is a warning.
+Before answering, `receipts` and `inbox` refresh recent receipts that are `pending`, `sending` or
+`sent`, have a `bellhop_id` and use `idle` or `now`. They use one `bellhop status <id>... --json`
+call. The 15-minute window starts when the message was created for local pings and when the
+receiver submitted the notice to Bellhop for federated messages. A failed refresh is a warning.
 
 ```json
 {"schema_version": 1, "status": "ok", "warnings": [], "message": message, "receipts": [
@@ -408,10 +527,27 @@ order they were stored. Each event has `attempt_id`, `message_id`, `conversation
 `reject`, or `error`. The `message_id` is the attempt ID for a flag and `null` for a blocked send.
 `model`, `score`, and `category` are `null` for checker errors, which carry a stable `error_code`.
 
+For a federated message, a receipt can also have `delivery`. A `received` delivery means
+the destination has stored the message. `read_at` is set separately when the recipient
+reads it and their acknowledgement reaches this store. The receipt's Bellhop fields concern
+notifications submitted on this machine. For remote group posts, the shared `message`
+object also carries `submission` when available.
+
+```json
+{"schema_version": 1, "status": "ok", "warnings": [], "message": {
+  "id": "cb_000000000001", "conversation_id": "dm:sam:studio/sam", "sender": "sam",
+  "body": "ready when you are", "parent_id": null, "created_at": "2026-11-14T09:00:00Z",
+  "attachments": []
+ }, "receipts": [
+  {"recipient": "studio/sam", "ping": "none", "ping_state": null, "bellhop_id": null,
+   "inline": false, "read_at": null, "delivery": {"state": "received", "error": null}}
+ ]}
+```
+
 ## `callboard admin conversations --json`
 
-The [admin commands](admin.md) read every conversation, whoever its members are, and mark nothing
-read.
+The [admin commands](admin.md) read conversations on this machine and mark nothing read.
+Shared group history is scoped to messages admitted to local participants.
 
 ```json
 {"schema_version": 1, "status": "ok", "warnings": [],
@@ -442,6 +578,9 @@ has `last.flagged: true` and a warning as its preview. Flagged mail subjects use
 `subject_flagged` and `subject` fields as the inbox. Conversations are ordered by their latest
 message, newest first, then those without messages by id.
 
+On current stores, `status_cursor` is the latest delivery revision. The `last` preview can include
+the message's current `submission`, `deliveries` and `status_revision`.
+
 ## `callboard admin history <conversation-id> --json`
 
 ```json
@@ -466,10 +605,41 @@ object plus `seq` and `body_truncated`. A page stops early once its bodies, cut 
 and has `body_truncated` true. `more` is true when older messages exist before `messages[0]`.
 An unknown conversation id, or a missing store, is `conversation_not_found` (exit 3).
 
+Federated messages can carry `deliveries`, a list of objects with `recipient` and `delivery`
+fields. Each `delivery` has a `state` of `queued`, `received` or `failed` and a nullable `error`.
+Observer responses include up to 64 destination details per message, ordered by recipient.
+A message, preview or status update has `deliveries_truncated: true` whenever the response
+limits exclude some of that message's destinations. A snapshot has a total limit of 32,000
+destination details.
+The error `membership_ended_unconfirmed` indicates that an already dispatched copy may have
+reached a member at the cutoff. A post to a remote group can have `submission` with the same
+shape to report the group home's acknowledgement. `status_revision`, when present, orders
+changes to these fields and the message's visible reply link. Page through history by passing the
+message's `seq` to `--before`.
+
+With `--messages-only`, the success envelope contains `store`, `messages` and `more`. Use the
+same `--limit` and `--before` arguments to page back.
+
+## `callboard admin message-status <conversation-id> <message-id> ... --json`
+
+Request the current status of up to 200 messages by full ID from the same visible conversation.
+`updates` has one entry per distinct matching visible ID with observer state, in `seq` order
+and in the same shape as the updates from `admin watch`. A store without observer status
+revisions returns an empty `updates` array. An unknown or invisible conversation id, or a
+missing store, returns `conversation_not_found` (exit 3).
+
+```json
+{"schema_version": 1, "status": "ok", "warnings": [], "updates": [
+  {"id": "cb_000000000001", "conversation_id": "dm:sam:studio/sam", "seq": 1,
+   "parent_id": null, "group_position": null, "submission": null, "status_revision": 2,
+   "deliveries": [{"recipient": "studio/sam", "delivery": {"state": "received", "error": null}}]}
+ ]}
+```
+
 ## `callboard admin watch --json`
 
 `admin watch --json` prints one object per line and flushes each line. The first line is a
-`snapshot`; `messages` lines follow as messages arrive:
+`snapshot`, followed by `messages` as messages arrive and `message_status` as their delivery changes.
 
 ```json
 {"schema_version": 1, "status": "ok", "warnings": [], "event": "snapshot",
@@ -497,6 +667,8 @@ An unknown conversation id, or a missing store, is `conversation_not_found` (exi
 (Each object is shown wrapped here; the stream puts each on one line.)
 
 - A `snapshot` has the fields of `admin conversations` and replaces everything known before it.
+  Its `store_identity` identifies the open file across watch reconnects and changes when the
+  file is replaced at the same path. It is null when there is no readable store.
   A missing store, or one with no schema yet, is a snapshot with `cursor` 0 and no
   conversations. A fresh snapshot follows whenever a conversation is created or dropped, its
   members change, or the store file appears, disappears or is replaced. It covers the messages
@@ -506,6 +678,11 @@ An unknown conversation id, or a missing store, is `conversation_not_found` (exi
   message object of `admin history`. `cursor` is the `seq` of
   the last one. `conversations` holds the summaries of the conversations those messages belong
   to, as they stand after the last one, newest first.
+- A `message_status` line has the existing message `cursor`, a separate `status_cursor` and up to
+  200 `updates`. Each update names the existing message `id`, `conversation_id` and `seq` and
+  gives its current `parent_id`, `group_position`, `submission`, and when present
+  `deliveries`, `deliveries_truncated` and `status_revision`. Apply the update to that message.
+  After reconnecting, fetch current state for already-loaded messages with `admin message-status`.
 - The stream ends with exit 0 when standard input closes. A store that stays busy (locked) for
   30 seconds ends it with a `store_unavailable` error object and exit 1; a store written by a
   newer callboard ends it with `schema_too_new` and exit 1. Ctrl-C prints the `interrupted`

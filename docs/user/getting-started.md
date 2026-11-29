@@ -165,6 +165,7 @@ carry a warning. `callboard read <message-id>` opens the original text and marks
 `callboard admin audit` lists flags, rejections and checker errors.
 [Screening setup and thresholds](security.md) · [Audit records](admin.md#reviewing-screening-events)
 
+To configure `[federation]` and its peers, see [Federation setup](federation.md).
 Unknown configuration keys produce `invalid_config`.
 
 Next: [chat](chat.md), [mail](mail.md), and the [JSON output](json.md).
