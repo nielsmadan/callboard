@@ -5,7 +5,9 @@ from collections.abc import Mapping
 from callboard.bellhop_client import (
     Caller,
     call,
+    parse_agent_inventory,
     parse_agents,
+    parse_session_inventory,
     parse_sessions,
     parse_whoami,
     require_ok,
@@ -39,6 +41,21 @@ def whoami(caller: Caller) -> BellhopSession:
 
 def live_routes(caller: Caller) -> frozenset[str]:
     return parse_sessions(_bellhop("sessions", caller)) | parse_agents(_bellhop("agents", caller))
+
+
+def verified_routes(caller: Caller) -> frozenset[str]:
+    sessions = parse_session_inventory(_bellhop("sessions", caller))
+    session_ids = {session.session_id for session in sessions}
+    protected, bindings = parse_agent_inventory(_bellhop("agents", caller))
+    if set(bindings.values()) - session_ids:
+        sessions.extend(parse_session_inventory(_bellhop("sessions", caller)))
+        session_ids.update(session.session_id for session in sessions)
+    aliases = frozenset(name for name, session_id in bindings.items() if session_id in session_ids)
+    return (
+        protected
+        | aliases
+        | frozenset(route for session in sessions for route in session_routes(session))
+    )
 
 
 def route_of(session: BellhopSession) -> str:

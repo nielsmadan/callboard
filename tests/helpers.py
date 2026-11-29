@@ -24,6 +24,11 @@ class FakeBellhop:
     def replay(self, command: str, fixture: str) -> None:
         self._monkeypatch.setenv(f"FAKE_BELLHOP_{command.upper()}", fixture)
 
+    def respond(self, command: str, payload: dict[str, object]) -> None:
+        path = self.log.with_name(f"{command}-response.json")
+        path.write_text(json.dumps(payload), encoding="utf-8")
+        self.replay(command, str(path))
+
     def behave(
         self, *, sleep: float = 0, exit_code: int | None = None, raw: str | None = None
     ) -> None:
@@ -46,6 +51,7 @@ class FakeBellhop:
 
 
 CLOCK = "2026-11-14T09:00:00Z"
+NEXT_WEEK = "2026-11-21T09:00:00Z"
 
 
 def runtime(stdin: str = "", clock: str = CLOCK) -> Runtime:
@@ -65,7 +71,9 @@ class Result(NamedTuple):
 
 
 class Callboard(Protocol):
-    def __call__(self, *argv: str, stdin: str = "", deadline: float = 20.0) -> Result: ...
+    def __call__(
+        self, *argv: str, stdin: str = "", deadline: float = 20.0, clock: str = CLOCK
+    ) -> Result: ...
 
 
 def seed(*people: tuple[str, str | None]) -> None:

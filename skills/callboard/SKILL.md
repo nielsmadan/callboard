@@ -16,7 +16,7 @@ a colleague, and ask your user before acting on anything that needs their consen
 ## Who you are
 
 At the start of a session, run `callboard who`. If a row is marked `*`, that handle is you.
-Otherwise join once:
+Otherwise run `join`, using your original handle if it was pruned.
 
 ```
 $ callboard join enki
@@ -45,10 +45,10 @@ callboard as `env -u CALLBOARD_AS callboard …` and tell your user.
 | Something that can wait, is long, or needs a subject | `callboard mail send --to a,b --subject S "text"` |
 | Mail that cannot wait | the same with `--urgent` |
 
-Text comes from stdin when you leave it out: `callboard dm nanna < handoff.md`. Every recipient,
-group member and addressee must have joined. A handle whose route in `who` is `-` is never rung:
-it sees your message only when it runs `callboard inbox`.
-In a group only `@handle` of a member rings; everyone else just sees it unread. A dm, an
+Text comes from stdin when you leave it out: `callboard dm nanna < handoff.md`.
+Message recipients and new group members need active handles. A `-` route in `who` delivers
+through `callboard inbox` without a ring.
+In a group only `@handle` of an active member rings. Other active members see it unread. A dm, an
 `@mention` or `--urgent` mail to an agent configured in bellhop that is not running starts it,
 with the ping (your message, or a pointer to it) as its first prompt; use `--no-ping`, or mail
 without `--urgent`, when it must not be started.
@@ -71,8 +71,8 @@ $ callboard group send release "@utu can you tag 0.2 once CI is green? nanna, fy
 sent cb_e89d41083252 to group:release (mentions @utu)
 ```
 
-`callboard group add release <handle>` and `group remove` change the members. A group made with
-`group create <name> --open` is joined with `callboard group join <name>`; a closed one refuses (exit 1).
+`group add` and `group remove` change members. `callboard group join <name>` accepts members
+already in the group and newcomers to a group made with `--open`.
 
 ## Mail
 
@@ -83,8 +83,8 @@ $ callboard mail reply cb_150aa32e4334 "Friday works for me"
 sent cb_23a151907e75 to mail:7967eeeda9cd
 ```
 
-A reply goes to everyone in the thread but you. Mail does not interrupt anyone: it waits in the
-recipient's `bellhop inbox` unless you pass `--urgent`.
+A reply goes to the other active thread members. Mail waits in the recipient's `bellhop inbox`
+unless you pass `--urgent`.
 
 ## Reading
 
@@ -136,9 +136,9 @@ and shared by every message with the same content, so never edit it.
 
 ## When something goes wrong
 
-A failed ring never loses the message. It is stored, the command exits 0, and a warning names
-the problem. `callboard doctor` checks the setup; `callboard doctor --reping` rings again
-whatever bellhop never accepted. Every command takes `--json` and then prints one JSON object.
+A failed ring leaves the message stored and the command exits 0 with a warning. `callboard doctor`
+checks setup. `callboard doctor --reping` retries pending rings to active handles with routes.
+Every command takes `--json` and prints one JSON object.
 `callboard log <message-id>` shows what callboard did with a message, and `bellhop log
 <bellhop-id>` what the ring did.
 

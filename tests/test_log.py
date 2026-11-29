@@ -77,10 +77,10 @@ def test_failures_are_failed_commands_and_rings_with_warnings(tmp_path: Path) ->
 def traced(capsys: pytest.CaptureFixture[str]) -> Callboard:
     counter = itertools.count(1)
 
-    def call(*argv: str, stdin: str = "", deadline: float = 20.0) -> Result:
+    def call(*argv: str, stdin: str = "", deadline: float = 20.0, clock: str = CLOCK) -> Result:
         runtime = Runtime(
             os.environ,
-            lambda: CLOCK,
+            lambda: clock,
             lambda: f"{next(counter):012x}",
             lambda: stdin,
             deadline,
@@ -96,6 +96,12 @@ def traced(capsys: pytest.CaptureFixture[str]) -> Callboard:
 def events(traced: Callboard, *words: str) -> list[dict[str, Any]]:
     found: list[dict[str, Any]] = traced("log", "-n", "100", "--json", *words).json()["events"]
     return found
+
+
+def test_prune_preview_does_not_write_a_trace(traced: Callboard) -> None:
+    result = traced("prune", "--dry-run")
+    assert result == (0, "would prune 0 participants\n", "")
+    assert events(traced, "command") == []
 
 
 def test_a_command_leaves_its_arguments_and_its_result(traced: Callboard) -> None:

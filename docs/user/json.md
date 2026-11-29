@@ -35,7 +35,7 @@ in this envelope too, whenever `--json` appears on the command line.
 | Exit | Meaning | `error.code` values |
 |---|---|---|
 | 0 | ok | — |
-| 1 | failure | `attachment_missing`, `bellhop_failed`, `doctor_failed`, `group_closed`, `group_exists`, `handle_taken`, `internal_error`, `invalid_environment`, `schema_too_new`, `store_unavailable` |
+| 1 | failure | `attachment_missing`, `bellhop_failed`, `doctor_failed`, `group_closed`, `group_exists`, `handle_taken`, `internal_error`, `invalid_environment`, `no_active_recipients`, `schema_too_new`, `store_unavailable` |
 | 2 | usage | `invalid_config`, `usage` |
 | 3 | not found or ambiguous | `attachment_not_found`, `conversation_not_found`, `identity_ambiguous`, `identity_not_found`, `message_not_found`, `not_a_member`, `not_in_session`, `unknown_handle` |
 | 4 | no usable route | — (callboard rings with `--or-hold`, so bellhop's exit 4 becomes a warning) |
@@ -44,13 +44,15 @@ in this envelope too, whenever `--json` appears on the command line.
 
 - `bellhop_failed`: bellhop is missing from `PATH`, timed out, printed no `schema_version` 1
   JSON, or reported an error that is neither "not in a session" nor "hls unavailable".
+  `prune` also uses this code for an incomplete route inventory.
 - `not_in_session`: `bellhop whoami` found no session for the caller (`join` fails
   with it).
 - `identity_not_found`: the caller's session has not joined. The message ends with
   `run: callboard join <handle>`.
 - `identity_ambiguous`: more than one handle is routed to the caller's session, or bellhop places
   the caller in more than one live session; pass `--as`.
-- `unknown_handle`: `--as`, `$CALLBOARD_AS`, a recipient or a group member names no participant.
+- `unknown_handle`: `--as`, `$CALLBOARD_AS`, a recipient or a group member names no active participant.
+- `no_active_recipients`: a mail reply has zero other active thread members.
 - `store_unavailable`: the store cannot be created, opened, written or migrated.
 - `schema_too_new`: the store was written by a newer callboard.
 - `internal_error`: an unexpected failure; the message names the Python exception. Please report
@@ -115,8 +117,8 @@ the id itself.
 
 `you` is the caller's handle, or `null` when the caller cannot be resolved. `you_from` says how it
 was found: `"--as"`, `"CALLBOARD_AS"` or `"session"` (`bellhop whoami`), or `null` with `you`. In that case,
-ambiguity, an hls outage or a bellhop failure is reported in `warnings`. Participants are sorted
-by handle.
+ambiguity, an hls outage or a bellhop failure is reported in `warnings`. `participants` lists active
+participants sorted by handle.
 
 ## `callboard join <handle> --json`
 
@@ -128,6 +130,17 @@ by handle.
 `participant` is the handle as joined. `previous` is the same handle as it was before, or `null`
 for a new one. `displaced` lists other handles this session held, which lose their route.
 `warnings` repeats what the text mode prints on stderr about them.
+
+## `callboard prune --dry-run --json`
+
+```json
+{"schema_version": 1, "status": "ok", "warnings": [], "dry_run": true, "cutoff": "2026-11-22T10:07:43Z", "participants": [{"handle": "displaced", "last_active_at": "2026-11-20T10:07:42Z"}, {"handle": "old-reviewer", "last_active_at": "2026-11-20T10:07:42Z"}]}
+```
+
+`cutoff` is seven days before the command's start, in UTC and inclusive. With `--dry-run`,
+`participants` lists eligible handles. An apply run sets `dry_run` to `false` and lists the
+handles it deactivated. Both lists are sorted by handle. An incomplete route inventory gives
+`bellhop_failed` before the sweep is applied.
 
 ## `callboard group create|join|add|remove … --json`
 
@@ -187,7 +200,7 @@ The fields are for people and may grow. `log` itself is not recorded.
   "schema_version": 1, "status": "ok", "warnings": [],
   "checks": [
     {"name": "data_dir", "status": "ok", "detail": "/home/u/.local/share/callboard"},
-    {"name": "store", "status": "ok", "detail": "schema version 3, 3 participants"},
+    {"name": "store", "status": "ok", "detail": "schema version 4, 3 participants"},
     {"name": "bellhop", "status": "ok", "detail": "/usr/local/bin/bellhop"},
     {"name": "routes", "status": "warn", "detail": "1 of 2 routes no longer resolve"},
     {"name": "config", "status": "ok", "detail": "/home/u/.config/callboard/config.toml"}
@@ -199,8 +212,9 @@ The fields are for people and may grow. `log` itself is not recorded.
 With `--prune`, the object also has
 `"pruned": {"blobs": 1, "blob_bytes": 2304, "temp_files": 0, "wal_truncated": true}`, or
 `"pruned": null` when the store check is not `ok` and nothing was pruned. With `--reping`, it has
-`"repinged": 2`, the number of receipts bellhop accepted or refused when rung again (out of those
-not `none`, still `pending` and without a `bellhop_id`), or `null` when the store check is not `ok`; ringing problems go to `warnings`.
+`"repinged": 2`, the number of receipts bellhop accepted or refused when rung again. Retries use
+pending receipts with a ping level, an active recipient with a route, and no `bellhop_id`.
+The value is `null` when the store check prevents a retry. Ringing problems go to `warnings`.
 
 Each check's `status` is `ok`, `warn` or `fail`. A `config` file that cannot be read or has an
 invalid value is a failed check; the other checks then run with the defaults. When any check fails, the object is the error

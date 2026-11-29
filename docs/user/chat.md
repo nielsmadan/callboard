@@ -116,10 +116,10 @@ callboard: no conversation group:ghost
 ```
 
 - `group join` exits 0 when you are in the group afterwards (also when you already were), 1 with
-  `group_closed` for a closed group, and 3 with `conversation_not_found` when there is no such
-  group. A group stays open or closed as it was created.
-- Only an `@handle` of a member rings that member. Everyone else gets the message unread, without
-  a ping. `--now` makes the mentions interrupt.
+  `group_closed` for a closed group you have yet to join, and 3 with `conversation_not_found`
+  when there is no such group. A group stays open or closed as it was created.
+- Only an `@handle` of an active member rings that member. Other active members get the message
+  unread, without a ping. `--now` makes the mentions interrupt.
 
 In utu's session:
 
@@ -196,8 +196,8 @@ finds it in the new session's transcript.
 ## When bellhop is missing or fails
 
 The message is still stored and the command exits 0. Each routed recipient that could not be rung
-adds a warning (here nanna is an agent with a route), and `doctor --reping`, run once bellhop is
-back on `PATH`, rings again what was missed:
+adds a warning (here nanna is an agent with a route). Once bellhop is back on `PATH`,
+`doctor --reping` retries pending rings to active handles with routes.
 
 ```
 $ callboard --as enki dm nanna "are you there?"
@@ -205,7 +205,7 @@ callboard: ping nanna for cb_36790a564ee8: bellhop not found on PATH
 sent cb_36790a564ee8 to @nanna
 $ callboard doctor --reping
 ok    data_dir  ~/.local/share/callboard
-ok    store     schema version 3, 2 participants
+ok    store     schema version 4, 2 participants
 ok    bellhop   ~/.local/bin/bellhop
 ok    routes    2 routes resolve
 ok    config    ~/.config/callboard/config.toml absent; using the defaults

@@ -82,7 +82,26 @@ SCHEMA_V3: tuple[str, ...] = (
     "ALTER TABLE conversations ADD COLUMN open INTEGER NOT NULL DEFAULT 0",
 )
 
-MIGRATIONS: tuple[tuple[str, ...], ...] = (SCHEMA_V1, SCHEMA_V2, SCHEMA_V3)
+_LEGACY_ACTIVITY = """WITH activity AS (
+  SELECT p.handle, p.kind, p.route,
+    max(p.created_at, coalesce(sent.last_sent, p.created_at)) AS last_active_at
+  FROM participants p
+  LEFT JOIN (SELECT sender, max(created_at) AS last_sent FROM messages GROUP BY sender) sent
+    ON sent.sender = p.handle
+)"""
+
+_ACTIVITY_BACKFILL = """UPDATE participants SET last_active_at = (
+  SELECT activity.last_active_at FROM activity WHERE activity.handle = participants.handle
+)"""
+
+SCHEMA_V4: tuple[str, ...] = (
+    "ALTER TABLE participants ADD COLUMN last_active_at TEXT",
+    "ALTER TABLE participants ADD COLUMN pruned_at TEXT",
+    f"{_LEGACY_ACTIVITY}\n{_ACTIVITY_BACKFILL}",
+)
+
+MIGRATIONS: tuple[tuple[str, ...], ...] = (SCHEMA_V1, SCHEMA_V2, SCHEMA_V3, SCHEMA_V4)
+PARTICIPANT_ACTIVITY_VERSION = 4
 
 
 class _Executes(Protocol):
@@ -261,21 +280,93 @@ def open_readonly(
 
 
 def _participant(row: sqlite3.Row) -> Participant:
-    return Participant(row["handle"], row["kind"], row["route"], row["created_at"])
+    return Participant(
+        row["handle"], row["kind"], row["route"], row["created_at"], row["pruned_at"]
+    )
 
 
-def participant(conn: sqlite3.Connection, handle: str) -> Participant | None:
-    row = conn.execute("SELECT * FROM participants WHERE handle = ?", (handle,)).fetchone()
+def participant(
+    conn: sqlite3.Connection, handle: str, *, include_pruned: bool = False
+) -> Participant | None:
+    row = conn.execute(
+        "SELECT * FROM participants WHERE handle = ? AND (pruned_at IS NULL OR ?)",
+        (handle, include_pruned),
+    ).fetchone()
     return None if row is None else _participant(row)
 
 
 def participants(conn: sqlite3.Connection) -> list[Participant]:
-    return [_participant(row) for row in conn.execute("SELECT * FROM participants ORDER BY handle")]
-
-
-def participants_with_route(conn: sqlite3.Connection, route: str) -> list[Participant]:
-    rows = conn.execute("SELECT * FROM participants WHERE route = ? ORDER BY handle", (route,))
+    rows = conn.execute("SELECT * FROM participants WHERE pruned_at IS NULL ORDER BY handle")
     return [_participant(row) for row in rows]
+
+
+def participants_with_route(
+    conn: sqlite3.Connection, route: str, *, include_pruned: bool = False
+) -> list[Participant]:
+    rows = conn.execute(
+        "SELECT * FROM participants WHERE route = ? AND (pruned_at IS NULL OR ?) ORDER BY handle",
+        (route, include_pruned),
+    )
+    return [_participant(row) for row in rows]
+
+
+def record_agent_activity(conn: sqlite3.Connection, handle: str, now: str) -> bool:
+    with write(conn):
+        updated = conn.execute(
+            "UPDATE participants SET last_active_at = max(coalesce(last_active_at, created_at), ?)"
+            " WHERE handle = ? AND kind = 'agent' AND pruned_at IS NULL",
+            (now, handle),
+        )
+    return updated.rowcount == 1
+
+
+@dataclass(frozen=True)
+class PruneCandidate:
+    handle: str
+    route: str | None
+    last_active_at: str
+
+
+_PRUNE_CANDIDATES = """SELECT handle, route,
+  coalesce(last_active_at, created_at) AS last_active_at
+FROM participants
+WHERE kind = 'agent' AND pruned_at IS NULL AND coalesce(last_active_at, created_at) <= ?
+ORDER BY handle"""
+
+_LEGACY_CANDIDATE_FILTER = """SELECT handle, route, last_active_at FROM activity
+WHERE kind = 'agent' AND last_active_at <= ? ORDER BY handle"""
+
+_LEGACY_PRUNE_CANDIDATES = f"{_LEGACY_ACTIVITY}\n{_LEGACY_CANDIDATE_FILTER}"
+
+
+def prune_candidates(conn: sqlite3.Connection, cutoff: str) -> list[PruneCandidate]:
+    with read_transaction(conn):
+        query = (
+            _PRUNE_CANDIDATES
+            if schema_version(conn) >= PARTICIPANT_ACTIVITY_VERSION
+            else _LEGACY_PRUNE_CANDIDATES
+        )
+        rows = conn.execute(query, (cutoff,)).fetchall()
+    return [PruneCandidate(row["handle"], row["route"], row["last_active_at"]) for row in rows]
+
+
+def prune_participants(
+    conn: sqlite3.Connection, candidates: Sequence[PruneCandidate], now: str
+) -> list[PruneCandidate]:
+    sql = (
+        "UPDATE participants SET pruned_at = ?"
+        " WHERE handle = ? AND kind = 'agent' AND pruned_at IS NULL AND route IS ?"
+        " AND coalesce(last_active_at, created_at) = ?"
+    )
+    with write(conn):
+        return [
+            candidate
+            for candidate in candidates
+            if conn.execute(
+                sql, (now, candidate.handle, candidate.route, candidate.last_active_at)
+            ).rowcount
+            == 1
+        ]
 
 
 def taken(
@@ -317,7 +408,7 @@ def join_participant(
 ) -> JoinOutcome:
     routes = dict.fromkeys([*([route] if route else []), *session.routes])
     with write(conn):
-        previous = participant(conn, handle)
+        previous = participant(conn, handle, include_pruned=True)
         refusal = taken(handle, kind, previous, session)
         if refusal:
             raise CallboardError(refusal, code="handle_taken")
@@ -325,7 +416,7 @@ def join_participant(
             dict.fromkeys(
                 other.handle
                 for each in routes
-                for other in participants_with_route(conn, each)
+                for other in participants_with_route(conn, each, include_pruned=True)
                 if other.handle != handle
             )
         )
@@ -334,9 +425,11 @@ def join_participant(
             [(other,) for other in displaced],
         )
         conn.execute(
-            "INSERT INTO participants (handle, kind, route, created_at) VALUES (?, ?, ?, ?)"
-            " ON CONFLICT (handle) DO UPDATE SET kind = excluded.kind, route = excluded.route",
-            (handle, kind, route, now),
+            "INSERT INTO participants (handle, kind, route, created_at, last_active_at)"
+            " VALUES (?, ?, ?, ?, ?) ON CONFLICT (handle) DO UPDATE SET kind = excluded.kind,"
+            " route = excluded.route, pruned_at = NULL,"
+            " last_active_at = max(coalesce(last_active_at, created_at), excluded.last_active_at)",
+            (handle, kind, route, now, now),
         )
     created_at = previous.created_at if previous else now
     return JoinOutcome(Participant(handle, kind, route, created_at), previous, displaced)

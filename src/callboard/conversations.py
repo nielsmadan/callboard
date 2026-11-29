@@ -31,6 +31,15 @@ def members(conn: sqlite3.Connection, conversation_id: str) -> list[str]:
     return [row["handle"] for row in rows]
 
 
+def active_members(conn: sqlite3.Connection, conversation_id: str) -> list[str]:
+    rows = conn.execute(
+        "SELECT m.handle FROM members m JOIN participants p ON p.handle = m.handle"
+        " WHERE m.conversation_id = ? AND p.pruned_at IS NULL ORDER BY m.handle",
+        (conversation_id,),
+    )
+    return [row["handle"] for row in rows]
+
+
 def require_member(conn: sqlite3.Connection, conversation_id: str, handle: str) -> Conversation:
     found = conversation(conn, conversation_id)
     if found is None:

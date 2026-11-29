@@ -38,9 +38,9 @@ def bellhop(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> FakeBellhop:
 def cb(capsys: pytest.CaptureFixture[str]) -> Callboard:
     counter = itertools.count(1)
 
-    def call(*argv: str, stdin: str = "", deadline: float = 20.0) -> Result:
+    def call(*argv: str, stdin: str = "", deadline: float = 20.0, clock: str = CLOCK) -> Result:
         runtime = Runtime(
-            os.environ, lambda: CLOCK, lambda: f"{next(counter):012x}", lambda: stdin, deadline
+            os.environ, lambda: clock, lambda: f"{next(counter):012x}", lambda: stdin, deadline
         )
         code = run(list(argv), runtime)
         out, err = capsys.readouterr()
@@ -53,4 +53,11 @@ def cb(capsys: pytest.CaptureFixture[str]) -> Callboard:
 def ringing(bellhop: FakeBellhop) -> FakeBellhop:
     bellhop.replay("send", "send-pending.json")
     bellhop.replay("status", "status-pending.json")
+    return bellhop
+
+
+@pytest.fixture
+def bellhop_routes(bellhop: FakeBellhop) -> FakeBellhop:
+    bellhop.replay("sessions", "sessions.json")
+    bellhop.replay("agents", "agents.json")
     return bellhop

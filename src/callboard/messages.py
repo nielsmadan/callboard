@@ -2,7 +2,7 @@ import sqlite3
 from collections.abc import Sequence
 
 from callboard.attachments import insert_attachments
-from callboard.conversations import ensure_dm, members, require_member, require_participants
+from callboard.conversations import active_members, ensure_dm, require_member, require_participants
 from callboard.errors import CallboardError
 from callboard.mentions import mentioned
 from callboard.models import Attachment, Message
@@ -107,7 +107,7 @@ def send_group(
     with write(conn):
         require_member(conn, draft.conversation_id, draft.sender)
         check_parent(conn, draft.parent_id, draft.conversation_id)
-        handles = members(conn, draft.conversation_id)
+        handles = active_members(conn, draft.conversation_id)
         tagged = mentioned(draft.body, handles, draft.sender)
         insert_message(conn, draft, attachments)
         conn.executemany(

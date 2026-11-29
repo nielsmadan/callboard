@@ -249,6 +249,84 @@ def parse_agents(payload: Mapping[str, object]) -> frozenset[str]:
     )
 
 
+def _session_probe_warning(warning: str) -> bool:
+    return warning.startswith("stopped checking routes after ") or (
+        warning.startswith("cannot reach ") and " sessions: " in warning
+    )
+
+
+def _inventory_rows(payload: Mapping[str, object], name: str) -> list[dict[str, object]]:
+    warnings = payload.get("warnings")
+    if not isinstance(warnings, list) or any(not isinstance(item, str) for item in warnings):
+        raise CallboardError(f"bellhop {name} returned invalid warnings", code="bellhop_failed")
+    for warning in warnings:
+        if warning.startswith("cannot start the drainer: "):
+            continue
+        if name == "sessions" and _session_probe_warning(warning):
+            continue
+        detail = shortened(warning, TEXT_LIMIT)
+        raise CallboardError(
+            f"incomplete bellhop {name} inventory; {detail}", code="bellhop_failed"
+        )
+    rows = payload.get(name)
+    if not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows):
+        raise CallboardError(f"bellhop {name} returned an invalid inventory", code="bellhop_failed")
+    return cast("list[dict[str, object]]", rows)
+
+
+def parse_session_inventory(payload: Mapping[str, object]) -> list[BellhopSession]:
+    sessions: list[BellhopSession] = []
+    for row in _inventory_rows(payload, "sessions"):
+        session_id, agent = row.get("session_id"), row.get("agent")
+        if (
+            "agent" not in row
+            or not isinstance(session_id, str)
+            or not session_id
+            or (agent is not None and (not isinstance(agent, str) or not agent))
+        ):
+            raise CallboardError(
+                "bellhop sessions returned an invalid session", code="bellhop_failed"
+            )
+        sessions.append(BellhopSession(session_id, agent))
+    return sessions
+
+
+def parse_agent_inventory(payload: Mapping[str, object]) -> tuple[frozenset[str], dict[str, str]]:
+    protected: set[str] = set()
+    live_bindings: dict[str, str] = {}
+    for row in _inventory_rows(payload, "agents"):
+        name, configured, binding = row.get("agent"), row.get("configured"), row.get("binding")
+        if (
+            not isinstance(name, str)
+            or not name
+            or not isinstance(configured, bool)
+            or "binding" not in row
+        ):
+            raise CallboardError("bellhop agents returned an invalid agent", code="bellhop_failed")
+        if configured:
+            protected.add(name)
+        if binding is None:
+            continue
+        if not isinstance(binding, dict) or binding.get("state") not in (
+            "starting",
+            "live",
+            "failed",
+        ):
+            raise CallboardError(
+                "bellhop agents returned an invalid binding", code="bellhop_failed"
+            )
+        if binding["state"] == "starting":
+            protected.add(name)
+        if binding["state"] == "live":
+            session_id = binding.get("session_id")
+            if not isinstance(session_id, str) or not session_id:
+                raise CallboardError(
+                    "bellhop agents returned an invalid session", code="bellhop_failed"
+                )
+            live_bindings[name] = session_id
+    return frozenset(protected), live_bindings
+
+
 def parse_message(value: object) -> BellhopMessage | None:
     if not isinstance(value, dict):
         return None

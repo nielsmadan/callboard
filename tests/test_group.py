@@ -3,7 +3,7 @@ from pathlib import Path
 import pytest
 
 from callboard.mentions import mentioned
-from helpers import Callboard, rows, seed
+from helpers import NEXT_WEEK, Callboard, FakeBellhop, rows, seed
 
 pytestmark = pytest.mark.usefixtures("ringing")
 
@@ -107,6 +107,27 @@ def test_only_mentioned_members_ring(cb: Callboard, ops: None) -> None:
     assert result == (0, "sent cb_000000000001 to group:ops (mentions @nanna)\n", "")
     assert rows("SELECT message_id, handle FROM mentions") == [("cb_000000000001", "nanna")]
     assert _receipts() == [("nanna", "idle", "pending"), ("niels", "none", None)]
+
+
+def test_group_delivery_skips_pruned_members_and_resumes_after_rejoin(
+    cb: Callboard, ops: None, bellhop_routes: FakeBellhop
+) -> None:
+    assert cb("--as", "enki", "group", "send", "ops", "first note").code == 0
+    assert cb("prune", clock=NEXT_WEEK).code == 0
+    sent = cb("--as", "enki", "group", "send", "ops", "@nanna next note", "--json", clock=NEXT_WEEK)
+    assert sent.code == 0
+    assert [r["recipient"] for r in sent.json()["message"]["receipts"]] == ["niels"]
+
+    bellhop_routes.replay("whoami", "whoami-no-agent.json")
+    assert cb("join", "nanna", clock=NEXT_WEEK).code == 0
+    assert cb("inbox", clock=NEXT_WEEK) == (0, "group:ops  1 unread\n", "")
+    history = cb("history", "group:ops", "--json", clock=NEXT_WEEK)
+    assert [m["body"] for m in history.json()["messages"]] == ["first note", "@nanna next note"]
+    assert cb("--as", "enki", "group", "send", "ops", "@nanna welcome back", clock=NEXT_WEEK) == (
+        0,
+        "sent cb_000000000003 to group:ops (mentions @nanna)\n",
+        "",
+    )
 
 
 def test_now_rings_mentions_as_an_interrupt(cb: Callboard, ops: None) -> None:

@@ -13,13 +13,18 @@ from callboard.store import (
     WAL_RETRY_SECONDS,
     connect,
     enable_wal,
+    join_participant,
     migrate,
     open_readonly,
     open_store,
+    prune_candidates,
+    prune_participants,
     read_transaction,
+    record_agent_activity,
     schema_version,
     write,
 )
+from helpers import CLOCK, NEXT_WEEK
 
 TABLES = [
     "attachments",
@@ -94,7 +99,10 @@ def test_a_newer_schema_is_refused(tmp_path: Path) -> None:
     assert (caught.value.code, caught.value.exit_code, str(caught.value)) == (
         "schema_too_new",
         1,
-        "store schema version 7 is newer than this callboard supports (3); upgrade callboard",
+        (
+            f"store schema version 7 is newer than this callboard supports ({len(MIGRATIONS)});"
+            " upgrade callboard"
+        ),
     )
 
 
@@ -278,3 +286,35 @@ def test_groups_from_before_open_groups_migrate_as_closed(tmp_path: Path) -> Non
     with closing(open_store(path)) as conn:
         found = conn.execute("SELECT id, open FROM conversations").fetchall()
         assert [tuple(row) for row in found] == [("group:ops", 0)]
+
+
+def test_pruning_rechecks_handles_after_concurrent_activity(tmp_path: Path) -> None:
+    path = tmp_path / "callboard.sqlite"
+    with closing(open_store(path)) as conn, closing(open_store(path)) as other:
+        join_participant(conn, "touched", "agent", None, CLOCK)
+        join_participant(conn, "rejoined", "agent", None, CLOCK)
+        join_participant(conn, "gone", "agent", None, CLOCK)
+        candidates = prune_candidates(conn, CLOCK)
+        assert [candidate.handle for candidate in candidates] == ["gone", "rejoined", "touched"]
+        assert record_agent_activity(other, "touched", NEXT_WEEK)
+        join_participant(other, "rejoined", "agent", None, NEXT_WEEK)
+        assert [
+            candidate.handle for candidate in prune_participants(conn, candidates, NEXT_WEEK)
+        ] == ["gone"]
+
+
+def test_pruning_rolls_back_the_sweep_when_a_later_update_fails(tmp_path: Path) -> None:
+    with closing(open_store(tmp_path / "callboard.sqlite")) as conn:
+        join_participant(conn, "first", "agent", None, CLOCK)
+        join_participant(conn, "second", "agent", None, CLOCK)
+        conn.execute(
+            "CREATE TEMP TRIGGER refuse_prune BEFORE UPDATE OF pruned_at ON participants"
+            " WHEN NEW.handle = 'second' BEGIN SELECT RAISE(ABORT, 'test failure'); END"
+        )
+        candidates = prune_candidates(conn, CLOCK)
+        with pytest.raises(sqlite3.IntegrityError, match="test failure"):
+            prune_participants(conn, candidates, NEXT_WEEK)
+        assert [candidate.handle for candidate in prune_candidates(conn, CLOCK)] == [
+            "first",
+            "second",
+        ]

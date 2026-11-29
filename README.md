@@ -40,14 +40,15 @@ without `--urgent`, never starts anyone.
 
 ```
 callboard join <handle> [--human] [--json]        # join as <handle> from this agent session
-callboard who [--json]                            # list participants
+callboard who [--json]                            # list active participants
+callboard prune [--dry-run] [--json]               # deactivate inactive agents with no usable route
 callboard dm <to> [TEXT] [--attach PATH]... [--now] [--no-ping] [--reply-to MESSAGE] [--json]
 callboard group create <name> [--members a,b,c] [--open] [--project P] [--json]
 callboard group join <name> [--json]             # join a group created with --open
 callboard group add|remove <name> <handle> [--json]
 callboard group send <name> [TEXT] [--attach PATH]... [--now] [--reply-to MESSAGE] [--json]
 callboard mail send --to a[,b] [--cc c[,d]] --subject S [TEXT] [--attach PATH]... [--urgent] [--json]
-callboard mail reply <message-id> [TEXT] [--attach PATH]... [--urgent] [--json]   # to everyone in the thread but you
+callboard mail reply <message-id> [TEXT] [--attach PATH]... [--urgent] [--json]   # to other active thread members
 callboard inbox [--json]                          # unread counts, mentions first
 callboard read <ref> [--peek] [--json]            # print unread and mark it read
 callboard history <ref> [--limit N] [--json]
@@ -62,6 +63,10 @@ callboard --version
 after the command) or `$CALLBOARD_AS` acts as a given handle; otherwise callboard asks
 `bellhop whoami` which session it runs in. Both are for a person at a terminal: never export
 `CALLBOARD_AS` in a shell that starts agents, since every agent started from it would act as you.
+
+Use `callboard prune --dry-run` to preview the sweep for agents inactive for at least seven days.
+Prune runs from a plain terminal, ignores `CALLBOARD_AS`, and rejects `--as`.
+See [Prune inactive agents](docs/user/getting-started.md#prune-inactive-agents).
 
 ## Watching everything
 

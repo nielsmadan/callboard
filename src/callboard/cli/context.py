@@ -11,7 +11,16 @@ from callboard.identity import resolve_caller
 from callboard.models import Attachment, Participant, Runtime
 from callboard.paths import attachments_dir, config_path, store_path
 from callboard.ping import ring_messages
-from callboard.store import open_store
+from callboard.store import open_store, record_agent_activity
+
+
+def active_caller(
+    conn: sqlite3.Connection, as_handle: str | None, bell: Caller, now: str
+) -> Participant:
+    caller = resolve_caller(conn, as_handle, bell)
+    if caller.kind == "agent" and not record_agent_activity(conn, caller.handle, now):
+        return resolve_caller(conn, as_handle, bell)
+    return caller
 
 
 @contextmanager
@@ -19,7 +28,7 @@ def as_caller(
     args: argparse.Namespace, runtime: Runtime, bell: Caller
 ) -> Iterator[tuple[sqlite3.Connection, Participant]]:
     with closing(open_store(store_path(runtime.env))) as conn:
-        yield conn, resolve_caller(conn, args.as_handle, bell)
+        yield conn, active_caller(conn, args.as_handle, bell, runtime.clock())
 
 
 def body_of(text: str | None, runtime: Runtime, *, attached: bool = False) -> str:

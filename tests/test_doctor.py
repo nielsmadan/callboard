@@ -9,8 +9,8 @@ import pytest
 from callboard.cli.dispatch import run
 from callboard.cli.doctor import Check, check_data_dir, check_store
 from callboard.paths import config_path, data_dir, store_path
-from callboard.store import join_participant, open_store
-from helpers import FAKES, FakeBellhop, runtime
+from callboard.store import MIGRATIONS, join_participant, open_store
+from helpers import FAKES, NEXT_WEEK, Callboard, FakeBellhop, runtime, seed
 
 
 def _doctor(capsys: pytest.CaptureFixture[str]) -> tuple[int, dict[str, object]]:
@@ -87,7 +87,7 @@ def test_all_routes_resolving_passes_in_text(
     assert capsys.readouterr() == (
         (
             f"ok    data_dir  {data_dir(os.environ)}\n"
-            "ok    store     schema version 3, 1 participants\n"
+            f"ok    store     schema version {len(MIGRATIONS)}, 1 participants\n"
             f"ok    bellhop   {FAKES / 'bellhop'}\n"
             "ok    routes    1 routes resolve\n"
             f"ok    config    {config_path(os.environ)} absent; using the defaults\n"
@@ -112,6 +112,24 @@ def test_a_failing_bellhop_sessions_call_is_a_warning(
             " fake bellhop: no fixture for 'sessions'"
         ),
     }
+
+
+def test_reping_rings_pending_receipts_for_active_handles(
+    cb: Callboard, bellhop_routes: FakeBellhop
+) -> None:
+    seed(("niels", None), ("gone", "old-session"), ("enki", "enki"))
+    assert cb("--as", "niels", "dm", "gone", "retry this").code == 0
+    assert cb("--as", "niels", "dm", "enki", "retry this too").code == 0
+    assert cb("prune", clock=NEXT_WEEK).code == 0
+
+    bellhop_routes.replay("send", "send-pending.json")
+    reping = cb("doctor", "--reping", "--json", clock=NEXT_WEEK)
+    assert (reping.code, reping.json()["repinged"]) == (0, 1)
+    assert [call[1] for call in bellhop_routes.calls() if call[0] == "send"] == [
+        "old-session",
+        "enki",
+        "enki",
+    ]
 
 
 def test_missing_bellhop_fails_with_the_error_envelope(
@@ -162,19 +180,27 @@ def test_data_dir_checks(tmp_path: Path) -> None:
 
 def test_store_checks(tmp_path: Path) -> None:
     path = tmp_path / "callboard.sqlite"
+    current = len(MIGRATIONS)
     open_store(path).close()
-    assert check_store(path) == (Check("store", "ok", "schema version 3, 0 participants"), [])
+    assert check_store(path) == (
+        Check("store", "ok", f"schema version {current}, 0 participants"),
+        [],
+    )
     with closing(sqlite3.connect(path)) as conn:
-        conn.execute("UPDATE meta SET value = '4' WHERE key = 'schema_version'")
+        conn.execute("UPDATE meta SET value = ? WHERE key = 'schema_version'", (current + 1,))
         conn.commit()
     assert check_store(path) == (
-        Check("store", "fail", "schema version 4 is newer than this callboard (3)"),
+        Check(
+            "store",
+            "fail",
+            f"schema version {current + 1} is newer than this callboard ({current})",
+        ),
         [],
     )
     empty = tmp_path / "empty.sqlite"
     sqlite3.connect(empty).close()
     assert check_store(empty) == (
-        Check("store", "warn", "schema version 0; migrates to 3 on next use"),
+        Check("store", "warn", f"schema version 0; migrates to {current} on next use"),
         [],
     )
     corrupt = tmp_path / "corrupt.sqlite"

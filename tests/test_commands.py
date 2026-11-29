@@ -8,10 +8,21 @@ from pathlib import Path
 
 import pytest
 
+from callboard.bellhop_client import Caller
 from callboard.cli.dispatch import run
 from callboard.paths import store_path
-from callboard.store import open_store
-from helpers import FakeBellhop, runtime, seed
+from callboard.store import (
+    MIGRATIONS,
+    connect,
+    join_participant,
+    migrate,
+    open_store,
+    prune_candidates,
+    prune_participants,
+    record_agent_activity,
+    write,
+)
+from helpers import CLOCK, NEXT_WEEK, Callboard, FakeBellhop, rows, runtime, seed
 
 ENKI_SESSION = "2e2042a9-937c-4e03-ba25-74b5ba14a58f"
 UNNAMED_SESSION = "2e20ffff-0000-4000-8000-000000000002"
@@ -269,12 +280,15 @@ def test_who_with_an_unknown_as_handle_exits_3_with_the_json_envelope(
 def test_who_on_a_newer_schema_exits_1(capsys: pytest.CaptureFixture[str]) -> None:
     assert _callboard("join", "niels", "--human") == 0
     with closing(sqlite3.connect(store_path(os.environ))) as conn:
-        conn.execute("UPDATE meta SET value = '4' WHERE key = 'schema_version'")
+        conn.execute(
+            "UPDATE meta SET value = ? WHERE key = 'schema_version'", (len(MIGRATIONS) + 1,)
+        )
         conn.commit()
     capsys.readouterr()
     assert _callboard("who") == 1
     assert capsys.readouterr().err == (
-        "callboard: store schema version 4 is newer than this callboard supports (3);"
+        f"callboard: store schema version {len(MIGRATIONS) + 1}"
+        f" is newer than this callboard supports ({len(MIGRATIONS)});"
         " upgrade callboard\n"
     )
 
@@ -445,3 +459,304 @@ def test_join_json_names_the_participant_and_what_it_replaced(
         "previous": None,
         "displaced": ["enkii"],
     }
+
+
+@pytest.mark.usefixtures("bellhop_routes")
+def test_prune_previews_then_deactivates_agent_handles_at_the_seven_day_cutoff(
+    cb: Callboard,
+) -> None:
+    seed(("gone", "old-session"), ("live", UNNAMED_SESSION), ("wakeable", "nanna"), ("niels", None))
+    with closing(open_store(store_path(os.environ))) as conn:
+        join_participant(conn, "unrouted", "agent", None, CLOCK)
+        join_participant(conn, "recent", "agent", "another-session", "2026-11-14T09:00:01Z")
+
+    preview = cb("prune", "--dry-run", "--json", clock=NEXT_WEEK)
+    assert (preview.code, preview.err) == (0, "")
+    assert preview.json() == {
+        "schema_version": 1,
+        "status": "ok",
+        "warnings": [],
+        "dry_run": True,
+        "cutoff": CLOCK,
+        "participants": [
+            {"handle": handle, "last_active_at": CLOCK} for handle in ("gone", "unrouted")
+        ],
+    }
+    roster = cb("--as", "niels", "who", "--json", clock=NEXT_WEEK)
+    assert [p["handle"] for p in roster.json()["participants"]] == [
+        "gone",
+        "live",
+        "niels",
+        "recent",
+        "unrouted",
+        "wakeable",
+    ]
+
+    result = cb("prune", clock=NEXT_WEEK)
+    assert result == (0, f"pruned 2 participants\ngone  {CLOCK}\nunrouted  {CLOCK}\n", "")
+    roster = cb("--as", "niels", "who", "--json", clock=NEXT_WEEK)
+    assert [p["handle"] for p in roster.json()["participants"]] == [
+        "live",
+        "niels",
+        "recent",
+        "wakeable",
+    ]
+    assert cb("prune", clock=NEXT_WEEK) == (0, "pruned 0 participants\n", "")
+
+
+@pytest.mark.parametrize("command", ["inbox", "who"])
+def test_a_command_resolved_to_a_handle_refreshes_its_activity(cb: Callboard, command: str) -> None:
+    seed(("reader", "old-session"))
+    assert cb("--as", "reader", command, clock=NEXT_WEEK).code == 0
+    assert cb("prune", clock=NEXT_WEEK) == (0, "pruned 0 participants\n", "")
+
+
+def test_a_human_can_list_the_roster_while_another_connection_writes(
+    cb: Callboard, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seed(("niels", None))
+    monkeypatch.setattr("callboard.store.BUSY_TIMEOUT_SECONDS", 0.05)
+    with closing(open_store(store_path(os.environ))) as conn, write(conn):
+        roster = cb("--as", "niels", "who", "--json", clock=NEXT_WEEK)
+    assert (roster.code, roster.json()["you"]) == (0, "niels")
+
+
+def test_explicit_who_reports_unknown_handle_if_prune_wins_the_activity_race(
+    cb: Callboard, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seed(("reader", "old-session"))
+
+    def prune_before_record(conn: sqlite3.Connection, handle: str, now: str) -> bool:
+        with closing(open_store(store_path(os.environ))) as other:
+            prune_participants(other, prune_candidates(other, CLOCK), now)
+        return record_agent_activity(conn, handle, now)
+
+    monkeypatch.setattr("callboard.cli.context.record_agent_activity", prune_before_record)
+    result = cb("--as", "reader", "who", "--json", clock=NEXT_WEEK)
+    assert (result.code, result.json()["error"]["code"]) == (3, "unknown_handle")
+
+
+def test_prune_requires_bellhop_to_complete_the_route_lookup(
+    cb: Callboard, bellhop: FakeBellhop
+) -> None:
+    seed(("reader", "old-session"), ("niels", None))
+    with closing(open_store(store_path(os.environ))) as conn:
+        join_participant(conn, "unrouted", "agent", None, CLOCK)
+    bellhop.replay("sessions", "sessions.json")
+    result = cb("prune", "--json", clock=NEXT_WEEK)
+    assert result.code == 1
+    assert result.json()["error"]["code"] == "bellhop_failed"
+    roster = cb("--as", "niels", "who", "--json", clock=NEXT_WEEK)
+    assert [p["handle"] for p in roster.json()["participants"]] == ["niels", "reader", "unrouted"]
+
+
+@pytest.mark.parametrize(
+    ("command", "inventory"),
+    [
+        (
+            "sessions",
+            {"sessions": [], "warnings": ["skipped an unrecognized hooklinesinker record: {}"]},
+        ),
+        ("sessions", {"sessions": [{"agent": "enki"}], "warnings": []}),
+        ("sessions", {"sessions": [{"session_id": "other-session"}], "warnings": []}),
+        ("sessions", {"sessions": []}),
+        ("agents", {"agents": [{"agent": "enki", "configured": False}], "warnings": []}),
+    ],
+)
+def test_prune_refuses_incomplete_route_inventories(
+    cb: Callboard, bellhop_routes: FakeBellhop, command: str, inventory: dict[str, object]
+) -> None:
+    seed(("reader", "old-session"))
+    bellhop_routes.respond(command, {"schema_version": 1, "status": "ok", **inventory})
+
+    result = cb("prune", "--json", clock=NEXT_WEEK)
+    assert (result.code, result.json()["error"]["code"]) == (1, "bellhop_failed")
+    assert cb("--as", "reader", "inbox", clock=NEXT_WEEK) == (0, "no unread messages\n", "")
+
+
+def test_prune_ignores_failed_unconfigured_bindings_and_allows_probe_warnings(
+    cb: Callboard, bellhop_routes: FakeBellhop
+) -> None:
+    seed(("bound", "scribe"), ("gone", "failed"), ("standing", "nanna"), ("starting", "booting"))
+    fixtures: dict[str, dict[str, object]] = {
+        "sessions": {
+            "sessions": [{"session_id": ENKI_SESSION, "agent": "enki"}],
+            "warnings": [
+                "stopped checking routes after 5s; the last 1 sessions show reachable: false unchecked"
+            ],
+        },
+        "agents": {
+            "agents": [
+                {
+                    "agent": "scribe",
+                    "configured": False,
+                    "binding": {"state": "live", "session_id": ENKI_SESSION},
+                },
+                {
+                    "agent": "failed",
+                    "configured": False,
+                    "binding": {"state": "failed", "session_id": "old-session"},
+                },
+                {"agent": "nanna", "configured": True, "binding": None},
+                {
+                    "agent": "booting",
+                    "configured": False,
+                    "binding": {"state": "starting", "session_id": None},
+                },
+            ],
+            "warnings": [],
+        },
+    }
+    for command, payload in fixtures.items():
+        bellhop_routes.respond(command, {"schema_version": 1, "status": "ok", **payload})
+
+    result = cb("prune", clock=NEXT_WEEK)
+    assert result == (0, f"pruned 1 participant\ngone  {CLOCK}\n", "")
+    roster = cb("--as", "bound", "who", "--json", clock=NEXT_WEEK)
+    assert [p["handle"] for p in roster.json()["participants"]] == ["bound", "standing", "starting"]
+    claim = cb("join", "gone", "--human", "--json", clock=NEXT_WEEK)
+    assert (claim.code, claim.json()["participant"]["kind"]) == (0, "human")
+
+
+def test_prune_refreshes_sessions_when_an_agent_binding_becomes_live_mid_lookup(
+    cb: Callboard, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seed(("bound", "scribe"), ("gone", "old-session"))
+    inventories: list[tuple[str, dict[str, object]]] = [
+        ("sessions", {"sessions": [], "warnings": []}),
+        (
+            "agents",
+            {
+                "agents": [
+                    {
+                        "agent": "scribe",
+                        "configured": False,
+                        "binding": {"state": "live", "session_id": ENKI_SESSION},
+                    }
+                ],
+                "warnings": [],
+            },
+        ),
+        ("sessions", {"sessions": [{"session_id": ENKI_SESSION, "agent": None}], "warnings": []}),
+    ]
+    ordered = iter(inventories)
+
+    def lookup(command: str, _caller: Caller) -> dict[str, object]:
+        expected, payload = next(ordered)
+        assert command == expected
+        return payload
+
+    monkeypatch.setattr("callboard.identity._bellhop", lookup)
+    result = cb("prune", clock=NEXT_WEEK)
+    assert result == (0, f"pruned 1 participant\ngone  {CLOCK}\n", "")
+
+
+@pytest.mark.parametrize("arguments", [("--as", "", "prune"), ("prune", "--as", "")])
+def test_prune_rejects_an_explicitly_empty_as(cb: Callboard, arguments: tuple[str, ...]) -> None:
+    result = cb(*arguments, "--json", clock=NEXT_WEEK)
+    assert (result.code, result.json()["error"]["code"]) == (2, "usage")
+
+
+def test_prune_on_an_empty_install_creates_no_store(cb: Callboard) -> None:
+    assert cb("prune", "--dry-run", clock=NEXT_WEEK) == (0, "would prune 0 participants\n", "")
+    assert not store_path(os.environ).exists()
+
+
+def test_prune_uses_legacy_join_and_send_times_before_and_after_migration(cb: Callboard) -> None:
+    path = store_path(os.environ)
+    path.parent.mkdir(parents=True)
+    recent = "2026-11-20T09:00:00Z"
+    with closing(connect(path)) as conn:
+        migrate(conn, MIGRATIONS[:3])
+        conn.executemany(
+            "INSERT INTO participants (handle, kind, created_at) VALUES (?, 'agent', ?)",
+            [("old", CLOCK), ("sender", CLOCK)],
+        )
+        conn.execute(
+            "INSERT INTO conversations (id, kind, created_by, created_at)"
+            " VALUES ('dm:old:sender', 'dm', 'sender', ?)",
+            (CLOCK,),
+        )
+        conn.execute(
+            "INSERT INTO messages (id, conversation_id, sender, body, created_at)"
+            " VALUES ('cb_000000000001', 'dm:old:sender', 'sender', 'hello', ?)",
+            (recent,),
+        )
+
+    preview = cb("prune", "--dry-run", "--json", clock=NEXT_WEEK)
+    assert preview.json()["participants"] == [{"handle": "old", "last_active_at": CLOCK}]
+    assert rows("SELECT value FROM meta WHERE key = 'schema_version'") == [("3",)]
+    applied = cb("prune", "--json", clock=NEXT_WEEK)
+    assert (applied.code, applied.json()["dry_run"], applied.json()["participants"]) == (
+        0,
+        False,
+        preview.json()["participants"],
+    )
+    assert rows("SELECT handle, last_active_at, pruned_at FROM participants ORDER BY handle") == [
+        ("old", CLOCK, NEXT_WEEK),
+        ("sender", recent, None),
+    ]
+
+
+def test_rejoining_as_the_same_handle_restores_direct_history_and_unread_mailbox(
+    cb: Callboard, bellhop_routes: FakeBellhop
+) -> None:
+    seed(("gone", "old-session"), ("niels", None))
+    assert cb("--as", "niels", "dm", "gone", "before pruning", "--no-ping").code == 0
+    assert cb("prune", clock=NEXT_WEEK).code == 0
+    assert cb("--as", "niels", "dm", "gone", "during pruning") == (
+        3,
+        "",
+        "callboard: no participant 'gone'\n",
+    )
+    existing = cb("--as", "niels", "history", "@gone", "--json")
+    assert [message["body"] for message in existing.json()["messages"]] == ["before pruning"]
+
+    listing = {"schema_version": 1, "status": "ok"}
+    bellhop_routes.respond(
+        "sessions", {**listing, "warnings": ["session inventory could not be read"], "sessions": []}
+    )
+    uncertain = cb("join", "gone", "--human", "--json", clock=NEXT_WEEK)
+    assert (uncertain.code, uncertain.json()["error"]["code"]) == (1, "handle_taken")
+    bellhop_routes.respond(
+        "sessions",
+        {**listing, "warnings": [], "sessions": [{"session_id": "old-session", "agent": None}]},
+    )
+    claim = cb("join", "gone", "--human", "--json", clock=NEXT_WEEK)
+    assert (claim.code, claim.json()["error"]["code"]) == (1, "handle_taken")
+
+    bellhop_routes.replay("whoami", "whoami-no-agent.json")
+    rejoin = cb("join", "gone", "--json", clock=NEXT_WEEK)
+    assert (rejoin.code, rejoin.json()["participant"]) == (
+        0,
+        {"handle": "gone", "kind": "agent", "route": UNNAMED_SESSION, "created_at": CLOCK},
+    )
+    assert cb("inbox", clock=NEXT_WEEK) == (0, "@niels  1 unread\n", "")
+    received = cb("read", "@niels", "--json", clock=NEXT_WEEK)
+    assert [message["body"] for message in received.json()["messages"]] == ["before pruning"]
+
+
+def test_join_under_a_new_handle_transfers_a_pruned_handles_route(
+    cb: Callboard, bellhop_routes: FakeBellhop
+) -> None:
+    seed(("previous", "old-session"))
+    assert cb("prune", clock=NEXT_WEEK).code == 0
+    bellhop_routes.respond(
+        "whoami",
+        {
+            "schema_version": 1,
+            "status": "ok",
+            "warnings": [],
+            "session": {"session_id": "old-session", "agent": None},
+        },
+    )
+
+    moved = cb("join", "current", "--json", clock=NEXT_WEEK)
+    assert (moved.code, moved.json()["displaced"]) == (0, ["previous"])
+    roster = cb("who", "--json", clock=NEXT_WEEK)
+    assert (roster.json()["you"], [p["handle"] for p in roster.json()["participants"]]) == (
+        "current",
+        ["current"],
+    )
+    claim = cb("join", "previous", "--human", "--json", clock=NEXT_WEEK)
+    assert (claim.code, claim.json()["participant"]["kind"]) == (0, "human")

@@ -2,24 +2,37 @@ import argparse
 import sqlite3
 from collections.abc import Sequence
 from contextlib import closing
+from datetime import datetime, timedelta
 
 from callboard.bellhop_client import Caller
-from callboard.cli.context import bellhop, settings
+from callboard.cli.context import active_caller, bellhop, settings
 from callboard.cli.presentation import diagnostic, emit
 from callboard.errors import CallboardError
 from callboard.identity import (
     identity_source,
     live_routes,
-    resolve_caller,
     route_of,
     session_routes,
     validate_handle,
+    verified_routes,
     whoami,
 )
 from callboard.jsonout import ok_payload
 from callboard.models import BellhopSession, Participant, ParticipantKind, Runtime
 from callboard.paths import store_path
-from callboard.store import Session, join_participant, open_store, participant, participants
+from callboard.store import (
+    PruneCandidate,
+    Session,
+    join_participant,
+    open_readonly,
+    open_store,
+    participant,
+    participants,
+    prune_candidates,
+    prune_participants,
+)
+
+INACTIVITY = timedelta(days=7)
 
 
 def describe(member: Participant) -> str:
@@ -46,7 +59,8 @@ def _checked(
     if not human or previous is None or previous.kind != "agent" or not previous.route:
         return Session(routes)
     try:
-        return Session(routes, live_routes(bellhop(runtime, settings(runtime))))
+        check = verified_routes if previous.pruned_at is not None else live_routes
+        return Session(routes, check(bellhop(runtime, settings(runtime))))
     except CallboardError as error:
         return Session(routes, None, str(error))
 
@@ -63,7 +77,8 @@ def join(args: argparse.Namespace, runtime: Runtime) -> int:
     route = None if session is None else route_of(session)
     routes = () if session is None else session_routes(session)
     with closing(open_store(store_path(env))) as conn:
-        checked = _checked(routes, participant(conn, handle), args.human, runtime)
+        previous = participant(conn, handle, include_pruned=True)
+        checked = _checked(routes, previous, args.human, runtime)
         outcome = join_participant(conn, handle, kind, route, runtime.clock(), checked)
     current, previous = outcome.current, outcome.previous
     rebound = previous is not None and (previous.kind, previous.route) != (
@@ -96,10 +111,10 @@ def join(args: argparse.Namespace, runtime: Runtime) -> int:
 
 
 def _caller(
-    conn: sqlite3.Connection, args: argparse.Namespace, bell: Caller
+    conn: sqlite3.Connection, args: argparse.Namespace, bell: Caller, now: str
 ) -> tuple[str | None, list[str]]:
     try:
-        return resolve_caller(conn, args.as_handle, bell).handle, []
+        return active_caller(conn, args.as_handle, bell, now).handle, []
     except CallboardError as error:
         if error.code == "identity_not_found":
             return None, []
@@ -142,8 +157,8 @@ def _source_line(source: str | None) -> list[str]:
 def who(args: argparse.Namespace, runtime: Runtime) -> int:
     env = runtime.env
     with closing(open_store(store_path(env))) as conn:
+        you, warnings = _caller(conn, args, bellhop(runtime, settings(runtime)), runtime.clock())
         members = participants(conn)
-        you, warnings = _caller(conn, args, bellhop(runtime, settings(runtime)))
     for warning in warnings:
         diagnostic(warning)
     source = identity_source(args.as_handle, env) if you else None
@@ -161,4 +176,41 @@ def who(args: argparse.Namespace, runtime: Runtime) -> int:
         else ["no participants yet; run: callboard join <handle>"]
     )
     emit(payload, lines, json_mode=args.json)
+    return 0
+
+
+def prune(args: argparse.Namespace, runtime: Runtime) -> int:
+    if args.as_handle is not None:
+        raise CallboardError("prune does not take --as", code="usage")
+    now = runtime.clock()
+    cutoff = (datetime.fromisoformat(now) - INACTIVITY).strftime("%Y-%m-%dT%H:%M:%SZ")
+    path = store_path(runtime.env)
+    candidates: list[PruneCandidate] = []
+    snapshot = open_readonly(path)
+    if snapshot is not None:
+        with closing(snapshot):
+            candidates = prune_candidates(snapshot, cutoff)
+    routes = (
+        verified_routes(bellhop(runtime, settings(runtime)))
+        if any(candidate.route for candidate in candidates)
+        else frozenset()
+    )
+    eligible = [candidate for candidate in candidates if candidate.route not in routes]
+    if eligible and not args.dry_run:
+        with closing(open_store(path)) as conn:
+            eligible = prune_participants(conn, eligible, now)
+    fields = {
+        "dry_run": args.dry_run,
+        "cutoff": cutoff,
+        "participants": [
+            {"handle": candidate.handle, "last_active_at": candidate.last_active_at}
+            for candidate in eligible
+        ],
+    }
+    action = "would prune" if args.dry_run else "pruned"
+    noun = "participant" if len(eligible) == 1 else "participants"
+    lines = [f"{action} {len(eligible)} {noun}"] + [
+        f"{candidate.handle}  {candidate.last_active_at}" for candidate in eligible
+    ]
+    emit(ok_payload(fields), lines, json_mode=args.json)
     return 0

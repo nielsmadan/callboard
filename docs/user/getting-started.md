@@ -62,6 +62,28 @@ the session to it (whether the earlier handle was routed by bellhop agent name o
 and joining an existing handle from another session moves that handle there. Both are reported on
 stderr. A handle is up to 64 lowercase letters, digits, `_` and `-`, and `join` takes no `--as`.
 
+## Prune inactive agents
+
+```
+$ callboard prune --dry-run
+would prune 2 participants
+displaced  2026-11-20T10:07:42Z
+old-reviewer  2026-11-20T10:07:42Z
+```
+
+`callboard prune` deactivates agent handles after at least seven days of inactivity when their
+Bellhop route is missing or unresolved. A live session, a configured agent, or a binding that
+Bellhop is starting keeps the handle active. Human handles are exempt. An incomplete Bellhop
+inventory stops the sweep before it changes any registrations.
+
+An agent's `join` or any command that resolves it as the caller counts as activity, including
+an empty `inbox`. Older stores start from the newer of the original join and the latest message sent.
+Preview reads those timestamps in place. Applying a sweep with eligible handles upgrades the store.
+
+Pruned handles drop out of `who` and new deliveries. Rejoin with the same handle to resume
+delivery and recover access to existing conversations, memberships and unread messages. Messages
+posted to your groups or mail threads during the pause are available in `history`.
+
 ## Humans
 
 A human joins without a session and has no route, so nothing rings them. They act with `--as`
@@ -101,8 +123,9 @@ skills folder, for example `~/.claude/skills/callboard` for Claude Code or
 - Store: `$XDG_DATA_HOME/callboard/callboard.sqlite` (default `~/.local/share/callboard`).
 - Attachments: `attachments/<sha256>` next to the store, read-only (mode 0400).
 - Trace: `trace.jsonl` next to the store (4 MiB, then one older file `trace.jsonl.1`). It gets one
-  line per command (its arguments, exit code and error) and one per message sent (its receipts and
-  ring warnings). `callboard log` prints the last 40 events, `callboard log cb_1e84944a8cea` the
+  line per traced command (its arguments, exit code and error) and one per message sent (its receipts
+  and ring warnings). `callboard log` and `callboard prune --dry-run` skip tracing. `callboard log`
+  prints the last 40 events, `callboard log cb_1e84944a8cea` the
   ones about one message, `callboard log --errors` only failed commands and rings that left a
   warning. Command lines are recorded, a message text given as an argument
   included, cut at 300 characters; `CALLBOARD_TRACE=off` stops a command from writing to it.

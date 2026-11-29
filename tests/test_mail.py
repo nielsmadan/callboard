@@ -1,6 +1,6 @@
 import pytest
 
-from helpers import Callboard, rows, seed
+from helpers import NEXT_WEEK, Callboard, FakeBellhop, rows, seed
 
 pytestmark = pytest.mark.usefixtures("ringing")
 
@@ -76,6 +76,52 @@ def test_a_reply_reaches_everyone_in_the_thread_but_the_replier(cb: Callboard) -
         ("nanna", "idle", "pending"),
         ("niels", "none", None),
     ]
+
+
+def test_mail_delivers_to_active_thread_members_and_resumes_after_rejoin(
+    cb: Callboard, bellhop_routes: FakeBellhop
+) -> None:
+    _send(cb)
+    assert cb("prune", clock=NEXT_WEEK).code == 0
+    reply = cb(
+        "--as", "enki", "mail", "reply", "cb_000000000001", "update", "--json", clock=NEXT_WEEK
+    )
+    assert reply.code == 0
+    assert [r["recipient"] for r in reply.json()["message"]["receipts"]] == ["niels"]
+
+    bellhop_routes.replay("whoami", "whoami-no-agent.json")
+    assert cb("join", "nanna", clock=NEXT_WEEK).code == 0
+    unread = cb("read", THREAD, "--json", clock=NEXT_WEEK)
+    assert [message["body"] for message in unread.json()["messages"]] == ["draft attached"]
+    delivered = cb(
+        "--as", "enki", "mail", "reply", "cb_000000000001", "back", "--json", clock=NEXT_WEEK
+    )
+    assert [r["recipient"] for r in delivered.json()["message"]["receipts"]] == ["nanna", "niels"]
+
+
+@pytest.mark.usefixtures("bellhop_routes")
+def test_mail_reply_requires_at_least_one_active_recipient(cb: Callboard) -> None:
+    original = cb("--as", "enki", "mail", "send", "--to", "nanna", "--subject", "plan", "first")
+    assert original.code == 0
+    assert cb("prune", clock=NEXT_WEEK).code == 0
+    reply = cb(
+        "--as",
+        "enki",
+        "mail",
+        "reply",
+        "cb_000000000001",
+        "second",
+        "--attach",
+        "missing",
+        "--json",
+        clock=NEXT_WEEK,
+    )
+    assert reply.code == 1
+    assert reply.json()["error"] == {
+        "code": "no_active_recipients",
+        "message": "mail thread has no active recipients",
+    }
+    assert rows("SELECT body FROM messages ORDER BY seq") == [("first",)]
 
 
 def test_a_reply_to_a_reply_stays_in_the_thread(cb: Callboard) -> None:

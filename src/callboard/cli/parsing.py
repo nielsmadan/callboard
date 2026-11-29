@@ -48,6 +48,11 @@ def build_parser() -> argparse.ArgumentParser:
     join.add_argument("--json", action="store_true", help="print one JSON object")
     who = commands.add_parser("who", parents=[_as_flag()], help="list participants")
     who.add_argument("--json", action="store_true", help="print one JSON object")
+    prune = commands.add_parser(
+        "prune", parents=[_rejected_as()], help="deactivate inactive agent handles"
+    )
+    prune.add_argument("--dry-run", action="store_true", help="list eligible handles")
+    prune.add_argument("--json", action="store_true", help="print one JSON object")
     doctor = commands.add_parser(
         "doctor", parents=[_as_flag()], help="check the store, data directory and bellhop"
     )
@@ -173,7 +178,9 @@ def _add_mail(commands: "argparse._SubParsersAction[_Parser]") -> None:
         "--attach", action="append", default=[], metavar="PATH", help="attach a file; repeatable"
     )
     send.add_argument("--json", action="store_true", help="print one JSON object")
-    reply = actions.add_parser("reply", parents=[_as_flag()], help="reply to all in a thread")
+    reply = actions.add_parser(
+        "reply", parents=[_as_flag()], help="reply to other active thread members"
+    )
     reply.add_argument("message_id", metavar="MESSAGE")
     reply.add_argument("text", nargs="?", metavar="TEXT", help="message text; stdin when omitted")
     reply.add_argument("--urgent", action="store_true", help="ring recipients instead of holding")

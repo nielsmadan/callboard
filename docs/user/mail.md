@@ -2,7 +2,7 @@
 
 Mail is for anything that can wait, is long, or needs a subject. Each `mail send` starts a
 thread, `mail:<id>`. The sender is `from`, recipients are `to` or `cc`, and replies go to
-everyone in the thread but the replier.
+the other active members of the thread.
 
 ## Send
 
@@ -14,7 +14,7 @@ sent cb_bceb9f8770c7 to mail:3d00fc950c05
 ```
 
 - `--subject` is required. `--to` and `--cc` take comma-separated handles and can be repeated.
-- Every handle must have joined. An unknown handle is exit 3, and nothing is sent.
+- Every recipient needs an active handle. An unknown or pruned handle gives exit 3.
 - Mail does not interrupt. It is rung at bellhop's `hold` level, which waits in the recipient's
   `bellhop inbox`, and always as a doorbell. The ping text carries the subject on one line, cut
   to 80 characters.
@@ -45,7 +45,8 @@ sent cb_23a151907e75 to mail:7967eeeda9cd
 ```
 
 `inbox` lists mail under its own heading, with the sender of the newest unread message and the
-subject. `mail reply` takes any message id in the thread.
+subject. `mail reply` takes any message id in the thread. A thread with zero active recipients
+for a reply gives exit 1 (`no_active_recipients`).
 
 ## Back in enki's session
 

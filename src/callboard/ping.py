@@ -130,7 +130,7 @@ JOIN messages m ON m.id = r.message_id
 JOIN conversations c ON c.id = m.conversation_id
 JOIN participants p ON p.handle = r.recipient
 WHERE r.ping != 'none' AND r.ping_state = 'pending' AND r.bellhop_id IS NULL
-  AND p.route IS NOT NULL
+  AND p.route IS NOT NULL AND p.pruned_at IS NULL
   AND (:all OR r.message_id IN (SELECT value FROM json_each(:ids)))
 ORDER BY m.seq, r.recipient""",
         {"all": message_ids is None, "ids": json.dumps(list(message_ids or []))},

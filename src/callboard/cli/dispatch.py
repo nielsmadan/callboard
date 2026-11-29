@@ -6,7 +6,7 @@ from importlib.metadata import PackageNotFoundError, version
 
 from callboard.cli.admin import admin
 from callboard.cli.chat import dm, group, mail
-from callboard.cli.commands import join, who
+from callboard.cli.commands import join, prune, who
 from callboard.cli.doctor import doctor
 from callboard.cli.log import log
 from callboard.cli.parsing import json_requested, parse
@@ -29,6 +29,7 @@ COMMANDS: Mapping[str, Command] = {
     "join": join,
     "log": log,
     "mail": mail,
+    "prune": prune,
     "read": read,
     "receipts": receipts,
     "who": who,
@@ -80,7 +81,8 @@ def command_fields(
 def run(argv: Sequence[str], runtime: Runtime) -> int:
     started = time.monotonic()
     command, outcome = _run(argv, runtime)
-    if argv and command not in UNTRACED:
+    preview = command == "prune" and "--dry-run" in argv
+    if argv and command not in UNTRACED and not preview:
         fields = command_fields(argv, runtime.env, outcome, time.monotonic() - started)
         runtime.trace("command", **fields)
     if isinstance(outcome, CallboardError):

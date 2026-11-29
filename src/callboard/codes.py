@@ -19,6 +19,7 @@ type Code = Literal[
     "invalid_config",
     "invalid_environment",
     "message_not_found",
+    "no_active_recipients",
     "not_a_member",
     "not_in_session",
     "schema_too_new",
@@ -40,6 +41,7 @@ GROUP_CLOSED: Code = "group_closed"
 GROUP_EXISTS: Code = "group_exists"
 HANDLE_TAKEN: Code = "handle_taken"
 MESSAGE_NOT_FOUND: Code = "message_not_found"
+NO_ACTIVE_RECIPIENTS: Code = "no_active_recipients"
 NOT_A_MEMBER: Code = "not_a_member"
 INTERNAL_ERROR: Code = "internal_error"
 INTERRUPTED: Code = "interrupted"
@@ -71,6 +73,7 @@ EXIT_CODES: Mapping[Code, int] = MappingProxyType(
         GROUP_EXISTS: FAILURE_EXIT,
         HANDLE_TAKEN: FAILURE_EXIT,
         MESSAGE_NOT_FOUND: NOT_FOUND_EXIT,
+        NO_ACTIVE_RECIPIENTS: FAILURE_EXIT,
         NOT_A_MEMBER: NOT_FOUND_EXIT,
         INTERNAL_ERROR: FAILURE_EXIT,
         INTERRUPTED: INTERRUPTED_EXIT,

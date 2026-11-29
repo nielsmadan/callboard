@@ -35,6 +35,7 @@ class Participant:
     kind: ParticipantKind
     route: str | None
     created_at: str
+    pruned_at: str | None = None
 
 
 @dataclass(frozen=True)
