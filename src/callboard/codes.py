@@ -26,6 +26,9 @@ type Code = Literal[
     "screening_input_too_large",
     "screening_rejected",
     "screening_unavailable",
+    "session_ambiguous",
+    "session_field_missing",
+    "session_not_found",
     "store_unavailable",
     "unknown_handle",
     "usage",
@@ -54,6 +57,9 @@ SCHEMA_TOO_NEW: Code = "schema_too_new"
 SCREENING_INPUT_TOO_LARGE: Code = "screening_input_too_large"
 SCREENING_REJECTED: Code = "screening_rejected"
 SCREENING_UNAVAILABLE: Code = "screening_unavailable"
+SESSION_AMBIGUOUS: Code = "session_ambiguous"
+SESSION_FIELD_MISSING: Code = "session_field_missing"
+SESSION_NOT_FOUND: Code = "session_not_found"
 STORE_UNAVAILABLE: Code = "store_unavailable"
 UNKNOWN_HANDLE: Code = "unknown_handle"
 USAGE: Code = "usage"
@@ -89,6 +95,9 @@ EXIT_CODES: Mapping[Code, int] = MappingProxyType(
         SCREENING_INPUT_TOO_LARGE: FAILURE_EXIT,
         SCREENING_REJECTED: FAILURE_EXIT,
         SCREENING_UNAVAILABLE: FAILURE_EXIT,
+        SESSION_AMBIGUOUS: NOT_FOUND_EXIT,
+        SESSION_FIELD_MISSING: NOT_FOUND_EXIT,
+        SESSION_NOT_FOUND: NOT_FOUND_EXIT,
         STORE_UNAVAILABLE: FAILURE_EXIT,
         UNKNOWN_HANDLE: NOT_FOUND_EXIT,
         USAGE: USAGE_EXIT,

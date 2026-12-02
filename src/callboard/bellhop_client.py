@@ -12,7 +12,7 @@ from typing import cast, get_args
 
 from callboard.codes import HLS_UNAVAILABLE_EXIT, NOT_FOUND_EXIT
 from callboard.errors import CallboardError
-from callboard.models import BellhopMessage, BellhopSession, PingState
+from callboard.models import BellhopMessage, BellhopSession, LiveSession, PingState
 from callboard.text import shortened
 
 STATES: frozenset[str] = frozenset(get_args(PingState.__value__))
@@ -239,6 +239,32 @@ def parse_sessions(payload: Mapping[str, object]) -> frozenset[str]:
         for value in (entry.get("session_id"), entry.get("agent"))
         if isinstance(value, str)
     )
+
+
+def _live_session(entry: Mapping[str, object]) -> LiveSession:
+    identifier, harness, reachable = (
+        entry.get(key) for key in ("session_id", "harness", "reachable")
+    )
+    if not isinstance(identifier, str) or not identifier or not isinstance(harness, str):
+        raise CallboardError("bellhop sessions returned an invalid session", code="bellhop_failed")
+    if not isinstance(reachable, bool):
+        raise CallboardError("bellhop sessions returned no reachability", code="bellhop_failed")
+    checked = entry.get("reachability_checked")
+    if not isinstance(checked, bool):
+        checked = reachable or "reason" not in entry or entry["reason"] is not None
+    return LiveSession(
+        identifier,
+        _text(entry.get("agent")),
+        harness,
+        _text(entry.get("title")),
+        _text(entry.get("cwd")),
+        reachable,
+        checked,
+    )
+
+
+def parse_live_sessions(payload: Mapping[str, object]) -> list[LiveSession]:
+    return [_live_session(entry) for entry in _entries(payload, "sessions", "sessions")]
 
 
 def parse_agents(payload: Mapping[str, object]) -> frozenset[str]:

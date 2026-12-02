@@ -42,6 +42,8 @@ without `--urgent`, never starts anyone.
 callboard join <handle> [--human] [--json]        # join as <handle> from this agent session
 callboard who [--json]                            # list active participants
 callboard prune [--dry-run] [--json]               # deactivate inactive agents with no usable route
+callboard sessions [--session ID] [--title TITLE] [--cwd PATH] [--json | --field FIELD]
+callboard invite [--session ID] [--title TITLE] [--cwd PATH] [TEXT] [--json]  # select one live session
 callboard dm <to> [TEXT] [--attach PATH]... [--now] [--no-ping] [--reply-to MESSAGE] [--json]
 callboard group create <name> [--members a,b,c] [--open] [--project P] [--json]
 callboard group join <name> [--json]             # join a group created with --open
@@ -52,7 +54,7 @@ callboard mail reply <message-id> [TEXT] [--attach PATH]... [--urgent] [--json] 
 callboard inbox [--json]                          # unread counts, mentions first
 callboard read <ref> [--peek] [--json]            # print unread and mark it read
 callboard history <ref> [--limit N] [--json]
-callboard receipts <message-id> [--json]
+callboard receipts <message-or-invitation-id> [--json]
 callboard attachment get <attachment-id> [--out PATH] [--json]   # print the stored path, or copy it
 callboard doctor [--reping] [--prune] [--json]    # check the store, data directory, bellhop, routes and config
 callboard log [TEXT...] [-n N] [--errors] [--json] # what callboard did lately, from its trace file
@@ -61,7 +63,8 @@ callboard admin audit [--limit N] [--json]        # flags, rejections and checke
 callboard --version
 ```
 
-`<ref>` is `@handle`, `group:<name>`, `mail:<id>` or a message id `cb_…`. `--as HANDLE` (before or
+`<ref>` is `@handle`, `group:<name>`, `mail:<id>` or a message id `cb_…`. `read` also accepts
+an invitation id `ci_…`. `--as HANDLE` (before or
 after the command) or `$CALLBOARD_AS` acts as a given handle; otherwise callboard asks
 `bellhop whoami` which session it runs in. Both are for a person at a terminal: never export
 `CALLBOARD_AS` in a shell that starts agents, since every agent started from it would act as you.

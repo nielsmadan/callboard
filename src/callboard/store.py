@@ -5,12 +5,19 @@ import stat
 import time
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Protocol
 
 from callboard.errors import CallboardError
-from callboard.models import AuditOutcome, JoinOutcome, Message, Participant, ParticipantKind
+from callboard.models import (
+    AuditOutcome,
+    Invitation,
+    JoinOutcome,
+    Message,
+    Participant,
+    ParticipantKind,
+)
 
 BUSY_TIMEOUT_SECONDS = 30.0
 WAL_RETRY_SECONDS = 0.02
@@ -126,6 +133,34 @@ SCHEMA_V5: tuple[str, ...] = (
 MIGRATIONS: tuple[tuple[str, ...], ...] = (SCHEMA_V1, SCHEMA_V2, SCHEMA_V3, SCHEMA_V4, SCHEMA_V5)
 
 
+INVITATIONS_V1: tuple[str, ...] = (
+    """CREATE TABLE IF NOT EXISTS invitations (
+  id TEXT PRIMARY KEY,
+  sender TEXT NOT NULL REFERENCES participants (handle),
+  session_id TEXT NOT NULL,
+  recipient TEXT REFERENCES participants (handle),
+  body TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  ping_state TEXT NOT NULL DEFAULT 'pending'
+    CHECK (ping_state IN ('pending', 'sending', 'sent', 'confirmed', 'read', 'failed')),
+  bellhop_id TEXT,
+  read_at TEXT
+)""",
+    (
+        "CREATE INDEX IF NOT EXISTS invitations_unlinked ON invitations (session_id)"
+        " WHERE recipient IS NULL"
+    ),
+    (
+        "ALTER TABLE invitations ADD COLUMN effective_ping TEXT"
+        " CHECK (effective_ping IN ('hold', 'idle', 'now'))"
+    ),
+    (
+        "CREATE INDEX invitations_pending_ring ON invitations (created_at, id)"
+        " WHERE ping_state = 'pending' AND bellhop_id IS NULL"
+    ),
+)
+
+
 def has_screening_audit(conn: sqlite3.Connection) -> bool:
     return (
         conn.execute(
@@ -237,7 +272,22 @@ def schema_version(conn: sqlite3.Connection) -> int:
     ).fetchone()
     if meta is None:
         return 0
-    row = conn.execute("SELECT value FROM meta WHERE key = 'schema_version'").fetchone()
+    row = conn.execute(
+        """SELECT CASE WHEN value = '4'
+          AND EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'invitations')
+          AND NOT EXISTS (
+              SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'peer_directory'
+          )
+          AND NOT EXISTS (
+              SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'screening_audit'
+          )
+          AND NOT EXISTS (
+              SELECT 1 FROM pragma_table_info('participants') WHERE name = 'pruned_at'
+          )
+          AND NOT EXISTS (SELECT 1 FROM meta WHERE key = 'invitations_schema_version')
+        THEN '3' ELSE value END
+        FROM meta WHERE key = 'schema_version'"""
+    ).fetchone()
     return int(row[0]) if row else 0
 
 
@@ -274,6 +324,30 @@ def migrate(conn: sqlite3.Connection, migrations: Sequence[Sequence[str]] = MIGR
             _apply(conn, version, statements)
 
 
+def _invitation_schema_current(conn: sqlite3.Connection) -> bool:
+    row = conn.execute("SELECT value FROM meta WHERE key = 'invitations_schema_version'").fetchone()
+    if row is None:
+        return False
+    version = int(row[0])
+    if version != 1:
+        raise CallboardError(
+            f"invitation schema version {version} is unsupported; upgrade callboard",
+            code="schema_too_new",
+        )
+    return True
+
+
+def migrate_invitations(conn: sqlite3.Connection) -> None:
+    if _invitation_schema_current(conn):
+        return
+    with write(conn):
+        if _invitation_schema_current(conn):
+            return
+        for statement in INVITATIONS_V1:
+            conn.execute(statement)
+        conn.execute("INSERT INTO meta (key, value) VALUES ('invitations_schema_version', '1')")
+
+
 def _keep_private(path: Path) -> None:
     mode = stat.S_IMODE(path.stat().st_mode)
     if mode & 0o077:
@@ -293,6 +367,7 @@ def open_store(path: Path) -> sqlite3.Connection:
         ) from error
     try:
         migrate(conn)
+        migrate_invitations(conn)
     except sqlite3.Error as error:
         conn.close()
         raise CallboardError(
@@ -350,8 +425,23 @@ def participant(
     return None if row is None else _participant(row)
 
 
+def _has_participant_activity(conn: sqlite3.Connection) -> bool:
+    return (
+        conn.execute(
+            "SELECT 1 FROM pragma_table_info('participants') WHERE name = 'pruned_at'"
+        ).fetchone()
+        is not None
+    )
+
+
 def participants(conn: sqlite3.Connection) -> list[Participant]:
-    rows = conn.execute("SELECT * FROM participants WHERE pruned_at IS NULL ORDER BY handle")
+    with read_transaction(conn):
+        query = (
+            "SELECT * FROM participants WHERE pruned_at IS NULL ORDER BY handle"
+            if _has_participant_activity(conn)
+            else "SELECT *, NULL AS pruned_at FROM participants ORDER BY handle"
+        )
+        rows = conn.execute(query).fetchall()
     return [_participant(row) for row in rows]
 
 
@@ -396,13 +486,7 @@ _LEGACY_PRUNE_CANDIDATES = f"{_LEGACY_ACTIVITY}\n{_LEGACY_CANDIDATE_FILTER}"
 
 def prune_candidates(conn: sqlite3.Connection, cutoff: str) -> list[PruneCandidate]:
     with read_transaction(conn):
-        query = (
-            _PRUNE_CANDIDATES
-            if conn.execute(
-                "SELECT 1 FROM pragma_table_info('participants') WHERE name = 'pruned_at'"
-            ).fetchone()
-            else _LEGACY_PRUNE_CANDIDATES
-        )
+        query = _PRUNE_CANDIDATES if _has_participant_activity(conn) else _LEGACY_PRUNE_CANDIDATES
         rows = conn.execute(query, (cutoff,)).fetchall()
     return [PruneCandidate(row["handle"], row["route"], row["last_active_at"]) for row in rows]
 
@@ -424,6 +508,58 @@ def prune_participants(
             ).rowcount
             == 1
         ]
+
+
+def require_invitation(conn: sqlite3.Connection, identifier: str) -> Invitation:
+    row = conn.execute("SELECT * FROM invitations WHERE id = ?", (identifier,)).fetchone()
+    if row is None:
+        raise CallboardError(f"no invitation {identifier}", code="message_not_found")
+    return Invitation(
+        row["id"],
+        row["sender"],
+        row["session_id"],
+        row["body"],
+        row["created_at"],
+        row["recipient"],
+        row["ping_state"],
+        row["bellhop_id"],
+        row["read_at"],
+        row["effective_ping"],
+    )
+
+
+def invitation_with_current_receipt(conn: sqlite3.Connection, item: Invitation) -> Invitation:
+    row = conn.execute(
+        "SELECT recipient, ping_state, bellhop_id, read_at, effective_ping"
+        " FROM invitations WHERE id = ?",
+        (item.id,),
+    ).fetchone()
+    if row is None:
+        raise CallboardError(f"no invitation {item.id}", code="message_not_found")
+    return replace(
+        item,
+        recipient=row["recipient"],
+        ping_state=row["ping_state"],
+        bellhop_id=row["bellhop_id"],
+        read_at=row["read_at"],
+        effective_ping=row["effective_ping"],
+    )
+
+
+def insert_invitation(conn: sqlite3.Connection, item: Invitation) -> None:
+    conn.execute(
+        "INSERT INTO invitations (id, sender, session_id, recipient, body, created_at)"
+        " VALUES (?, ?, ?, ?, ?, ?)",
+        (item.id, item.sender, item.session_id, item.recipient, item.body, item.created_at),
+    )
+
+
+def mark_invitation_read(conn: sqlite3.Connection, identifier: str, now: str) -> None:
+    with write(conn):
+        conn.execute(
+            "UPDATE invitations SET read_at = ? WHERE id = ? AND read_at IS NULL",
+            (now, identifier),
+        )
 
 
 def taken(
@@ -453,6 +589,7 @@ class Session:
     routes: tuple[str, ...] = ()
     live_routes: frozenset[str] | None = None
     unknown: str = "not checked"
+    session_id: str | None = None
 
 
 def join_participant(
@@ -488,5 +625,10 @@ def join_participant(
             " last_active_at = max(coalesce(last_active_at, created_at), excluded.last_active_at)",
             (handle, kind, route, now, now),
         )
+        if session.session_id is not None:
+            conn.execute(
+                "UPDATE invitations SET recipient = ? WHERE session_id = ? AND recipient IS NULL",
+                (handle, session.session_id),
+            )
     created_at = previous.created_at if previous else now
     return JoinOutcome(Participant(handle, kind, route, created_at), previous, displaced)

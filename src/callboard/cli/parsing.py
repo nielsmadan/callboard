@@ -56,6 +56,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     prune.add_argument("--dry-run", action="store_true", help="list eligible handles")
     prune.add_argument("--json", action="store_true", help="print one JSON object")
+    _add_session_commands(commands)
     doctor = commands.add_parser(
         "doctor", parents=[_as_flag()], help="check the store, data directory and bellhop"
     )
@@ -85,6 +86,28 @@ def build_parser() -> argparse.ArgumentParser:
     _add_admin(commands)
     _add_security(commands)
     return parser
+
+
+def _session_filters(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--session", metavar="ID", help="match an exact live session id")
+    parser.add_argument("--title", help="match an exact session title")
+    parser.add_argument("--cwd", metavar="PATH", help="match a session working directory")
+
+
+def _add_session_commands(commands: "argparse._SubParsersAction[_Parser]") -> None:
+    sessions = commands.add_parser("sessions", help="list live sessions and their handles")
+    _session_filters(sessions)
+    output = sessions.add_mutually_exclusive_group()
+    output.add_argument("--json", action="store_true", help="print one JSON object")
+    output.add_argument(
+        "--field", choices=("session_id", "cwd", "handle"), help="print one field from one match"
+    )
+    invite = commands.add_parser("invite", parents=[_as_flag()], help="invite a live session")
+    _session_filters(invite)
+    invite.add_argument(
+        "text", nargs="?", metavar="TEXT", help="invitation text; stdin when omitted"
+    )
+    invite.add_argument("--json", action="store_true", help="print one JSON object")
 
 
 MAX_LIMIT = 1_000_000
@@ -202,7 +225,7 @@ def _add_reading(commands: "argparse._SubParsersAction[_Parser]") -> None:
     read = commands.add_parser(
         "read", parents=[_as_flag()], help="print unread messages and mark them read"
     )
-    read.add_argument("ref", help="@handle, group:<name>, mail:<id> or a message id")
+    read.add_argument("ref", help="@handle, group:<name>, mail:<id>, a message or an invitation id")
     read.add_argument("--peek", action="store_true", help="do not mark anything read")
     read.add_argument("--json", action="store_true", help="print one JSON object")
     history = commands.add_parser(
@@ -214,7 +237,7 @@ def _add_reading(commands: "argparse._SubParsersAction[_Parser]") -> None:
     receipts = commands.add_parser(
         "receipts", parents=[_as_flag()], help="ping and read state per recipient"
     )
-    receipts.add_argument("message_id", metavar="MESSAGE")
+    receipts.add_argument("message_id", metavar="MESSAGE", help="message or invitation id")
     receipts.add_argument("--json", action="store_true", help="print one JSON object")
     attachment = commands.add_parser("attachment", parents=[_as_flag()], help="fetch attachments")
     files = attachment.add_subparsers(dest="action", metavar="ACTION", parser_class=_Parser)
@@ -311,7 +334,7 @@ def _utf8(argument: str) -> bool:
     return True
 
 
-TEXT_COMMANDS = (("dm",), ("group", "send"), ("mail", "send"), ("mail", "reply"))
+TEXT_COMMANDS = (("dm",), ("invite",), ("group", "send"), ("mail", "send"), ("mail", "reply"))
 
 
 def _words(argv: Sequence[str]) -> list[str]:

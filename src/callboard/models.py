@@ -54,6 +54,29 @@ class BellhopSession:
 
 
 @dataclass(frozen=True)
+class LiveSession(BellhopSession):
+    harness: str
+    title: str | None
+    cwd: str | None
+    reachable: bool
+    reachability_checked: bool
+
+
+@dataclass(frozen=True)
+class Invitation:
+    id: str
+    sender: str
+    session_id: str
+    body: str
+    created_at: str
+    recipient: str | None = None
+    ping_state: PingState = "pending"
+    bellhop_id: str | None = None
+    read_at: str | None = None
+    effective_ping: str | None = None
+
+
+@dataclass(frozen=True)
 class Conversation:
     id: str
     kind: ConversationKind

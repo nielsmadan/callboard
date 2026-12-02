@@ -54,15 +54,17 @@ def _session(bell: Caller) -> BellhopSession:
 
 
 def _checked(
-    routes: tuple[str, ...], previous: Participant | None, human: bool, runtime: Runtime
+    session: BellhopSession | None, previous: Participant | None, runtime: Runtime
 ) -> Session:
-    if not human or previous is None or previous.kind != "agent" or not previous.route:
-        return Session(routes)
+    if session is not None:
+        return Session(session_routes(session), session_id=session.session_id)
+    if previous is None or previous.kind != "agent" or not previous.route:
+        return Session()
     try:
         check = verified_routes if previous.pruned_at is not None else live_routes
-        return Session(routes, check(bellhop(runtime, settings(runtime))))
+        return Session(live_routes=check(bellhop(runtime, settings(runtime))))
     except CallboardError as error:
-        return Session(routes, None, str(error))
+        return Session(unknown=str(error))
 
 
 def join(args: argparse.Namespace, runtime: Runtime) -> int:
@@ -75,10 +77,9 @@ def join(args: argparse.Namespace, runtime: Runtime) -> int:
     kind: ParticipantKind = "human" if args.human else "agent"
     session = None if args.human else _session(bellhop(runtime, settings(runtime)))
     route = None if session is None else route_of(session)
-    routes = () if session is None else session_routes(session)
     with closing(open_store(store_path(env))) as conn:
         previous = participant(conn, handle, include_pruned=True)
-        checked = _checked(routes, previous, args.human, runtime)
+        checked = _checked(session, previous, runtime)
         outcome = join_participant(conn, handle, kind, route, runtime.clock(), checked)
     current, previous = outcome.current, outcome.previous
     rebound = previous is not None and (previous.kind, previous.route) != (

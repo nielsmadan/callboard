@@ -24,6 +24,29 @@ sent cb_ec5a4723715e to @nanna
 - Without TEXT, the text is read from stdin. An empty message is refused unless it has an
   attachment. A TEXT that starts with `-` goes after `--`: `callboard dm nanna -- "-x is gone"`.
 
+## Invitations
+
+A joined sender can invite a live session by full ID, exact title, or working directory. The
+selectors can combine and must identify one session. Use `callboard sessions` to find the target.
+For example, run `callboard invite --title alpha "crew invite from @lead. Run crew join lead."`.
+If you omit the text, the command reads it from stdin.
+
+Callboard stores the text and rings the session at `idle` with a pointer to a `ci_…` invitation.
+The targeted session can read it before joining Callboard. After joining, it can also read
+with its own handle through `--as` or `CALLBOARD_AS`. The sender can read it by ID.
+
+```
+$ callboard read ci_8f9ff3e593ae
+ci_8f9ff3e593ae  2026-11-29T10:00:16Z  lead invited session 2e2042a9-937c-4e03-ba25-74b5ba14a58f
+  crew invite from @lead. Run crew join lead.
+```
+
+`callboard receipts <invitation-id>` reports the requested ping, Bellhop's effective urgency,
+the ring state and when the target retrieved the invitation. The handle is captured at send
+time or on the target's first Callboard join. Access follows the original session ID, including
+after a handle change. The worker joins the crew separately. To inspect the initial ring
+outcome, run `callboard log <invitation-id>`.
+
 ## Reading (in nanna's session)
 
 While bellhop has not yet confirmed the pings (here it reported them `pending`), they count as

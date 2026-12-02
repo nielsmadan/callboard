@@ -15,12 +15,14 @@ from callboard.store import (
     enable_wal,
     join_participant,
     migrate,
+    migrate_invitations,
     open_readonly,
     open_store,
     prune_candidates,
     prune_participants,
     read_transaction,
     record_agent_activity,
+    require_invitation,
     schema_version,
     write,
 )
@@ -29,6 +31,7 @@ from helpers import CLOCK, NEXT_WEEK
 TABLES = [
     "attachments",
     "conversations",
+    "invitations",
     "members",
     "mentions",
     "messages",
@@ -88,6 +91,51 @@ def test_a_later_migration_is_applied_forward_once(tmp_path: Path) -> None:
         assert columns[-1] == "note"
     finally:
         conn.close()
+
+
+def test_an_invitation_only_v4_store_gains_participant_activity(tmp_path: Path) -> None:
+    path = tmp_path / "callboard.sqlite"
+    with closing(connect(path)) as conn:
+        migrate(conn, MIGRATIONS[:3])
+        conn.executescript(
+            """CREATE TABLE invitations (
+                id TEXT PRIMARY KEY,
+                sender TEXT NOT NULL REFERENCES participants (handle),
+                session_id TEXT NOT NULL,
+                recipient TEXT REFERENCES participants (handle),
+                body TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                ping_state TEXT NOT NULL DEFAULT 'pending',
+                bellhop_id TEXT,
+                read_at TEXT
+            );
+            UPDATE meta SET value = '4' WHERE key = 'schema_version';
+            INSERT INTO participants VALUES ('lead', 'human', NULL, 't');
+            INSERT INTO invitations VALUES (
+                'ci_000000000001', 'lead', 'session', NULL, 'crew invite', 't',
+                'sent', 'bh_000000000001', 'later'
+            );"""
+        )
+    with closing(open_store(path)) as conn:
+        migrate_invitations(conn)
+        item = require_invitation(conn, "ci_000000000001")
+        assert (item.body, item.ping_state, item.bellhop_id, item.read_at, item.effective_ping) == (
+            "crew invite",
+            "sent",
+            "bh_000000000001",
+            "later",
+            None,
+        )
+        assert dict(conn.execute("SELECT key, value FROM meta").fetchall()) == {
+            "schema_version": str(len(MIGRATIONS)),
+            "invitations_schema_version": "1",
+        }
+        assert tuple(
+            conn.execute("SELECT last_active_at, pruned_at FROM participants").fetchone()
+        ) == (
+            "t",
+            None,
+        )
 
 
 def test_a_newer_schema_is_refused(tmp_path: Path) -> None:

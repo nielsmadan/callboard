@@ -181,6 +181,43 @@ def test_sent_trace_records_warning_count_without_bellhop_warning_text(
     assert marker not in trace_path(os.environ).read_text()
 
 
+def test_invitation_trace_records_only_the_operation_and_warning_count(
+    traced: Callboard, bellhop: FakeBellhop
+) -> None:
+    seed(("lead", None))
+    bellhop.replay("sessions", "sessions.json")
+    marker = "invitation content sample"
+    bellhop.respond(
+        "send",
+        {
+            "schema_version": 1,
+            "status": "ok",
+            "warnings": [marker],
+            "message": {
+                "id": "bh_000000000001",
+                "state": "confirmed",
+                "target": {
+                    "kind": "session",
+                    "session_id": "2e2042a9-937c-4e03-ba25-74b5ba14a58f",
+                },
+            },
+        },
+    )
+
+    sent = traced("invite", "--as", "lead", "--title", "alpha", marker, "--json")
+
+    assert sent.code == 0
+    invitation_id = sent.json()["invitation"]["id"]
+    [invited, command] = events(traced)
+    assert (invited["event"], invited["invitation"], invited["warning_count"]) == (
+        "invited",
+        invitation_id,
+        1,
+    )
+    assert (command["event"], command["argv"], command["exit"]) == ("command", ["invite"], 0)
+    assert marker not in trace_path(os.environ).read_text()
+
+
 def test_errors_keeps_only_what_went_wrong(traced: Callboard) -> None:
     seed(("enki", "enki"))
     traced("--as", "enki", "who", "--json")

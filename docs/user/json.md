@@ -27,7 +27,8 @@ Failure:
 
 When a send command stored its message and then failed (the store became unwritable while
 recording ping results, for example), the error envelope also carries the stored `message` in the
-send shape below, with empty `receipts`. Keys are snake_case. Times are ISO-8601 UTC (`2026-11-14T09:00:00Z`). Usage errors are reported
+send shape below, with empty `receipts`. A failed session selection can include discovery
+`warnings` alongside the error. Keys are snake_case. Times are ISO-8601 UTC (`2026-11-14T09:00:00Z`). Usage errors are reported
 in this envelope too, whenever `--json` appears on the command line.
 
 ## Exit codes and error codes
@@ -37,7 +38,7 @@ in this envelope too, whenever `--json` appears on the command line.
 | 0 | ok | — |
 | 1 | failure | `attachment_missing`, `bellhop_failed`, `doctor_failed`, `group_closed`, `group_exists`, `handle_taken`, `internal_error`, `invalid_environment`, `no_active_recipients`, `schema_too_new`, `screening_input_too_large`, `screening_rejected`, `screening_unavailable`, `store_unavailable` |
 | 2 | usage | `invalid_config`, `usage` |
-| 3 | not found or ambiguous | `attachment_not_found`, `conversation_not_found`, `identity_ambiguous`, `identity_not_found`, `message_not_found`, `not_a_member`, `not_in_session`, `unknown_handle` |
+| 3 | not found or ambiguous | `attachment_not_found`, `conversation_not_found`, `identity_ambiguous`, `identity_not_found`, `message_not_found`, `not_a_member`, `not_in_session`, `session_ambiguous`, `session_field_missing`, `session_not_found`, `unknown_handle` |
 | 4 | no usable route | — (callboard rings with `--or-hold`, so bellhop's exit 4 becomes a warning) |
 | 5 | hls unavailable | `hls_unavailable` |
 | 130 | interrupted | `interrupted` |
@@ -53,6 +54,10 @@ in this envelope too, whenever `--json` appears on the command line.
   the caller in more than one live session; pass `--as`.
 - `unknown_handle`: `--as`, `$CALLBOARD_AS`, a recipient or a group member names no active participant.
 - `no_active_recipients`: a mail reply has zero other active thread members.
+- `session_not_found`: a command required one live session and the filters matched none.
+- `session_ambiguous`: a command required one live session and the filters matched multiple.
+  The error envelope includes `candidates` with each session's ID, title and working directory.
+- `session_field_missing`: the sole matched live session lacks the field requested by `--field`.
 - `store_unavailable`: the store cannot be created, opened, written or migrated.
 - `schema_too_new`: the store was written by a newer callboard.
 - `internal_error`: an unexpected failure; the message names the Python exception. Please report
@@ -124,6 +129,42 @@ the id itself.
 was found: `"--as"`, `"CALLBOARD_AS"` or `"session"` (`bellhop whoami`), or `null` with `you`. In that case,
 ambiguity, an hls outage or a bellhop failure is reported in `warnings`. `participants` lists active
 participants sorted by handle.
+
+## `callboard sessions --json`
+
+```json
+{"schema_version": 1, "status": "ok", "warnings": [], "sessions": [{"session_id": "2e2042a9-937c-4e03-ba25-74b5ba14a58f", "harness": "claude", "title": "alpha", "cwd": "/work/alpha", "handle": null, "reachable": true, "reachability_checked": true}]}
+```
+
+`sessions` contains all the live sessions matching the exact filters. It is empty when none
+match. `title`, `cwd`, and `handle` can be `null`. When `reachability_checked` is `false`,
+`reachable` is `false` and the route is unchecked. When Callboard falls back to filtering an
+older Bellhop listing, warnings prefixed with `unfiltered bellhop sessions` describe the full
+listing.
+
+## `callboard invite --session <id> --json`
+
+```json
+{"schema_version": 1, "status": "ok", "warnings": [], "invitation": {"id": "ci_8f9ff3e593ae", "sender": "lead", "session_id": "2e2042a9-937c-4e03-ba25-74b5ba14a58f", "recipient": null, "body": "crew invite from @lead. Run crew join lead.", "created_at": "2026-11-29T10:00:16Z"}, "receipts": [{"recipient": null, "ping": "idle", "effective_ping": "idle", "ping_state": "confirmed", "bellhop_id": "bh_000000000001", "inline": false, "read_at": null}]}
+```
+
+`recipient` records the Callboard handle at send time or the invited session's first join.
+It is `null` until a handle is recorded. Access follows the original `session_id`.
+
+The receipt describes the pointer that Bellhop delivers. `ping` is the requested urgency
+(`idle`). `effective_ping` is the urgency recorded by Bellhop, such as `hold` when the route
+is unavailable. It is `null` until Callboard has an urgency from Bellhop. The receipt records
+`read_at` when the invited session first retrieves the text with `read` without `--peek`.
+Callboard records that time before writing the body to stdout.
+
+Exit 0 means the invitation was stored. Delivery failures appear in `warnings` and the
+receipt. A store error or interruption while recording the ring after the invitation was
+committed includes `invitation` in the error envelope. Its `id` identifies the saved invitation.
+
+`callboard receipts <invitation-id> --json` uses the same envelope. It checks Bellhop for
+pending delivery within 15 minutes of creation. For older invitations, it returns the
+stored delivery state and the latest saved `recipient` and `read_at`.
+`callboard read <invitation-id> --json` returns `invitation` and `peek`.
 
 ## `callboard join <handle> --json`
 
@@ -197,7 +238,8 @@ A `command` event has `exit`, `ms` and `code` when it failed. Send commands stor
 operation in `argv`. Other recognized commands also carry `argv`, `cwd`, `as` when set, and `error`
 when they fail. A `sent` event has `message`, `conversation`, `sender`, `receipts` (the shared
 receipt objects as they stood after the ring), `flagged` for flagged messages, and `warning_count`
-when a send has warnings. The fields are for people and may grow.
+when a send has warnings. An `invited` event records the invitation ID, target session, delivery
+state and warning count. The fields are for people and may grow.
 
 ## `callboard doctor --json`
 

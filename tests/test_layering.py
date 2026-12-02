@@ -41,14 +41,14 @@ IMPORTS_ALLOWED: Mapping[str, frozenset[str]] = {
     "store": frozenset({"errors", "models"}),
     "trace": frozenset({"models", "paths"}),
     "security": frozenset({"codes", "config", "errors"}),
-    "identity": frozenset({"bellhop_client", "errors", "models", "store"}),
+    "identity": frozenset({"bellhop_client", "codes", "errors", "models", "store"}),
     "conversations": frozenset({"errors", "models", "refs", "store"}),
     "receipts": frozenset({"conversations", "models"}),
     "messages": frozenset(
         {"attachments", "conversations", "errors", "mentions", "models", "receipts", "store"}
     ),
     "mail": frozenset({"conversations", "errors", "messages", "models", "receipts", "store"}),
-    "ping": frozenset({"bellhop_client", "errors", "models", "store", "text"}),
+    "ping": frozenset({"bellhop_client", "errors", "models", "refs", "store", "text"}),
     "observe": frozenset({"attachments", "conversations", "messages", "models", "store"}),
     "cli": frozenset(
         {
@@ -88,19 +88,23 @@ SIBLING_IMPORTS_ALLOWED: Mapping[str, Mapping[str, frozenset[str]]] = {
         "log": frozenset({"presentation"}),
         "admin": frozenset({"presentation", "rendering"}),
         "chat": frozenset({"context", "presentation", "rendering"}),
-        "reading": frozenset({"context", "presentation", "rendering"}),
+        "reading": frozenset({"context", "invitations", "presentation", "rendering"}),
         "security": frozenset({"parsing", "presentation"}),
+        "sessions": frozenset({"context", "presentation"}),
+        "invitations": frozenset({"context", "presentation", "rendering", "sessions"}),
         "dispatch": frozenset(
             {
                 "admin",
                 "chat",
                 "commands",
                 "doctor",
+                "invitations",
                 "log",
                 "parsing",
                 "presentation",
                 "reading",
                 "security",
+                "sessions",
             }
         ),
         "__init__": frozenset({"dispatch", "parsing", "presentation"}),

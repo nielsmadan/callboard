@@ -8,11 +8,13 @@ from callboard.cli.admin import admin
 from callboard.cli.chat import dm, group, mail
 from callboard.cli.commands import join, prune, who
 from callboard.cli.doctor import doctor
+from callboard.cli.invitations import invite
 from callboard.cli.log import log
 from callboard.cli.parsing import TEXT_COMMANDS, json_requested, parse, text_operation
 from callboard.cli.presentation import report_error
 from callboard.cli.reading import attachment, history, inbox, read, receipts
 from callboard.cli.security import security
+from callboard.cli.sessions import sessions
 from callboard.errors import CallboardError
 from callboard.models import Runtime
 from callboard.trace import working_directory
@@ -27,6 +29,7 @@ COMMANDS: Mapping[str, Command] = {
     "group": group,
     "history": history,
     "inbox": inbox,
+    "invite": invite,
     "join": join,
     "log": log,
     "mail": mail,
@@ -34,6 +37,7 @@ COMMANDS: Mapping[str, Command] = {
     "read": read,
     "receipts": receipts,
     "security": security,
+    "sessions": sessions,
     "who": who,
 }
 

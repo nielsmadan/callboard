@@ -1,19 +1,24 @@
 import re
 import sqlite3
-from collections.abc import Mapping
+from collections import defaultdict
+from collections.abc import Callable, Mapping, Sequence
 
 from callboard.bellhop_client import (
     Caller,
     call,
+    error_code,
     parse_agent_inventory,
     parse_agents,
+    parse_live_sessions,
     parse_session_inventory,
     parse_sessions,
     parse_whoami,
     require_ok,
+    warnings_of,
 )
+from callboard.codes import USAGE_EXIT
 from callboard.errors import CallboardError
-from callboard.models import BellhopSession, Participant
+from callboard.models import BellhopSession, LiveSession, Participant
 from callboard.store import participant, participants_with_route
 
 HANDLE_LIMIT = 64
@@ -58,6 +63,31 @@ def verified_routes(caller: Caller) -> frozenset[str]:
     )
 
 
+def live_sessions(
+    caller: Caller,
+    *,
+    session_id: str | None,
+    title: str | None,
+    cwd: str | None,
+    probe: bool,
+) -> tuple[list[LiveSession], list[str]]:
+    filters = [
+        f"--{key}={value}"
+        for key, value in (("session", session_id), ("title", title), ("cwd", cwd))
+        if value is not None
+    ]
+    options = [*filters, *([] if probe else ["--no-probe"])]
+    reply = call(caller, ["sessions", "--json", *options])
+    legacy = (
+        bool(options) and reply.exit_code == USAGE_EXIT and error_code(reply.payload) == "usage"
+    )
+    payload = _bellhop("sessions", caller) if legacy else require_ok(reply, "sessions")
+    warnings = warnings_of(payload)
+    if legacy:
+        warnings = [f"unfiltered bellhop sessions: {warning}" for warning in warnings]
+    return parse_live_sessions(payload), warnings
+
+
 def route_of(session: BellhopSession) -> str:
     return session.agent or session.session_id
 
@@ -72,9 +102,11 @@ def _explicit(conn: sqlite3.Connection, handle: str, source: str) -> Participant
     return found
 
 
-def _joined(conn: sqlite3.Connection, session: BellhopSession) -> Participant:
+def _participant_for(
+    session: BellhopSession, lookup: Callable[[str], Sequence[Participant]]
+) -> Participant | None:
     for route in session_routes(session):
-        matches = participants_with_route(conn, route)
+        matches = lookup(route)
         if len(matches) > 1:
             handles = ", ".join(match.handle for match in matches)
             raise CallboardError(
@@ -83,9 +115,33 @@ def _joined(conn: sqlite3.Connection, session: BellhopSession) -> Participant:
             )
         if matches:
             return matches[0]
-    raise CallboardError(
-        f"this session has not joined callboard; {JOIN_HINT}", code="identity_not_found"
-    )
+    return None
+
+
+def participant_for_session(
+    conn: sqlite3.Connection, session: BellhopSession
+) -> Participant | None:
+    return _participant_for(session, lambda route: participants_with_route(conn, route))
+
+
+def session_handles(
+    sessions: Sequence[LiveSession], members: Sequence[Participant]
+) -> tuple[dict[str, str], list[str]]:
+    by_route: dict[str, list[Participant]] = defaultdict(list)
+    for participant_row in members:
+        if participant_row.route is not None:
+            by_route[participant_row.route].append(participant_row)
+    handles: dict[str, str] = {}
+    warnings: list[str] = []
+    for session in sessions:
+        try:
+            member = _participant_for(session, lambda route: by_route.get(route, ()))
+        except CallboardError as error:
+            warnings.append(f"{session.session_id}: {error}")
+        else:
+            if member is not None:
+                handles[session.session_id] = member.handle
+    return handles, warnings
 
 
 def identity_source(as_handle: str | None, env: Mapping[str, str]) -> str:
@@ -98,17 +154,25 @@ def session_routes(session: BellhopSession) -> tuple[str, ...]:
     return tuple(route for route in (session.agent, session.session_id) if route)
 
 
-def resolve_caller(conn: sqlite3.Connection, as_handle: str | None, caller: Caller) -> Participant:
-    if as_handle:
-        return _explicit(conn, as_handle, "--as")
-    if caller.env.get("CALLBOARD_AS"):
-        return _explicit(conn, caller.env["CALLBOARD_AS"], "CALLBOARD_AS")
+def caller_session(caller: Caller) -> BellhopSession:
     try:
-        session = whoami(caller)
+        return whoami(caller)
     except CallboardError as error:
         if error.code != "not_in_session":
             raise
         raise CallboardError(
             f"cannot tell who you are; {error}; {JOIN_HINT}", code="identity_not_found"
         ) from error
-    return _joined(conn, session)
+
+
+def resolve_caller(conn: sqlite3.Connection, as_handle: str | None, caller: Caller) -> Participant:
+    if as_handle:
+        return _explicit(conn, as_handle, "--as")
+    if caller.env.get("CALLBOARD_AS"):
+        return _explicit(conn, caller.env["CALLBOARD_AS"], "CALLBOARD_AS")
+    found = participant_for_session(conn, caller_session(caller))
+    if found is None:
+        raise CallboardError(
+            f"this session has not joined callboard; {JOIN_HINT}", code="identity_not_found"
+        )
+    return found

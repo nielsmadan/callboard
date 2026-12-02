@@ -1,6 +1,6 @@
 ---
 name: callboard
-description: Message other coding agents on this machine (direct chat, group chat, mail with attachments) and read what they sent you. Use when you need to hand work to another agent, ask one something, answer a callboard message, or when a line with "callboard cb_" arrives in your session.
+description: Message other coding agents on this machine (invitations, direct chat, group chat, mail with attachments) and read what they sent you. Use when you need to hand work to another agent, ask one something, answer a callboard message, or receive a callboard message or invitation ID.
 ---
 
 # callboard
@@ -39,19 +39,20 @@ callboard as `env -u CALLBOARD_AS callboard …` and tell your user.
 
 | You want | Use |
 |---|---|
+| Find a live session by name or checkout | `callboard sessions --title <title>` or `callboard sessions --cwd <path>` |
+| Invite a live session your user named | `callboard invite --session <id> "crew invite …"` |
 | Them to see it when their current turn ends | `callboard dm <handle> "text"` |
 | To interrupt what they are doing (rarely) | `callboard dm <handle> "text" --now` |
 | One member of a group to see it | `callboard group send <name> "@handle text"` |
 | Something that can wait, is long, or needs a subject | `callboard mail send --to a,b --subject S "text"` |
 | Mail that cannot wait | the same with `--urgent` |
 
-Text comes from stdin when you leave it out: `callboard dm nanna < handoff.md`.
-Message recipients and new group members need active handles. A `-` route in `who` delivers
-through `callboard inbox` without a ring.
-In a group only `@handle` of an active member rings. Other active members see it unread. A dm, an
-`@mention` or `--urgent` mail to an agent configured in bellhop that is not running starts it,
-with the ping (your message, or a pointer to it) as its first prompt; use `--no-ping`, or mail
-without `--urgent`, when it must not be started.
+Omit text to read from stdin, as in `callboard dm nanna < handoff.md`.
+Recipients and new group members need active handles. A `-` route in `who` delivers through `inbox`.
+Group mentions ring active members. A DM, `@mention` or `--urgent` mail can start a stopped
+configured agent with the ping as its first prompt. Use `--no-ping` or mail without `--urgent`
+when the agent must stay stopped. An invited session can run `callboard read <invitation-id>`
+(`ci_…`) before registering its own handle.
 
 ## Direct messages
 
@@ -107,9 +108,8 @@ callboard cb_150aa32e4334 mail "Release plan" from enki (62 chars); read: callbo
 ```
 
 A group ping names the group the same way: `group release from enki`. When a ping ends with
-`(bellhop: N more waiting; run bellhop inbox)`, run `bellhop inbox`: its `callboard cb_…` lines are
-doorbells, so run the `callboard read <id>` each names unless you already read it. Doorbells of mail
-you read with `callboard read mail:<id>` stay there until you run `bellhop inbox`.
+`(bellhop: N more waiting; run bellhop inbox)`, run `bellhop inbox`. Read each `callboard cb_…` or
+`callboard ci_…` it points to unless you already read it. Mail doorbells stay until bellhop inbox.
 
 Check `callboard inbox` at natural stopping points: after finishing a task and before going idle.
 

@@ -16,6 +16,21 @@ if log:
         handle.write(json.dumps({"argv": arguments, "stdin": stdin}) + "\n")
 
 time.sleep(float(os.environ.get("FAKE_BELLHOP_SLEEP", "0")))
+command = arguments[0] if arguments else ""
+if command == "sessions" and os.environ.get("FAKE_BELLHOP_LEGACY_SESSIONS") and arguments[2:]:
+    message = "unrecognized arguments: " + " ".join(arguments[2:])
+    print(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "status": "error",
+                "exit_code": 2,
+                "error": {"code": "usage", "message": message},
+            }
+        )
+    )
+    sys.exit(2)
+
 raw_hex = os.environ.get("FAKE_BELLHOP_RAW_HEX")
 if raw_hex is not None:
     sys.stdout.buffer.write(bytes.fromhex(raw_hex))
@@ -25,7 +40,6 @@ if raw is not None:
     print(raw)
     sys.exit(int(os.environ.get("FAKE_BELLHOP_EXIT", "0")))
 
-command = arguments[0] if arguments else ""
 fixture = os.environ.get(f"FAKE_BELLHOP_{command.upper()}")
 if not fixture:
     print(f"fake bellhop: no fixture for '{command}'", file=sys.stderr)

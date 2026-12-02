@@ -11,6 +11,7 @@ from callboard.attachments import attachment as attachment_of
 from callboard.attachments import attachments_of
 from callboard.bellhop_client import Caller
 from callboard.cli.context import as_caller, bellhop, settings
+from callboard.cli.invitations import invitation_receipts, read_invitation
 from callboard.cli.presentation import diagnostic, emit
 from callboard.cli.rendering import (
     attachment_json,
@@ -39,7 +40,7 @@ from callboard.paths import attachments_dir
 from callboard.ping import refresh
 from callboard.receipts import inbox as inbox_of
 from callboard.receipts import receipts as receipts_of
-from callboard.refs import ConversationRef, parse_ref, ref_of
+from callboard.refs import INVITATION_ID, ConversationRef, parse_ref, ref_of
 from callboard.store import read_transaction
 from callboard.text import one_line
 
@@ -96,6 +97,8 @@ def _show_messages(
 
 
 def read(args: argparse.Namespace, runtime: Runtime) -> int:
+    if INVITATION_ID.fullmatch(args.ref):
+        return read_invitation(args, runtime)
     bell = bellhop(runtime, settings(runtime))
     with as_caller(args, runtime, bell) as (conn, caller):
         ref = parse_ref(args.ref, caller.handle)
@@ -131,6 +134,8 @@ def history(args: argparse.Namespace, runtime: Runtime) -> int:
 
 
 def receipts(args: argparse.Namespace, runtime: Runtime) -> int:
+    if INVITATION_ID.fullmatch(args.message_id):
+        return invitation_receipts(args, runtime)
     bell = bellhop(runtime, settings(runtime))
     with as_caller(args, runtime, bell) as (conn, caller):
         _, found = require_message(conn, args.message_id, caller.handle)

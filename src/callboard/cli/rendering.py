@@ -148,15 +148,20 @@ def receipt_json(receipt: Receipt) -> dict[str, object]:
 
 
 def receipt_lines(items: Sequence[Receipt]) -> list[str]:
-    rows = [("recipient", "ping", "state", "read")] + [
+    rows = [
         (item.recipient, item.ping, item.ping_state or "-", item.read_at or "-") for item in items
     ]
-    widths = [max(len(row[index]) for row in rows) for index in range(3)]
+    return receipt_table(("recipient", "ping", "state", "read"), rows)
+
+
+def receipt_table(headers: tuple[str, ...], rows: Sequence[tuple[str, ...]]) -> list[str]:
+    table = [headers, *rows]
+    widths = [max(map(len, column)) for column in zip(*table, strict=True)][:-1]
     return [
         "  ".join(
-            [*(cell.ljust(width) for cell, width in zip(row[:3], widths, strict=True)), row[3]]
+            [*(cell.ljust(width) for cell, width in zip(row[:-1], widths, strict=True)), row[-1]]
         )
-        for row in rows
+        for row in table
     ]
 
 

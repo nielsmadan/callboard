@@ -19,6 +19,8 @@ def diagnostic(text: str) -> None:
 
 
 def report_error(error: CallboardError, *, json_mode: bool) -> None:
+    for warning in error.warnings:
+        diagnostic(warning)
     if json_mode:
         print(render(error_payload(error)))
     else:

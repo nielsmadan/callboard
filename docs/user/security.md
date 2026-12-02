@@ -5,6 +5,7 @@ mail reply submits its body, effective mail subject and attachment basenames to 
 and the provider serving the selected model. This includes messages sent with `--no-ping`.
 Attachment contents stay on the machine. Text or secrets pasted into a body are submitted.
 Check the routing and retention settings on the OpenRouter account before enabling it.
+Invitation bodies stay in the local Callboard store and Bellhop delivers a pointer.
 
 ## Set up Camlock
 

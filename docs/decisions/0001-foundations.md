@@ -53,6 +53,9 @@ Engineering:
   write transactions and a 30 s busy timeout. Only SQL runs inside a write transaction. The schema
   version lives in `meta.schema_version`; numbered forward migrations re-check the version inside
   their own transaction, and a newer schema is refused. Rows are ordered by an autoincrement `seq`.
+- The invitation table has a separate `meta.invitations_schema_version` because it adds an
+  independent record type. The invitation preview used numbered version 4. Stores with that
+  layout run the numbered migrations from version 3 and retain their invitation rows.
 - callboard runs the `bellhop` on `PATH`, or the argv in `ping_command`, for every bellhop call,
   and gives bellhop 20 s in total per command, identity lookup included and local work (copying
   attachments, storing the message) excluded. Up to 8 recipients ring
