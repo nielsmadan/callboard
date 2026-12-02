@@ -121,7 +121,9 @@ def test_a_later_migration_is_applied_forward_once(tmp_path: Path) -> None:
         conn.close()
 
 
-def test_an_invitation_only_v4_store_gains_participant_activity(tmp_path: Path) -> None:
+def test_invitation_only_v4_store_preserves_invites_and_gains_activity_and_federation(
+    tmp_path: Path,
+) -> None:
     path = tmp_path / "callboard.sqlite"
     with closing(connect(path)) as conn:
         migrate(conn, MIGRATIONS[:3])
@@ -164,6 +166,8 @@ def test_an_invitation_only_v4_store_gains_participant_activity(tmp_path: Path) 
             "t",
             None,
         )
+        _seed_roster(conn, "after-upgrade")
+        assert peer_snapshot(conn, "studio").roster == (RosterEntry("alex", "agent"),)
 
 
 def test_federation_preserves_pruning_screening_and_invitations_from_v5(tmp_path: Path) -> None:
