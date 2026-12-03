@@ -84,7 +84,7 @@ def test_helper_wheel_builds_from_the_base_source_archive(dist: Path, tmp_path: 
         assert "callboard_camlock/cli.py" in archive.namelist()
         (metadata,) = [name for name in archive.namelist() if name.endswith(".dist-info/METADATA")]
         parsed = message_from_bytes(archive.read(metadata))
-        assert parsed.get_all("Requires-Dist") == ["camlock[keyring]<1,>=0.2.0"]
+        assert parsed.get_all("Requires-Dist") == ["camlock[keyring]<1,>=0.3.0"]
         assert parsed.get_all("License-File") == ["LICENSE"]
         (license_file,) = [
             name for name in archive.namelist() if name.endswith("/licenses/LICENSE")

@@ -9,10 +9,9 @@ Check the routing and retention settings on the OpenRouter account before enabli
 ## Set up Camlock
 
 Install the [companion helper](../../helpers/camlock/README.md) in a separate Python 3.13
-environment. Both scoring modes require a Camlock wheel built from the local revision that
-includes Decisions and strict JSON decoding. The helper checks for `Client.decide` and a true
-`camlock.REJECTS_DUPLICATE_JSON_KEYS` flag. Published Camlock 0.2.0 and earlier Decisions builds
-are incompatible.
+environment. Installing its wheel pulls in Camlock for Python (`>=0.3.0,<1`) with keyring
+support. Before setup or scoring, the helper checks for Decisions and strict JSON decoding.
+
 Upgrade every Callboard executable sharing the store, including the one used by the menu bar
 app. The first command that opens the store for writing upgrades it to schema 5. Older
 executables will report `schema_too_new`.
@@ -85,7 +84,7 @@ A screening failure blocks delivery with `screening_unavailable`. With `--json`,
 | `rate_limited` | Wait for provider capacity before retrying. |
 | `invalid_response` | The scorer returned unusable results. Check that the model supports the configured scoring mode. |
 | `helper_unavailable` | Check the executable path and its Python environment. |
-| `unsupported_mode` | Check that the helper uses the supported local Camlock wheel. |
+| `unsupported_mode` | Check the Camlock version in the helper's Python environment. Both modes require Decisions and strict JSON decoding. |
 | `timeout` | Check provider latency and the configured deadline. The default two seconds covers helper startup, credential lookup and scoring. |
 
 A request over 65,536 encoded bytes or 32 filenames returns `screening_input_too_large`.

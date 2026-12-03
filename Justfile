@@ -58,6 +58,12 @@ build:
     @rm -rf dist build
     @uv build --sdist
     @uv build --wheel dist/callboard-*.tar.gz
+    @uv build --out-dir "$PWD/dist" helpers/camlock
+
+check-release-helper:
+    @uv run --isolated --no-project --python 3.13 --no-build-package camlock \
+        --with 'camlock==0.3.0' --with dist/callboard_camlock-*.whl \
+        python -I -m unittest discover -s helpers/camlock/tests -v
 
 install:
     @uv tool install --reinstall --force .

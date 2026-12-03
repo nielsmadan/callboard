@@ -1,24 +1,20 @@
 # Callboard Camlock helper
 
-Build the helper from the Callboard checkout or source archive using `uv build helpers/camlock`.
-Install its wheel alongside the Camlock wheel built from the local revision that includes both
-Decisions and strict JSON decoding. Both scoring modes require a callable `Client.decide` and
-`camlock.REJECTS_DUPLICATE_JSON_KEYS = True`. The helper checks both before setup and scoring.
-Published Camlock 0.2.0 and the earlier Decisions development wheel lack the required capabilities.
-Use a dedicated Python 3.13 environment, including when Callboard itself came from Homebrew.
-The tested Camlock revision is `add5c79`. From that checkout, `uv build --wheel python`
-builds the dependency wheel. Raise the helper's minimum Camlock dependency when the combined
-revision is released.
+Install the `callboard_camlock-*.whl` asset from the matching Callboard release in a dedicated
+Python 3.13 environment, including when Callboard itself came from Homebrew. From a checkout
+or source archive, build the wheel with `uv build --wheel --out-dir dist helpers/camlock`.
+Both scoring modes require Camlock for Python 0.3.0 or later within 0.x. Installing the helper
+resolves Camlock and its keyring extra from PyPI.
 
 ```sh
 uv venv --python 3.13 "$HOME/.local/share/callboard-camlock"
-uv pip install --python "$HOME/.local/share/callboard-camlock/bin/python" CAMLOCK_WHEEL HELPER_WHEEL
+uv pip install --python "$HOME/.local/share/callboard-camlock/bin/python" HELPER_WHEEL
 callboard security setup --mode llm --model MODEL_ID --consent \
   --helper "$HOME/.local/share/callboard-camlock/bin/callboard-camlock"
 ```
 
-Replace `CAMLOCK_WHEEL` and `HELPER_WHEEL` with the wheel paths and `MODEL_ID` with the exact model
-ID. Use a concrete model or serving revision. The helper rejects known routers, presets and
+Replace `HELPER_WHEEL` with the helper wheel path and `MODEL_ID` with the exact model ID.
+Use a concrete model or serving revision. The helper rejects known routers, presets and
 tool-enabling variants such as `:online`. The setup command delegates credential selection to
 Camlock. Enabling screening sends message subjects, bodies and attachment basenames to the chosen
 provider. [OpenRouter routing](https://openrouter.ai/docs/guides/routing/routers/overview)

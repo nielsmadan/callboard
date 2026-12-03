@@ -96,6 +96,9 @@ jobs:
               "$ENV_DIR/bin/callboard" --help > /dev/null
             )
           done
+      - name: Test helper wheel against the published Camlock minimum
+        if: hashFiles('release-source/helpers/camlock/pyproject.toml') != ''
+        run: just check-release-helper
       - name: Generate release notes and checksums
         run: |
           BUNDLE="$RUNNER_TEMP/release-bundle"

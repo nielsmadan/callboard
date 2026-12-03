@@ -14,9 +14,14 @@ just release              # version from the commit messages; or: just release m
 from a clean checkout of `main` that has a working Git signing key. It runs `just check-static` and
 `just coverage`, then sets the version in `pyproject.toml` (`scripts/release.py prepare`), runs
 `uv lock`, regenerates `CHANGELOG.md` with git-cliff (`just changelog <version>`, configured in
-[cliff.toml](../cliff.toml)), and checks the result with `just build` and `just check-package`. It
-commits those three files as `chore: release <version>`, tags the commit and pushes branch and tag
-together. Only `feat`, `fix` and `perf` commits reach the changelog.
+[cliff.toml](../cliff.toml)), and checks the result with `just build`, `just check-package` and
+`just check-release-helper`. Curtains commits those three files as `chore: release <version>`,
+tags the commit and pushes branch and tag together. Only `feat`, `fix` and `perf` commits reach
+the changelog.
+
+Release Camlock for Python to PyPI first when raising the helper's minimum version.
+`just check-release-helper` installs the helper wheel with that Camlock version and exercises
+both scoring modes with simulated provider responses.
 
 ## What the tag starts
 
@@ -25,13 +30,15 @@ in parallel; **publish** waits for both:
 
 1. **verify** checks that the tag is annotated, on `main` and equal to the project version, runs
    the static checks, the suite with coverage and the packaging test on the tagged source, builds
-   the sdist and the wheel from it, and installs each into a fresh environment.
+   the Callboard and helper distributions, installs both Callboard archives into fresh environments,
+   and tests the helper wheel against the published Camlock minimum.
 2. **formula** renders [scripts/formula.rb.in](../scripts/formula.rb.in) for GitHub's archive of the
    tag and runs `brew install --build-from-source` and `brew test` on macOS. The formula depends
    on `nielsmadan/tap/bellhop`, so bellhop's formula has to be in the tap first, and the job
    installs it by its full name first, because Homebrew refuses a dependency from a tap it does
    not trust.
-3. **publish** creates the GitHub release with the wheel, the sdist, `SHA256SUMS` and the notes.
+3. **publish** attaches wheels and source distributions for Callboard and the optional
+   `callboard-camlock` helper, together with `SHA256SUMS` and the release notes.
 4. **homebrew** commits the tested formula to
    [nielsmadan/homebrew-tap](https://github.com/nielsmadan/homebrew-tap), unless the tap already
    holds a newer version.

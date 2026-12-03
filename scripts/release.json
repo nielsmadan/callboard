@@ -16,7 +16,7 @@
         ["uv", "lock"],
         ["just", "changelog", "{version}"]
       ],
-      "checks": [["just", "build"], ["just", "check-package"]],
+      "checks": [["just", "build"], ["just", "check-package"], ["just", "check-release-helper"]],
       "message": "chore: release {version}"
     }
   ],

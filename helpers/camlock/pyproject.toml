@@ -10,7 +10,7 @@ readme = "README.md"
 requires-python = ">=3.13"
 license = "MIT"
 license-files = ["LICENSE"]
-dependencies = ["camlock[keyring]>=0.2.0,<1"]
+dependencies = ["camlock[keyring]>=0.3.0,<1"]
 
 [project.scripts]
 callboard-camlock = "callboard_camlock.cli:main"
