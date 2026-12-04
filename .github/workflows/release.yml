@@ -81,21 +81,7 @@ jobs:
       - name: Distribution tests
         run: just check-package
       - name: Build and smoke-test release assets
-        env:
-          VERSION: ${{ steps.project.outputs.version }}
-        run: |
-          just build
-          for ARCHIVE in "dist/callboard-${VERSION}-py3-none-any.whl" "dist/callboard-${VERSION}.tar.gz"; do
-            test -f "$ARCHIVE"
-            ENV_DIR="$PWD/.cache/release/$(basename "$ARCHIVE")-env"
-            uv venv --python 3.13 "$ENV_DIR"
-            uv pip install --no-deps --python "$ENV_DIR/bin/python" "$ARCHIVE"
-            (
-              cd "$RUNNER_TEMP"
-              test "$("$ENV_DIR/bin/callboard" --version)" = "callboard $VERSION"
-              "$ENV_DIR/bin/callboard" --help > /dev/null
-            )
-          done
+        run: just --justfile ../Justfile --working-directory . check-dist
       - name: Test helper wheel against the published Camlock minimum
         if: hashFiles('release-source/helpers/camlock/pyproject.toml') != ''
         run: just check-release-helper
@@ -139,27 +125,18 @@ jobs:
       - uses: actions/setup-python@v7.1.0
         with:
           python-version: "3.13"
+      - uses: extractions/setup-just@v4.0.0
+        with:
+          just-version: "1.58.0"
       - name: Render Homebrew formula
-        run: |
-          curl --fail --location --retry 3 --output "$RUNNER_TEMP/source.tar.gz" \
-            "https://github.com/${GITHUB_REPOSITORY}/archive/refs/tags/${RELEASE_TAG}.tar.gz"
-          mkdir -p "$RUNNER_TEMP/formula"
-          python scripts/release.py formula \
-            "$RELEASE_TAG" "$RUNNER_TEMP/source.tar.gz" "$RUNNER_TEMP/formula/callboard.rb"
+        run: just render-formula "$RELEASE_TAG"
       - name: Install and test through Homebrew
-        run: |
-          brew tap nielsmadan/tap
-          brew install nielsmadan/tap/bellhop
-          brew tap-new --no-git nielsmadan/callboard-release-test
-          cp "$RUNNER_TEMP/formula/callboard.rb" \
-            "$(brew --repository nielsmadan/callboard-release-test)/Formula/callboard.rb"
-          brew install --build-from-source nielsmadan/callboard-release-test/callboard
-          brew test nielsmadan/callboard-release-test/callboard
+        run: just check-formula
       - name: Save tested formula
         uses: actions/upload-artifact@v7.0.2
         with:
           name: homebrew-formula
-          path: ${{ runner.temp }}/formula
+          path: dist/formula
           if-no-files-found: error
 
   publish:

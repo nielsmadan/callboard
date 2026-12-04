@@ -24,6 +24,8 @@ project dependencies and repository hooks; it does not install `callboard` globa
 hook runs `just check-static` and `just coverage` through `curtains run`, so pushing needs
 `curtains` on `PATH` and lets `just release` skip checks the push already passed. The `app/`
 check stays unwrapped and runs only when the push touches `app/`.
+`just check-dist` builds the sdists and wheels and smoke-tests each Callboard archive in a fresh
+environment; `just render-formula` and `just check-formula` (CI only) are the Homebrew checks.
 `just release` cuts a release with curtains, which also adds the release's `CHANGELOG.md` entry;
 [docs/release.md](docs/release.md) has the whole path from tag to Homebrew formula.
 `scripts/release.py` is the release helper the policy and the workflow call; it is

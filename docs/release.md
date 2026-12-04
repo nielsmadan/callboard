@@ -31,14 +31,17 @@ both scoring modes with simulated provider responses.
 in parallel; **publish** waits for both:
 
 1. **verify** checks that the tag is annotated, on `main` and equal to the project version, runs
-   the static checks, the suite with coverage and the packaging test on the tagged source, builds
-   the Callboard and helper distributions, installs both Callboard archives into fresh environments,
-   and tests the helper wheel against the published Camlock minimum.
-2. **formula** renders [scripts/formula.rb.in](../scripts/formula.rb.in) for GitHub's archive of the
-   tag and runs `brew install --build-from-source` and `brew test` on macOS. The formula depends
-   on `nielsmadan/tap/bellhop`, so bellhop's formula has to be in the tap first, and the job
-   installs it by its full name first, because Homebrew refuses a dependency from a tap it does
-   not trust.
+   the static checks, the suite with coverage and the packaging test on the tagged source, then
+   `just check-dist` from the workflow's own Justfile against it: build the Callboard and helper
+   distributions and install both Callboard archives into fresh environments. It also tests the
+   helper wheel against the published Camlock minimum.
+2. **formula** runs `just render-formula <tag>`, which renders
+   [scripts/formula.rb.in](../scripts/formula.rb.in) for GitHub's archive of the tag into
+   `dist/formula/callboard.rb`, then `just check-formula`, which runs `brew install
+   --build-from-source` and `brew test` on macOS through a throwaway tap. The formula depends
+   on `nielsmadan/tap/bellhop`, so bellhop's formula has to be in the tap first, and
+   `check-formula` installs it by its full name first, because Homebrew refuses a dependency from
+   a tap it does not trust.
 3. **publish** creates the GitHub release with wheels and source distributions for Callboard and
    the optional `callboard-camlock` helper, `SHA256SUMS` and the notes, which are the version's
    `CHANGELOG.md` entry as tagged (`curtains ci notes`) plus a compare link.
@@ -52,6 +55,13 @@ Without it the formula job fails before anything is published.
 A run that failed part-way is retried from the Actions page: run the Release workflow from `main`
 with the existing tag. `curtains ci publish` completes what is missing and changes nothing that
 is already published.
+
+[ci.yml](../.github/workflows/ci.yml) runs the same checks on every push to `main` (and on a manual
+run), so a release seldom finds a new failure: `just check-dist` and `just check-release-helper` on
+Ubuntu, and on macOS `just render-formula` with no tag, which builds the formula from `git archive`
+of `HEAD` with a `file://` url and an explicit `version`, then `just check-formula`. `just
+render-formula` is safe to run locally; `just check-formula` refuses to run outside CI, because it
+installs into Homebrew.
 
 `.github/workflows/actions.lock` pins every action to a commit; regenerate it with
 `gh actions-lock` after changing a workflow.
