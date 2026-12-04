@@ -5,16 +5,16 @@
   "branch": "main",
   "initial_version": "0.1.0",
   "sign": true,
+  "changelog": "CHANGELOG.md",
   "tag_prefix": "v",
-  "tools": ["git", "uv", "uvx", "just"],
+  "tools": ["git", "uv", "just"],
   "preflight": [["just", "check-static"], ["just", "coverage"]],
   "stages": [
     {
-      "files": ["pyproject.toml", "uv.lock", "CHANGELOG.md"],
+      "files": ["pyproject.toml", "uv.lock"],
       "commands": [
         ["{python}", "scripts/release.py", "prepare", "{version}"],
-        ["uv", "lock"],
-        ["just", "changelog", "{version}"]
+        ["uv", "lock"]
       ],
       "checks": [["just", "build"], ["just", "check-package"], ["just", "check-release-helper"]],
       "message": "chore: release {version}"

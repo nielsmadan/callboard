@@ -17,7 +17,7 @@ workflows:
         - 'actions/upload-artifact@v7.0.2'
         - 'astral-sh/setup-uv@v10.4.0'
         - 'extractions/setup-just@v4.0.0'
-        - 'nielsmadan/curtaincall@v2.1.0'
+        - 'nielsmadan/curtaincall@v2.4.0'
 dependencies:
     'actions/checkout@v7.0.1':
         ref: 'v7.0.1'
@@ -61,8 +61,8 @@ dependencies:
         repo_id: 258510356
         uses:
             - 'extractions/setup-crate@0551596312d4008a6dfbc4d3c38fa20eaef46d2d'
-    'nielsmadan/curtaincall@v2.1.0':
-        ref: 'v2.1.0'
-        commit: 'sha1-60bcd1a64e8a4df426414f891c61eced04d14d80'
+    'nielsmadan/curtaincall@v2.4.0':
+        ref: 'v2.4.0'
+        commit: 'sha1-0095974aee23a164162192d9346f176457395788'
         owner_id: 701154
         repo_id: 1418051787

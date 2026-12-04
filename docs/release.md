@@ -10,14 +10,14 @@ just release --dry-run
 just release              # version from the commit messages; or: just release minor, just release 0.2.0
 ```
 
-`just release` runs curtains 1.x with the policy in [scripts/release.json](../scripts/release.json),
+`just release` runs curtains 2.4 or later with the policy in [scripts/release.json](../scripts/release.json),
 from a clean checkout of `main` that has a working Git signing key. It runs `just check-static` and
 `just coverage`, then sets the version in `pyproject.toml` (`scripts/release.py prepare`), runs
-`uv lock`, regenerates `CHANGELOG.md` with git-cliff (`just changelog <version>`, configured in
-[cliff.toml](../cliff.toml)), and checks the result with `just build`, `just check-package` and
-`just check-release-helper`. Curtains commits those three files as `chore: release <version>`,
-tags the commit and pushes branch and tag together. Only `feat`, `fix` and `perf` commits reach
-the changelog.
+`uv lock`, adds the release's entry to the top of `CHANGELOG.md`, and checks the result with
+`just build`, `just check-package` and `just check-release-helper`. It commits those three files as
+`chore: release <version>`, tags the commit and pushes branch and tag together. The entry lists the
+`feat`, `fix` and `perf` commits since the previous release, and breaking changes;
+`just release --dry-run` prints it. Earlier entries are never rewritten.
 
 Release Camlock for Python to PyPI first when raising the helper's minimum version.
 `just check-release-helper` installs the helper wheel with that Camlock version and exercises
@@ -37,8 +37,9 @@ in parallel; **publish** waits for both:
    on `nielsmadan/tap/bellhop`, so bellhop's formula has to be in the tap first, and the job
    installs it by its full name first, because Homebrew refuses a dependency from a tap it does
    not trust.
-3. **publish** attaches wheels and source distributions for Callboard and the optional
-   `callboard-camlock` helper, together with `SHA256SUMS` and the release notes.
+3. **publish** creates the GitHub release with wheels and source distributions for Callboard and
+   the optional `callboard-camlock` helper, `SHA256SUMS` and the notes, which are the version's
+   `CHANGELOG.md` entry as tagged (`curtains ci notes`) plus a compare link.
 4. **homebrew** commits the tested formula to
    [nielsmadan/homebrew-tap](https://github.com/nielsmadan/homebrew-tap), unless the tap already
    holds a newer version.

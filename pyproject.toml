@@ -103,7 +103,6 @@ include = [
     "scripts",
     "README.md",
     "CHANGELOG.md",
-    "cliff.toml",
     "LICENSE",
     "pyproject.toml",
     "uv.lock",
