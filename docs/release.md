@@ -10,14 +10,16 @@ just release --dry-run
 just release              # version from the commit messages; or: just release minor, just release 0.2.0
 ```
 
-`just release` runs curtains 2.4 or later with the policy in [scripts/release.json](../scripts/release.json),
-from a clean checkout of `main` that has a working Git signing key. It runs `just check-static` and
-`just coverage`, then sets the version in `pyproject.toml` (`scripts/release.py prepare`), runs
-`uv lock`, adds the release's entry to the top of `CHANGELOG.md`, and checks the result with
-`just build`, `just check-package` and `just check-release-helper`. It commits those three files as
-`chore: release <version>`, tags the commit and pushes branch and tag together. The entry lists the
-`feat`, `fix` and `perf` commits since the previous release, and breaking changes;
-`just release --dry-run` prints it. Earlier entries are never rewritten.
+`just release` runs curtains 2.4 or later with the policy in
+[scripts/release.json](../scripts/release.json), from a clean checkout of `main` that has a working
+Git signing key. It runs `just check-static` and `just coverage`, skipping either one the pre-push
+hook already passed on the same tree in the last four hours (the hook runs both through `curtains
+run`), then sets the version in `pyproject.toml` (`scripts/release.py prepare`), runs `uv lock`,
+adds the release's entry to the top of `CHANGELOG.md`, and checks the result with `just build`,
+`just check-package` and `just check-release-helper`. It commits those three files as `chore:
+release <version>`, tags the commit and pushes branch and tag together. The entry lists the `feat`,
+`fix` and `perf` commits since the previous release, and breaking changes; `just release --dry-run`
+prints it. Earlier entries are never rewritten.
 
 Release Camlock for Python to PyPI first when raising the helper's minimum version.
 `just check-release-helper` installs the helper wheel with that Camlock version and exercises

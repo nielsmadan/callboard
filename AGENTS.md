@@ -20,7 +20,10 @@ just smoke      # live tests against real agents from a bellhop archive (docs/te
 `just check-static` is the lint, cycle and type pass without the suite. `just check-package`
 builds the wheel and sdist and checks that the skill is bundled; it is deselected from the normal
 suite. `just setup` installs
-project dependencies and repository hooks; it does not install `callboard` globally.
+project dependencies and repository hooks; it does not install `callboard` globally. The pre-push
+hook runs `just check-static` and `just coverage` through `curtains run`, so pushing needs
+`curtains` on `PATH` and lets `just release` skip checks the push already passed. The `app/`
+check stays unwrapped and runs only when the push touches `app/`.
 `just release` cuts a release with curtains, which also adds the release's `CHANGELOG.md` entry;
 [docs/release.md](docs/release.md) has the whole path from tag to Homebrew formula.
 `scripts/release.py` is the release helper the policy and the workflow call; it is
