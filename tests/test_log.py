@@ -310,3 +310,36 @@ def test_a_removed_working_directory_does_not_fail_a_command(tmp_path: Path) -> 
     assert (done.returncode, done.stderr) == (0, "")
     [event] = read_events(os.environ, count=5)
     assert (event["argv"], event.get("cwd")) == (["--version"], None)
+
+
+def test_search_traces_only_the_operation_and_result(traced: Callboard) -> None:
+    seed(("enki", "enki"), ("nanna", None))
+    marker = "syntheticsearchmarker"
+    assert traced("--as", "nanna", "dm", "enki", f"note {marker}").code == 0
+    outcomes = [
+        traced("--as", "enki", "search", marker, "--from", f"{marker}x", "--in", f"@{marker}"),
+        traced("--as", "enki", "search", marker, "--since", f"{marker}-1"),
+        traced("--as", "enki", "search", marker, "--in", f"group:{marker}", "--json"),
+        traced("--as", marker, "search", marker),
+        traced("--as", "enki", "search", marker, "--bogus", marker),
+    ]
+
+    assert [result.code for result in outcomes] == [0, 2, 0, 3, 2]
+    assert marker not in trace_path(os.environ).read_text()
+    searches = [event for event in events(traced, "command") if event["argv"] == ["search"]]
+    assert [(event["exit"], event.get("code")) for event in searches] == [
+        (0, None),
+        (2, "usage"),
+        (0, None),
+        (3, "unknown_handle"),
+        (2, "usage"),
+    ]
+    assert {key for event in searches for key in event} == {
+        "at",
+        "pid",
+        "event",
+        "argv",
+        "exit",
+        "code",
+        "ms",
+    }

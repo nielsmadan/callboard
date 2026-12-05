@@ -15,7 +15,17 @@ from callboard.conversations import (
 from callboard.errors import CallboardError
 from callboard.group_store import CALLER_CAN_READ_POST, GROUP_POST_JOINS
 from callboard.mentions import mentioned
-from callboard.models import Attachment, AuditOutcome, Conversation, Delivery, Message, Ping
+from callboard.models import (
+    Attachment,
+    AuditOutcome,
+    Conversation,
+    Delivery,
+    Message,
+    Ping,
+    SearchHit,
+    SearchQuery,
+    Sequenced,
+)
 from callboard.receipts import insert_receipts, mark_read, ping_for, ring_level
 from callboard.store import durable_write, insert_audit, participant, write
 
@@ -295,3 +305,58 @@ def read_message(
         if not peek:
             mark_read(conn, [found.id], caller, now)
     return thread, found
+
+
+_SEARCH = (
+    """SELECT c.*, m.seq AS message_seq, m.id AS message_id, m.sender AS message_sender,
+  m.body AS message_body, m.created_at AS message_created_at,
+  CASE WHEN i.shared IS NOT 1 OR EXISTS (
+    SELECT 1 FROM group_post_audience WHERE message_id = m.parent_id AND handle = :caller
+  ) THEN m.parent_id END AS message_parent_id
+FROM messages AS m
+JOIN conversations AS c ON c.id = m.conversation_id"""
+    + GROUP_POST_JOINS
+    + "WHERE m.flagged = 0 AND "
+    + CALLER_CAN_READ_POST
+    + """  AND (instr(callboard_casefold(m.body), :text) > 0
+    OR (c.kind = 'mail' AND c.subject_flagged = 0 AND m.parent_id IS NULL
+      AND instr(callboard_casefold(c.subject), :text) > 0))
+  AND (:conversation_id IS NULL OR m.conversation_id = :conversation_id)
+  AND (:sender IS NULL OR m.sender = :sender)
+  AND (:since IS NULL OR m.created_at >= :since)
+  AND (:before IS NULL OR m.created_at < :before)
+  AND (NOT :has_attachment OR EXISTS (SELECT 1 FROM attachments a WHERE a.message_id = m.id))
+  AND (:include_archived OR :conversation_id IS NOT NULL OR c.archived = 0)
+ORDER BY m.seq DESC
+LIMIT :limit"""
+)
+
+
+def _hit(row: sqlite3.Row) -> SearchHit:
+    found = Message(
+        row["message_id"],
+        row["id"],
+        row["message_sender"],
+        row["message_body"],
+        row["message_parent_id"],
+        row["message_created_at"],
+    )
+    return SearchHit(Sequenced(row["message_seq"], found), conversation_of(row))
+
+
+def search_messages(conn: sqlite3.Connection, caller: str, query: SearchQuery) -> list[SearchHit]:
+    rows = conn.execute(
+        _SEARCH,
+        {
+            "caller": caller,
+            "text": query.text.casefold(),
+            "conversation_id": query.conversation_id,
+            "sender": query.sender,
+            "since": query.since,
+            "before": query.before,
+            "has_attachment": query.has_attachment,
+            "include_archived": query.include_archived,
+            "limit": query.limit,
+        },
+    ).fetchall()
+    return [_hit(row) for row in rows]

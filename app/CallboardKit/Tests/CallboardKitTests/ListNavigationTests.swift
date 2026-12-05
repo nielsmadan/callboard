@@ -7,7 +7,7 @@ struct ListNavigationTests {
 
     private func sections(new: [String: Int] = [:]) -> [RowSection] {
         let conversations = ids.map { Make.summary(Make.conversation($0, name: String($0.suffix(1)))) }
-        return ListArrangement.sections(conversations, newCounts: new, mode: .grouped)
+        return ListArrangement.sections(conversations, newCounts: new, mode: .grouped, tab: .chats)
     }
 
     @Test func stepMovesToTheNeighbour() {

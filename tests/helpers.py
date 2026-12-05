@@ -110,3 +110,27 @@ def chat_scenario(cb: Callboard) -> None:
         ("--as", "niels", "group", "send", "ops", "on it", "--reply-to", "cb_000000000002"),
     ]
     assert [cb(*step).code for step in steps] == [0] * len(steps)
+
+
+def archive_scenario(cb: Callboard) -> str:
+    chat_scenario(cb)
+    seed(("operator", None))
+    sent = cb(
+        "--as", "enki", "mail", "send", "--to", "nanna", "--subject", "plan", "draft", "--json"
+    )
+    assert sent.code == 0, sent.err
+    mail: str = sent.json()["message"]["conversation"]
+    return mail
+
+
+def archived_state() -> list[tuple[str, int]]:
+    return rows("SELECT id, archived FROM conversations ORDER BY id")
+
+
+def history_rows() -> list[list[tuple[object, ...]]]:
+    return [
+        rows("SELECT conversation_id, handle, role, joined_at FROM members ORDER BY 1, 2"),
+        rows("SELECT seq, id, conversation_id, body FROM messages ORDER BY seq"),
+        rows("SELECT message_id, recipient, read_at FROM receipts ORDER BY 1, 2"),
+        rows("SELECT handle, kind, route, last_active_at, pruned_at FROM participants"),
+    ]

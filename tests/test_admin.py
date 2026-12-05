@@ -183,6 +183,48 @@ def test_the_cursor_keeps_the_highest_seq_after_a_group_is_dropped(cb: Callboard
     assert [item["id"] for item in result["conversations"]] == ["group:ops", "dm:enki:nanna"]
 
 
+def archive(cb: Callboard, *conversation_ids: str) -> None:
+    seed(("operator", None))
+    for conversation_id in conversation_ids:
+        assert cb("--as", "operator", "archive", conversation_id).code == 0
+
+
+@pytest.mark.usefixtures("scenario")
+def test_archived_conversations_are_listed_only_on_request(cb: Callboard) -> None:
+    archive(cb, "group:ops")
+    active = cb("admin", "conversations", "--json").json()
+    everything = cb("admin", "conversations", "--include-archived", "--json").json()
+    assert (active["cursor"], everything["cursor"]) == (3, 3)
+    assert [(item["id"], item["archived"]) for item in active["conversations"]] == [
+        ("dm:enki:nanna", False)
+    ]
+    assert [(item["id"], item["archived"]) for item in everything["conversations"]] == [
+        ("group:ops", True),
+        ("dm:enki:nanna", False),
+    ]
+    assert cb("admin", "conversations", "--include-archived") == (
+        0,
+        (
+            "group:ops (archived)  2 messages  2026-11-14T09:00:00Z niels: on it\n"
+            "dm:enki:nanna         1 message   2026-11-14T09:00:00Z enki: first line\\nsecond line\n"
+        ),
+        "",
+    )
+
+
+@pytest.mark.usefixtures("scenario")
+def test_an_all_archived_store_lists_nothing_by_default_and_keeps_its_history(
+    cb: Callboard,
+) -> None:
+    archive(cb, "group:ops", "dm:enki:nanna")
+    assert cb("admin", "conversations") == (0, "no conversations\n", "")
+    assert cb("admin", "conversations", "--json").json()["cursor"] == 3
+    found = page(cb, "group:ops")
+    assert (found["conversation"]["archived"], len(found["messages"])) == (True, 2)
+    assert cb("--as", "operator", "restore", "group:ops").code == 0
+    assert [item["id"] for item in summaries(cb)] == ["group:ops"]
+
+
 @pytest.mark.usefixtures("scenario")
 def test_conversations_text_lists_one_line_each(cb: Callboard) -> None:
     assert cb("--as", "enki", "group", "create", "quiet", "--members", "nanna").code == 0

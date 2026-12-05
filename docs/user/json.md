@@ -337,8 +337,8 @@ written to, or `null` without `--out`.
 ```
 
 `events` holds the last N (`-n`, default 40) trace events that contain every TEXT, oldest first.
-A `command` event has `exit`, `ms` and `code` when it failed. Send commands store just the canonical
-operation in `argv`. Other recognized commands also carry `argv`, `cwd`, `as` when set, and `error`
+A `command` event has `exit`, `ms` and `code` when it failed. Send commands and `search` store just
+the canonical operation in `argv`. Other recognized commands also carry `argv`, `cwd`, `as` when set, and `error`
 when they fail. A `sent` event has `message`, `conversation`, `sender`, `receipts` (the shared
 receipt objects as they stood after the ring), `flagged` for flagged messages, and `warning_count`
 when a send has warnings. An `invited` event records the invitation ID, target session, delivery
@@ -351,7 +351,7 @@ state and warning count. The fields are for people and may grow.
   "schema_version": 1, "status": "ok", "warnings": [],
   "checks": [
     {"name": "data_dir", "status": "ok", "detail": "/home/u/.local/share/callboard"},
-    {"name": "store", "status": "ok", "detail": "schema version 5, 3 participants"},
+    {"name": "store", "status": "ok", "detail": "schema version 16, 3 participants"},
     {"name": "bellhop", "status": "ok", "detail": "/usr/local/bin/bellhop"},
     {"name": "routes", "status": "warn", "detail": "1 of 2 routes no longer resolve"},
     {"name": "config", "status": "ok", "detail": "/home/u/.config/callboard/config.toml"}
@@ -495,6 +495,66 @@ original `subject`, `subject_flagged: true`, and a screening warning in `warning
 This returns the latest `--limit` messages (default 20) in `seq` order and marks nothing read. A
 message id selects that message's conversation.
 
+## `callboard group list --json`
+
+```json
+{"schema_version": 1, "status": "ok", "warnings": [], "groups": [
+  {"ref": "group:bellhop", "id": "group:bellhop", "kind": "group", "name": "bellhop", "subject": null,
+   "project": "bellhop", "archived": false, "open": true, "joined": false},
+  {"ref": "group:release", "id": "group:release", "kind": "group", "name": "release", "subject": null,
+   "project": "callboard", "archived": false, "open": false, "joined": true}
+]}
+```
+
+`groups` holds the open groups and the groups the caller is a member of, ordered by name. `open`
+says whether anyone can `group join` it and `joined` whether the caller is a member. Archived
+groups are left out unless `--include-archived`; `--project P` keeps one project's groups. There
+are no messages, previews or members.
+
+## `callboard conversations --json`
+
+```json
+{"schema_version": 1, "status": "ok", "warnings": [], "conversations": [
+  {"ref": "@nanna", "id": "dm:enki:nanna", "kind": "dm", "name": null, "subject": null,
+   "project": null, "archived": false},
+  {"ref": "group:release", "id": "group:release", "kind": "group", "name": "release", "subject": null,
+   "project": "callboard", "archived": false},
+  {"ref": "mail:343d76ac1615", "id": "mail:343d76ac1615", "kind": "mail", "name": null,
+   "subject": "Release plan", "project": null, "archived": false}
+]}
+```
+
+One entry per direct conversation, group and mail thread the caller belongs to, ordered by id.
+`ref` is what `read`, `history` and `search --in` take. A mail thread with a flagged subject has
+`subject: null` and `subject_flagged: true`, as in the inbox. Archived conversations are left out
+unless `--include-archived`.
+
+## `callboard search <query> --json`
+
+```json
+{"schema_version": 1, "status": "ok", "warnings": [], "matches": [
+  {"message_id": "cb_b102ae07f718", "conversation_id": "mail:343d76ac1615",
+   "ref": "mail:343d76ac1615", "sender": "enki", "created_at": "2026-12-05T01:20:40Z",
+   "subject": "Release plan", "preview": "ship it friday", "archived": false}
+]}
+```
+
+`matches` are the messages in the caller's conversations that contain the query, newest first, at
+most `--limit` (default 50, 1 to 500). `preview` is one line of the body around the match, cut
+with `…`. `subject` is the mail thread's subject, `null` otherwise or when it is flagged. No
+match is `"matches": []`. The text body of a match is not returned: `read` or `history` the
+`ref` for it.
+
+## `callboard archive <conversation-id> --as <human> --json`
+
+```json
+{"schema_version": 1, "status": "ok", "warnings": [], "conversation_id": "group:ops", "archived": true}
+```
+
+`restore` prints the same object with `archived` false; `archived` is the state after the
+command. A missing `--as`, or an agent handle, is `usage` (exit 2); an unknown handle is `unknown_handle` and an
+unknown conversation `conversation_not_found` (both exit 3).
+
 ## `callboard receipts <message-id> --json`
 
 Before answering, `receipts` and `inbox` refresh recent receipts that are `pending`, `sending` or
@@ -553,17 +613,17 @@ Shared group history is scoped to messages admitted to local participants.
 {"schema_version": 1, "status": "ok", "warnings": [],
  "store": "/home/u/.local/share/callboard/callboard.sqlite", "cursor": 5, "conversations": [
   {"id": "group:ops", "kind": "group", "name": "ops", "subject": null, "project": "bellhop",
-   "created_by": "enki", "created_at": "2026-11-20T23:42:15Z", "members": ["enki", "nanna", "niels"],
+   "archived": false, "created_by": "enki", "created_at": "2026-11-20T23:42:15Z", "members": ["enki", "nanna", "niels"],
    "messages": 3, "first_seq": 3,
    "last": {"seq": 5, "id": "cb_b6ec3819a4fa", "sender": "niels",
             "created_at": "2026-11-20T23:42:15Z", "preview": "on it"}},
   {"id": "dm:enki:nanna", "kind": "dm", "name": null, "subject": null, "project": null,
-   "created_by": "enki", "created_at": "2026-11-20T23:42:15Z", "members": ["enki", "nanna"],
+   "archived": false, "created_by": "enki", "created_at": "2026-11-20T23:42:15Z", "members": ["enki", "nanna"],
    "messages": 2, "first_seq": 1,
    "last": {"seq": 2, "id": "cb_bcf0a84b8008", "sender": "nanna",
             "created_at": "2026-11-20T23:42:15Z", "preview": "rebased, tests pass"}},
   {"id": "group:release", "kind": "group", "name": "release", "subject": null, "project": null,
-   "created_by": "enki", "created_at": "2026-11-20T23:42:15Z", "members": ["enki", "niels"],
+   "archived": false, "created_by": "enki", "created_at": "2026-11-20T23:42:15Z", "members": ["enki", "niels"],
    "messages": 0, "first_seq": null, "last": null}
 ]}
 ```
@@ -572,7 +632,9 @@ Shared group history is scoped to messages admitted to local participants.
 out (deleted messages included), or 0 for an empty or missing store; a missing store is not
 created. Each conversation summary has the conversation's fields, its sorted `members`, its
 message count `messages`, the `seq` of its first message `first_seq`, and its latest message
-`last`, both `null` without messages. `kind` is `dm`, `group`, `mail` or `topic`. `preview` is the
+`last`, both `null` without messages. `archived` is `true` for an archived conversation, which
+`admin conversations` leaves out unless `--include-archived`; `admin history` and `admin watch`
+always include it. `kind` is `dm`, `group`, `mail` or `topic`. `preview` is the
 body on one line (control characters escaped), cut to 140 characters. A flagged latest message
 has `last.flagged: true` and a warning as its preview. Flagged mail subjects use the same
 `subject_flagged` and `subject` fields as the inbox. Conversations are ordered by their latest
@@ -587,7 +649,7 @@ the message's current `submission`, `deliveries` and `status_revision`.
 {"schema_version": 1, "status": "ok", "warnings": [],
  "store": "/home/u/.local/share/callboard/callboard.sqlite",
  "conversation": {"id": "dm:enki:nanna", "kind": "dm", "name": null, "subject": null,
-  "project": null, "created_by": "enki", "created_at": "2026-11-20T23:42:15Z",
+  "project": null, "archived": false, "created_by": "enki", "created_at": "2026-11-20T23:42:15Z",
   "members": ["enki", "nanna"], "messages": 2, "first_seq": 1,
   "last": {"seq": 2, "id": "cb_bcf0a84b8008", "sender": "nanna",
            "created_at": "2026-11-20T23:42:15Z", "preview": "rebased, tests pass"}},
@@ -645,7 +707,7 @@ missing store, returns `conversation_not_found` (exit 3).
 {"schema_version": 1, "status": "ok", "warnings": [], "event": "snapshot",
  "store": "/home/u/.local/share/callboard/callboard.sqlite", "cursor": 1, "conversations": [
   {"id": "group:ops", "kind": "group", "name": "ops", "subject": null, "project": null,
-   "created_by": "enki", "created_at": "2026-11-21T00:02:17Z", "members": ["enki", "nanna", "niels"],
+   "archived": false, "created_by": "enki", "created_at": "2026-11-21T00:02:17Z", "members": ["enki", "nanna", "niels"],
    "messages": 1, "first_seq": 1,
    "last": {"seq": 1, "id": "cb_6d4063a14921", "sender": "enki",
             "created_at": "2026-11-21T00:02:17Z", "preview": "@nanna please review the release notes"}}
@@ -657,7 +719,7 @@ missing store, returns `conversation_not_found` (exit 3).
    "attachments": [], "body_truncated": false}
  ], "conversations": [
   {"id": "group:ops", "kind": "group", "name": "ops", "subject": null, "project": null,
-   "created_by": "enki", "created_at": "2026-11-21T00:02:17Z", "members": ["enki", "nanna", "niels"],
+   "archived": false, "created_by": "enki", "created_at": "2026-11-21T00:02:17Z", "members": ["enki", "nanna", "niels"],
    "messages": 2, "first_seq": 1,
    "last": {"seq": 2, "id": "cb_0dcb2511f8a5", "sender": "nanna",
             "created_at": "2026-11-21T00:02:17Z", "preview": "two typos, otherwise fine"}}
@@ -673,11 +735,15 @@ missing store, returns `conversation_not_found` (exit 3).
   conversations. A fresh snapshot follows whenever a conversation is created or dropped, its
   members change, or the store file appears, disappears or is replaced. It covers the messages
   read with it, which do not appear in a `messages` line.
-- A `messages` line has 1 to 200 new messages, oldest first, whose bodies, cut to 65,536
-  characters as in `admin history`, come to at most 4,000,000 bytes as JSON. Each is the
-  message object of `admin history`. `cursor` is the `seq` of
-  the last one. `conversations` holds the summaries of the conversations those messages belong
-  to, as they stand after the last one, newest first.
+- A `messages` line has 0 to 200 new messages (0 only on an archive change), oldest first, whose
+  bodies, cut to 65,536 characters as in `admin history`, come to at most 4,000,000 bytes as
+  JSON. Each is the message object of `admin history`. `cursor` is the `seq` of the last one.
+  `conversations` holds the summaries of the conversations those messages belong to, plus any
+  whose archive state changed, as they stand after the last one, newest first.
+- Archiving or restoring a conversation sends a `messages` line with an empty `messages` list, the
+  unchanged `cursor` and the changed conversation's summary in `conversations`. If messages
+  arrive in the same poll they share one line with it. Archived conversations stay in every
+  `snapshot`, with `archived: true`; a client that wants only active ones filters on it.
 - A `message_status` line has the existing message `cursor`, a separate `status_cursor` and up to
   200 `updates`. Each update names the existing message `id`, `conversation_id` and `seq` and
   gives its current `parent_id`, `group_position`, `submission`, and when present

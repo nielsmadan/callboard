@@ -18,9 +18,20 @@ from callboard.cli.context import (
     settings,
 )
 from callboard.cli.presentation import diagnostic, emit
-from callboard.cli.rendering import delivery_json, receipt_json
+from callboard.cli.rendering import (
+    delivery_json,
+    listed_group_json,
+    listed_group_lines,
+    receipt_json,
+)
 from callboard.config import Federation
-from callboard.conversations import active_members, members, require_member, require_participants
+from callboard.conversations import (
+    active_members,
+    list_groups,
+    members,
+    require_member,
+    require_participants,
+)
 from callboard.errors import CallboardError
 from callboard.federation import queue_direct
 from callboard.group_store import current_group
@@ -353,10 +364,22 @@ def _group_change_result(
     return f"removed {target} from {alias}{gone}", {"group_deleted": result.retired}
 
 
+def _group_list(args: argparse.Namespace, runtime: Runtime) -> int:
+    bell = bellhop(runtime, settings(runtime))
+    with as_caller(args, runtime, bell) as (conn, caller), read_transaction(conn):
+        groups = list_groups(
+            conn, caller.handle, project=args.project, include_archived=args.include_archived
+        )
+    payload = ok_payload({"groups": [listed_group_json(item, caller.handle) for item in groups]})
+    emit(payload, listed_group_lines(groups, caller.handle), json_mode=args.json)
+    return 0
+
+
 GROUP_ACTIONS = {
     "add": _group_change,
     "create": _group_create,
     "join": _group_change,
+    "list": _group_list,
     "remove": _group_change,
     "send": _group_send,
 }

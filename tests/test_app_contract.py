@@ -13,6 +13,7 @@ NAMES = [
     "admin-watch-snapshot.json",
     "admin-watch-status.json",
     "admin-watch-messages.json",
+    "admin-watch-archive.json",
 ]
 
 

@@ -14,14 +14,16 @@ enum Make {
         seqs: [Int64] = [],
         firstSeq: Int64? = nil,
         sender: String = "enki",
-        preview: String = "hello"
+        preview: String = "hello",
+        archived: Bool = false
     ) -> JSONObject {
         let last: Any = seqs.last.map { seq -> JSONObject in
             ["seq": seq, "id": "cb_\(seq)", "sender": sender, "created_at": createdAt, "preview": preview]
         } ?? NSNull()
         return [
             "id": id, "kind": String(id.prefix { $0 != ":" }), "name": name ?? NSNull(), "subject": NSNull(),
-            "project": NSNull(), "created_by": "enki", "created_at": createdAt, "members": members,
+            "project": NSNull(), "archived": archived, "created_by": "enki", "created_at": createdAt,
+            "members": members,
             "messages": seqs.count, "first_seq": (firstSeq ?? seqs.first).map { $0 as Any } ?? NSNull(), "last": last
         ]
     }

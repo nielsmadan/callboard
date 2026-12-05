@@ -25,7 +25,18 @@ from callboard.store import (
     schema_version,
     write,
 )
-from helpers import CLOCK, NEXT_WEEK, Callboard, FakeBellhop, rows, runtime, seed
+from helpers import (
+    CLOCK,
+    NEXT_WEEK,
+    Callboard,
+    FakeBellhop,
+    archive_scenario,
+    archived_state,
+    history_rows,
+    rows,
+    runtime,
+    seed,
+)
 
 ENKI_SESSION = "2e2042a9-937c-4e03-ba25-74b5ba14a58f"
 UNNAMED_SESSION = "2e20ffff-0000-4000-8000-000000000002"
@@ -912,3 +923,120 @@ def test_join_under_a_new_handle_transfers_a_pruned_handles_route(
     )
     claim = cb("join", "previous", "--human", "--json", clock=NEXT_WEEK)
     assert (claim.code, claim.json()["participant"]["kind"]) == (0, "human")
+
+
+def test_an_operator_archives_and_restores_any_kind_without_membership(
+    cb: Callboard, ringing: FakeBellhop
+) -> None:
+    mail = archive_scenario(cb)
+    before, calls = history_rows(), len(ringing.calls())
+    for conversation_id in ("group:ops", "dm:enki:nanna", mail):
+        for _ in range(2):
+            result = cb("--as", "operator", "archive", conversation_id, "--json")
+            assert (result.code, result.err) == (0, "")
+            assert result.json() == {
+                "schema_version": 1,
+                "status": "ok",
+                "warnings": [],
+                "conversation_id": conversation_id,
+                "archived": True,
+            }
+    assert archived_state() == [("dm:enki:nanna", 1), ("group:ops", 1), (mail, 1)]
+    assert cb("restore", "group:ops", "--as", "operator") == (0, "restored group:ops\n", "")
+    restored = cb("restore", "group:ops", "--as", "operator", "--json")
+    assert (restored.code, restored.json()["conversation_id"], restored.json()["archived"]) == (
+        0,
+        "group:ops",
+        False,
+    )
+    assert archived_state() == [("dm:enki:nanna", 1), ("group:ops", 0), (mail, 1)]
+    assert cb("--as", "operator", "archive", "group:ops") == (0, "archived group:ops\n", "")
+    assert (history_rows(), len(ringing.calls())) == (before, calls)
+
+
+def test_members_keep_using_an_archived_conversation(cb: Callboard, ringing: FakeBellhop) -> None:
+    archive_scenario(cb)
+    assert cb("--as", "operator", "archive", "group:ops").code == 0
+    inbox = cb("--as", "nanna", "inbox", "--json").json()["conversations"]
+    assert [(item["id"], item["unread"]) for item in inbox] == [
+        ("group:ops", 2),
+        ("mail:000000000005", 1),
+        ("dm:enki:nanna", 1),
+    ]
+    sent = cb("--as", "nanna", "group", "send", "ops", "@enki still here", "--json")
+    assert (sent.code, sent.json()["message"]["conversation"]) == (0, "group:ops")
+    received = cb("--as", "enki", "read", "group:ops", "--json")
+    assert [item["body"] for item in received.json()["messages"]] == [
+        "on it",
+        "@enki still here",
+    ]
+    history = cb("--as", "niels", "history", "cb_000000000002", "--json")
+    assert [item["id"] for item in history.json()["messages"]] == [
+        "cb_000000000002",
+        "cb_000000000003",
+        sent.json()["message"]["id"],
+    ]
+    assert ringing.calls()[-1][:2] == ["send", "enki"]
+    assert ("group:ops", 1) in archived_state()
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ("archive", "group:ops"),
+        ("--as", "", "archive", "group:ops"),
+        ("archive", "group:ops", "--as", ""),
+        ("--as", "Not A Handle", "archive", "group:ops"),
+        ("--as", "enki", "archive", "group:ops"),
+        ("--as", "enki", "restore", "group:ops"),
+        ("--as", "operator", "archive", "@nanna"),
+        ("--as", "operator", "archive", "cb_000000000001"),
+        ("--as", "operator", "archive", "topic:ops"),
+        ("--as", "operator", "archive", "dm:enki"),
+        ("--as", "operator", "archive", "group:Ops"),
+    ],
+)
+def test_archive_needs_a_human_as_and_a_conversation_id(
+    cb: Callboard, ringing: FakeBellhop, monkeypatch: pytest.MonkeyPatch, argv: tuple[str, ...]
+) -> None:
+    archive_scenario(cb)
+    monkeypatch.setenv("CALLBOARD_AS", "operator")
+    calls = len(ringing.calls())
+    result = cb(*argv, "--json")
+    assert (result.code, result.json()["error"]["code"]) == (2, "usage")
+    assert ("group:ops", 0) in archived_state()
+    assert len(ringing.calls()) == calls
+
+
+def test_archive_errors_name_what_is_missing(cb: Callboard, ringing: FakeBellhop) -> None:
+    archive_scenario(cb)
+    assert cb("archive", "group:ops") == (2, "", "callboard: archive needs --as HUMAN\n")
+    assert cb("--as", "enki", "restore", "group:ops") == (
+        2,
+        "",
+        "callboard: --as: 'enki' is an agent; restore takes a human handle\n",
+    )
+    assert cb("--as", "operator", "archive", "@nanna") == (
+        2,
+        "",
+        (
+            "callboard: unknown conversation id '@nanna'; use group:<name>, dm:<a>:<b> or"
+            " mail:<id> as callboard admin conversations lists them\n"
+        ),
+    )
+    assert cb("--as", "ghost", "archive", "group:ops") == (
+        3,
+        "",
+        "callboard: --as: no participant 'ghost'; run: callboard join ghost --human\n",
+    )
+    missing = cb("--as", "operator", "archive", "group:gone", "--json")
+    assert (missing.code, missing.json()["error"]) == (
+        3,
+        {
+            "code": "conversation_not_found",
+            "message": "no conversation group:gone; callboard admin conversations"
+            " --include-archived lists them",
+        },
+    )
+    gone = cb("--as", "operator", "restore", "group:gone", "--json")
+    assert (gone.code, gone.json()["error"]["code"]) == (3, "conversation_not_found")

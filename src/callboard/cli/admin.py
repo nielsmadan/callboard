@@ -25,8 +25,8 @@ from callboard.cli.rendering import (
 from callboard.errors import CallboardError
 from callboard.jsonout import ok_payload, render
 from callboard.models import ADMIN_STATUS_LIMIT, Batch, Page, Runtime, Snapshot, StatusBatch
-from callboard.observe import audit as audit_of
 from callboard.observe import (
+    FeedRevision,
     batch,
     message_statuses,
     page,
@@ -34,6 +34,7 @@ from callboard.observe import (
     snapshot_with_fingerprint,
     status_changes,
 )
+from callboard.observe import audit as audit_of
 from callboard.paths import attachments_dir, store_path
 from callboard.store import open_readonly
 
@@ -71,7 +72,7 @@ def conversations(args: argparse.Namespace, runtime: Runtime) -> int:
         found = EMPTY
     else:
         with closing(conn):
-            found = snapshot(conn)
+            found = snapshot(conn, include_archived=args.include_archived)
     emit(
         ok_payload(_snapshot_fields(path, found)),
         summary_lines(found.conversations),
@@ -164,6 +165,9 @@ class Formats:
     statuses: Callable[[int, StatusBatch], Sequence[str]] | None = None
 
 
+UNSYNCED = FeedRevision("", frozenset())
+
+
 @dataclass
 class _Feed:
     conn: sqlite3.Connection | None = None
@@ -173,7 +177,7 @@ class _Feed:
     cursor: int = 0
     scanned: int = 0
     status_cursor: int = 0
-    fingerprint: str = ""
+    revision: FeedRevision = UNSYNCED
     data_version: int = -1
     stale: bool = True
 
@@ -198,7 +202,7 @@ def _resync(feed: _Feed, conn: sqlite3.Connection, formats: Formats, seams: Seam
     current, found = snapshot_with_fingerprint(conn)
     _show(formats.snapshot(current, feed.identity), seams)
     feed.live, feed.synced, feed.stale = True, True, True
-    feed.cursor, feed.fingerprint, feed.data_version = current.cursor, found, version
+    feed.cursor, feed.revision, feed.data_version = current.cursor, found, version
     feed.scanned = current.cursor
     feed.status_cursor = current.status_cursor or 0
 
@@ -226,17 +230,17 @@ def _tick(feed: _Feed, path: Path, formats: Formats, seams: Seams) -> bool:
     version = _data_version(conn)
     if not feed.stale and version == feed.data_version:
         return False
-    found, current = batch(conn, feed.scanned)
-    if current != feed.fingerprint and formats.snapshot_replaces_batch:
+    found, current = batch(conn, feed.scanned, known_archived=feed.revision.archived_ids)
+    if current.structure != feed.revision.structure and formats.snapshot_replaces_batch:
         feed.synced = False
         _resync(feed, conn, formats, seams)
         return False
     changed = (
         status_changes(conn, feed.status_cursor, found) if formats.statuses is not None else None
     )
-    if current != feed.fingerprint:
+    if current.structure != feed.revision.structure:
         _show(formats.snapshot(replace(snapshot(conn), cursor=found.cursor), feed.identity), seams)
-    if found.messages:
+    if found.messages or found.touched:
         _show(formats.batch(found), seams)
         feed.cursor = found.cursor
     full = found.full
@@ -245,7 +249,7 @@ def _tick(feed: _Feed, path: Path, formats: Formats, seams: Seams) -> bool:
             _show(formats.statuses(feed.cursor, changed), seams)
         feed.status_cursor = changed.revision
         full = full or changed.full
-    feed.scanned, feed.fingerprint = found.scanned, current
+    feed.scanned, feed.revision = found.scanned, current
     feed.data_version, feed.stale = version, full
     return full
 

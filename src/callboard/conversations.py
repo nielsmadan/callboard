@@ -2,9 +2,9 @@ import sqlite3
 from collections.abc import Sequence
 
 from callboard.errors import CallboardError
-from callboard.models import Conversation, NewGroup, Participant
+from callboard.models import Conversation, ListedGroup, NewGroup, Participant
 from callboard.refs import dm_id, ref_of
-from callboard.store import addressable_participant
+from callboard.store import addressable_participant, write
 
 
 def conversation_of(row: sqlite3.Row) -> Conversation:
@@ -18,6 +18,7 @@ def conversation_of(row: sqlite3.Row) -> Conversation:
         row["created_by"],
         row["created_at"],
         "subject_flagged" in columns and bool(row["subject_flagged"]),
+        "archived" in columns and bool(row["archived"]),
     )
 
 
@@ -60,6 +61,47 @@ def require_participant(conn: sqlite3.Connection, handle: str) -> Participant:
     if found is None:
         raise CallboardError(f"no participant '{handle}'", code="unknown_handle")
     return found
+
+
+def set_archived(conn: sqlite3.Connection, conversation_id: str, *, archived: bool) -> None:
+    with write(conn):
+        updated = conn.execute(
+            "UPDATE conversations SET archived = ? WHERE id = ?", (int(archived), conversation_id)
+        )
+    if updated.rowcount == 0:
+        raise CallboardError(
+            f"no conversation {conversation_id}; callboard admin conversations"
+            " --include-archived lists them",
+            code="conversation_not_found",
+        )
+
+
+def list_groups(
+    conn: sqlite3.Connection, caller: str, *, project: str | None, include_archived: bool
+) -> list[ListedGroup]:
+    rows = conn.execute(
+        "SELECT c.*,"
+        " EXISTS (SELECT 1 FROM members m WHERE m.conversation_id = c.id AND m.handle = ?)"
+        " AS joined FROM conversations c WHERE c.kind = 'group' AND (c.open = 1 OR"
+        " EXISTS (SELECT 1 FROM members m WHERE m.conversation_id = c.id AND m.handle = ?))"
+        " AND (? IS NULL OR c.project = ?) AND (? OR c.archived = 0) ORDER BY c.name, c.id",
+        (caller, caller, project, project, include_archived),
+    ).fetchall()
+    return [
+        ListedGroup(conversation_of(row), bool(row["open"]), bool(row["joined"])) for row in rows
+    ]
+
+
+def list_conversations(
+    conn: sqlite3.Connection, caller: str, *, include_archived: bool
+) -> list[Conversation]:
+    rows = conn.execute(
+        "SELECT c.* FROM conversations c JOIN members m ON m.conversation_id = c.id"
+        " WHERE m.handle = ? AND c.kind IN ('dm', 'group', 'mail') AND (? OR c.archived = 0)"
+        " ORDER BY c.kind, c.id",
+        (caller, include_archived),
+    ).fetchall()
+    return [conversation_of(row) for row in rows]
 
 
 def require_participants(conn: sqlite3.Connection, handles: Sequence[str]) -> None:

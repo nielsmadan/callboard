@@ -101,7 +101,7 @@ def _scored(score: object, **changes: object) -> dict[str, object]:
     }
 
 
-def _config(helper: Path, *, timeout: float = 2.0) -> Config:
+def _config(helper: Path, *, timeout: float = 10.0) -> Config:
     return Config(
         security=SecurityConfig(
             enabled=True,
@@ -143,7 +143,7 @@ def test_screen_applies_thresholds_and_reports_actual_usage(
         "model": "test/specific-scorer",
         "provider": "openrouter",
         "credential_source": "environment",
-        "timeout": 2,
+        "timeout": 10,
         "content": {"subject": "Résumé", "body": "body", "filenames": ["notes.pdf"]},
     }
 

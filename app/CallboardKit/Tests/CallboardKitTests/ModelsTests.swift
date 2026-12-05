@@ -31,6 +31,29 @@ struct ModelsTests {
         #expect(ops.last?.sender == "niels")
         #expect(ops.last?.preview == "on it")
         #expect(try ops.last?.createdAt == isoDate("2026-11-14T09:00:00Z"))
+        #expect(snapshot.conversations.map(\.isArchived) == [false, false])
+    }
+
+    @Test func archiveOnlyWatchLineDecodesAsAMetadataBatch() throws {
+        let batch = try decoder.decode(MessageBatch.self, from: Fixture.data("admin-watch-archive"))
+        #expect(batch.cursor == 3)
+        #expect(batch.messages.isEmpty)
+        #expect(batch.conversations.map(\.id) == ["group:ops"])
+        #expect(batch.conversations.map(\.isArchived) == [true])
+        #expect(batch.conversations.first?.messages == 2)
+    }
+
+    @Test func archivedDecodesWhenPresentAndCountsAsActiveWhenMissing() throws {
+        let missing = try decoder.decode(ConversationSummary.self, from: Data(summaryJSON(kind: "group").utf8))
+        let archived = try decoder.decode(
+            ConversationSummary.self,
+            from: Data(summaryJSON(kind: "group", archived: "true").utf8)
+        )
+        let active = try decoder.decode(
+            ConversationSummary.self,
+            from: Data(summaryJSON(kind: "group", archived: "false").utf8)
+        )
+        #expect([missing, archived, active].map(\.isArchived) == [false, true, false])
     }
 
     @Test func historyFixtureDecodes() throws {
@@ -138,9 +161,10 @@ struct ModelsTests {
         #expect(attachment.path == "/tmp/log.txt")
     }
 
-    private func summaryJSON(kind: String) -> String {
-        """
-        {"id": "x", "kind": "\(kind)", "name": null, "subject": null, "project": null,
+    private func summaryJSON(kind: String, archived: String? = nil) -> String {
+        let archivedField = archived.map { #""archived": \#($0), "# } ?? ""
+        return """
+        {"id": "x", "kind": "\(kind)", "name": null, "subject": null, "project": null, \(archivedField)
          "created_by": "a", "created_at": "2026-11-14T09:00:00Z", "members": ["a"],
          "messages": 0, "first_seq": null, "last": null}
         """

@@ -220,6 +220,23 @@ struct CallboardWatchTests {
         }
     }
 
+    @Test func theGoldenArchiveLineIsAMetadataOnlyBatch() async throws {
+        let lines = try [WatchLine.golden("admin-watch-snapshot"), WatchLine.golden("admin-watch-archive")]
+        try await WatchStub.with(lines: lines, script: Self.serveThenWait) { stub in
+            let events = try await first(2, of: CallboardWatch(command: stub.command).events())
+            guard events.count == 2, case let .snapshot(snapshot) = events[0], case let .messages(batch) = events[1]
+            else {
+                Issue.record("expected a snapshot then messages, got \(events)")
+                return
+            }
+            #expect(snapshot.conversations.map(\.isArchived) == [false, false])
+            #expect(batch.cursor == snapshot.cursor)
+            #expect(batch.messages.isEmpty)
+            #expect(batch.conversations.map(\.id) == ["group:ops"])
+            #expect(batch.conversations.map(\.isArchived) == [true])
+        }
+    }
+
     @Test func aLineOverSixteenMegabytesStillDecodes() async throws {
         var conversation = Make.conversation("mail:big")
         conversation["subject"] = String(repeating: "s", count: 17_000_000)

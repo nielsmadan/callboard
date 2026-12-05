@@ -585,7 +585,7 @@ struct ChatStoreTests {
             Make.conversation("mail:1", seqs: [4])
         ])
         #expect(await harness.send(event, on: feed) { harness.store.state == .live })
-        #expect(harness.store.chatConversations.map(\.id) == [ops, dm])
+        #expect(harness.store.allChats.map(\.id) == [ops, dm])
         #expect(harness.store.sections(mode: .recent).flatMap(\.rows).map(\.id) == [dm, ops])
         await harness.stop()
     }
@@ -817,6 +817,276 @@ struct ChatStoreTests {
         let other = Make.batch([Make.message(5, in: dm)], touching: [Make.conversation(dm, seqs: [3, 5])])
         #expect(await harness.send(other, on: feed) { harness.store.newCount(for: dm) == 1 })
         release.open()
+        await harness.stop()
+    }
+
+    private func archiving(_ id: String, seqs: [Int64], archived: Bool = true) -> WatchEvent {
+        Make.batch([], touching: [Make.conversation(id, seqs: seqs, archived: archived)])
+    }
+
+    private func rowIds(_ store: ChatStore, _ mode: ListMode = .grouped) -> [String] {
+        store.sections(mode: mode).flatMap(\.rows).map(\.id)
+    }
+
+    @Test func theGoldenArchiveLineMovesAChatToTheArchiveLive() async throws {
+        let decoder = JSONDecoder()
+        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        decoder.dateDecodingStrategy = .iso8601
+        let snapshot = try decoder.decode(Snapshot.self, from: Fixture.data("admin-watch-snapshot"))
+        let batch = try decoder.decode(MessageBatch.self, from: Fixture.data("admin-watch-archive"))
+        let harness = Harness()
+        let feed = try await harness.start()
+        #expect(await harness.send(.snapshot(snapshot), on: feed) { harness.store.state == .live })
+        #expect(rowIds(harness.store) == [ops, dm])
+        #expect(await harness.send(.messages(batch), on: feed) { rowIds(harness.store) == [dm] })
+        #expect(harness.store.conversations.map(\.id) == [ops, dm])
+        #expect(harness.store.conversations.first?.messages == 2)
+        harness.store.show(.archive)
+        #expect(harness.store.tab == .archive)
+        #expect(rowIds(harness.store) == [ops])
+        await harness.stop()
+    }
+
+    @Test func bothSortModesListOnlyTheCurrentTab() async throws {
+        let harness = Harness()
+        let feed = try await harness.start()
+        let mixed = Make.snapshot([
+            Make.conversation(ops, name: "ops", seqs: [1, 2]),
+            Make.conversation("group:old", name: "old", seqs: [4], archived: true),
+            Make.conversation(dm, seqs: [3]),
+            Make.conversation("dm:enki:niels", members: ["enki", "niels"], seqs: [5], archived: true),
+            Make.conversation("mail:1", seqs: [6], archived: true)
+        ])
+        #expect(await harness.send(mixed, on: feed) { harness.store.state == .live })
+        #expect(rowIds(harness.store, .grouped) == [ops, dm])
+        #expect(rowIds(harness.store, .recent) == [dm, ops])
+        harness.store.show(.archive)
+        #expect(rowIds(harness.store, .grouped) == ["group:old", "dm:enki:niels"])
+        #expect(rowIds(harness.store, .recent) == ["dm:enki:niels", "group:old"])
+        await harness.stop()
+    }
+
+    @Test func archivingTheSelectionClearsItBeforeTheViewMarkMoves() async throws {
+        let harness = Harness(reader: FakeReader(pages: [ops: opsPage([1, 2])]))
+        let feed = try await harness.start()
+        #expect(await harness.send(opening, on: feed) { harness.store.state == .live })
+        harness.store.isViewing = true
+        await harness.store.select(ops)
+        let marked = harness.tracker.marked
+        let archived = Make.batch(
+            [Make.message(4, in: ops)],
+            touching: [Make.conversation(ops, name: "ops", seqs: [1, 2, 4], archived: true)]
+        )
+        #expect(await harness.send(archived, on: feed) { harness.store.selectedId == nil })
+        #expect(harness.store.thread.messages.isEmpty)
+        #expect(harness.store.thread.loading == false)
+        #expect(harness.tracker.marked == marked)
+        #expect(harness.store.newCount(for: ops) == 1)
+        #expect(rowIds(harness.store) == [dm])
+        harness.store.show(.archive)
+        #expect(harness.store.sections(mode: .grouped).flatMap(\.rows).map(\.newCount) == [1])
+        await harness.stop()
+    }
+
+    @Test func aSnapshotThatArchivesTheSelectionClearsIt() async throws {
+        let harness = Harness(reader: FakeReader(pages: [ops: opsPage([1, 2])]))
+        let feed = try await harness.start()
+        #expect(await harness.send(opening, on: feed) { harness.store.state == .live })
+        harness.store.isViewing = true
+        await harness.store.select(ops)
+        let marked = harness.tracker.marked
+        let requests = await harness.reader.requests.count
+        let archived = Make.snapshot([
+            Make.conversation(ops, name: "ops", seqs: [1, 2], archived: true),
+            Make.conversation(dm, seqs: [3])
+        ])
+        #expect(await harness.send(archived, on: feed) {
+            harness.store.conversations.first?.isArchived == true
+        })
+        #expect(harness.store.selectedId == nil)
+        #expect(harness.store.thread.messages.isEmpty)
+        #expect(harness.tracker.marked == marked)
+        #expect(await harness.reader.requests.count == requests)
+        await harness.stop()
+    }
+
+    @Test func showingTheCurrentTabKeepsTheSelection() async throws {
+        let harness = Harness(reader: FakeReader(pages: [ops: opsPage([1, 2])]))
+        let feed = try await harness.start()
+        #expect(await harness.send(opening, on: feed) { harness.store.state == .live })
+        await harness.store.select(ops)
+        harness.store.show(.chats)
+        #expect(harness.store.selectedId == ops)
+        #expect(harness.store.thread.messages.map(\.seq) == [1, 2])
+        await harness.stop()
+    }
+
+    @Test func theBadgeCountsActiveChatsAndRestoreKeepsTheUnread() async throws {
+        let harness = Harness()
+        let feed = try await harness.start()
+        feed.yield(opening)
+        #expect(await harness.send(opsBatch([4, 5], total: [1, 2, 4, 5]), on: feed) { harness.store.totalNew == 2 })
+        #expect(await harness.send(archiving(ops, seqs: [1, 2, 4, 5]), on: feed) { harness.store.totalNew == 0 })
+        #expect(harness.store.newCount(for: ops) == 2)
+        let whileArchived = Make.batch(
+            [Make.message(6, in: ops)],
+            touching: [Make.conversation(ops, seqs: [1, 2, 4, 5, 6], archived: true)]
+        )
+        #expect(await harness.send(whileArchived, on: feed) { harness.store.newCount(for: ops) == 3 })
+        #expect(harness.store.totalNew == 0)
+        let restored = archiving(ops, seqs: [1, 2, 4, 5, 6], archived: false)
+        #expect(await harness.send(restored, on: feed) { harness.store.totalNew == 3 })
+        #expect(rowIds(harness.store) == [ops, dm])
+        await harness.stop()
+    }
+
+    @Test func anArchivedOnlyStoreKeepsTheArchiveReachable() async throws {
+        let harness = Harness(reader: FakeReader(pages: [ops: opsPage([1, 2])]))
+        let feed = try await harness.start()
+        let allArchived = Make.snapshot([
+            Make.conversation(ops, name: "ops", seqs: [1, 2], archived: true),
+            Make.conversation(dm, seqs: [3], archived: true)
+        ])
+        #expect(await harness.send(allArchived, on: feed) { harness.store.state == .live })
+        #expect(harness.store.allChats.map(\.id) == [ops, dm])
+        #expect(harness.store.sections(mode: .grouped).isEmpty)
+        #expect(ListNavigation.step(from: nil, by: 1, in: harness.store.sections(mode: .grouped)) == nil)
+        harness.store.show(.archive)
+        let sections = harness.store.sections(mode: .grouped)
+        #expect(ListNavigation.step(from: nil, by: 1, in: sections) == ops)
+        #expect(ListNavigation.step(from: ops, by: 1, in: sections) == dm)
+        harness.store.isViewing = true
+        await harness.store.select(ops)
+        #expect(harness.store.thread.messages.map(\.seq) == [1, 2])
+        #expect(harness.tracker.marked == [ops])
+        await harness.stop()
+    }
+
+    @Test func keyboardNavigationStaysInTheCurrentTab() async throws {
+        let harness = Harness()
+        let feed = try await harness.start()
+        let mixed = Make.snapshot([
+            Make.conversation(ops, name: "ops", seqs: [1, 2]),
+            Make.conversation("group:old", name: "old", seqs: [4], archived: true),
+            Make.conversation(dm, seqs: [3])
+        ])
+        #expect(await harness.send(mixed, on: feed) { harness.store.state == .live })
+        feed.yield(Make.batch(
+            [Make.message(5, in: "group:old")],
+            touching: [Make.conversation("group:old", name: "old", seqs: [4, 5], archived: true)]
+        ))
+        #expect(await harness.send(opsBatch([6], total: [1, 2, 6]), on: feed) { harness.store.newCount(for: ops) == 1 })
+        let sections = harness.store.sections(mode: .grouped)
+        #expect(ListNavigation.step(from: ops, by: 1, in: sections) == dm)
+        #expect(ListNavigation.step(from: dm, by: 1, in: sections) == dm)
+        #expect(ListNavigation.nextWithNew(after: ops, in: sections) == nil)
+        #expect(ListNavigation.nextWithNew(after: dm, in: sections) == ops)
+        await harness.stop()
+    }
+
+    @Test func switchingTabsClearsTheSelectionAndAQueuedSelectionStaysOut() async throws {
+        let harness = Harness(reader: FakeReader(pages: [ops: opsPage([1, 2])]))
+        let feed = try await harness.start()
+        #expect(await harness.send(opening, on: feed) { harness.store.state == .live })
+        await harness.store.select(ops)
+        harness.store.show(.archive)
+        #expect(harness.store.selectedId == nil)
+        #expect(harness.store.thread.messages.isEmpty)
+        #expect(harness.store.thread.loading == false)
+        harness.store.show(.chats)
+        let queued = Task { await harness.store.select(dm) }
+        harness.store.show(.archive)
+        await queued.value
+        harness.store.show(.chats)
+        let cancelled = Task { await harness.store.select(dm) }
+        cancelled.cancel()
+        await cancelled.value
+        #expect(harness.store.selectedId == nil)
+        #expect(await harness.reader.requests.map(\.conversationId) == [ops])
+        await harness.stop()
+    }
+
+    @Test func aSelectSuspendedAcrossAnArchiveCannotResurrectTheThread() async throws {
+        let arrived = Gate()
+        let release = Gate()
+        let harness = Harness(reader: FakeReader { [ops] _ in
+            arrived.open()
+            await release.wait()
+            return Make.page(Make.conversation(ops, seqs: [1, 2]), [1, 2].map { Make.message($0, in: ops) })
+        })
+        let feed = try await harness.start()
+        #expect(await harness.send(opening, on: feed) { harness.store.state == .live })
+        harness.store.isViewing = true
+        let pending = Task { await harness.store.select(ops) }
+        await arrived.wait()
+        #expect(await harness.send(archiving(ops, seqs: [1, 2]), on: feed) { harness.store.selectedId == nil })
+        release.open()
+        await pending.value
+        #expect(harness.store.selectedId == nil)
+        #expect(harness.store.thread.messages.isEmpty)
+        #expect(harness.store.thread.loading == false)
+        #expect(harness.tracker.marked.isEmpty)
+        await harness.stop()
+    }
+
+    @Test func aReloadQueuedByASnapshotStaysOutAfterTheTabChanges() async throws {
+        let harness = Harness(reader: FakeReader { [ops] _ in
+            Make.page(Make.conversation(ops, seqs: [1, 2]), [1, 2].map { Make.message($0, in: ops) })
+        })
+        let feed = try await harness.start()
+        #expect(await harness.send(opening, on: feed) { harness.store.state == .live })
+        await harness.store.select(ops)
+        #expect(await harness.reader.requests.count == 1)
+        let changed = Make.snapshot([Make.conversation(ops, name: "ops", seqs: [1, 2], preview: "changed")])
+        #expect(await harness.send(changed, on: feed) {
+            harness.store.conversations.contains { $0.last?.preview == "changed" }
+        })
+        harness.store.show(.archive)
+        for _ in 0 ..< 50 {
+            await Task.yield()
+        }
+        #expect(await harness.reader.requests.count == 1)
+        #expect(harness.store.selectedId == nil)
+        #expect(harness.store.thread.messages.isEmpty)
+        #expect(harness.store.thread.loading == false)
+        await harness.stop()
+    }
+
+    @Test func aReloadSuspendedAcrossAnArchiveCannotResurrectTheThread() async throws {
+        let arrived = Gate()
+        let release = Gate()
+        let calls = Mutex(0)
+        let returned = Mutex(false)
+        let harness = Harness(reader: FakeReader { [ops] _ in
+            let call = calls.withLock { count in
+                count += 1
+                return count
+            }
+            if call > 1 {
+                arrived.open()
+                await release.wait()
+                returned.withLock { $0 = true }
+            }
+            let seqs: [Int64] = call == 1 ? [1, 2] : [1, 2, 3]
+            return Make.page(Make.conversation(ops, seqs: seqs), seqs.map { Make.message($0, in: ops) })
+        })
+        let feed = try await harness.start()
+        #expect(await harness.send(opening, on: feed) { harness.store.state == .live })
+        harness.store.isViewing = true
+        await harness.store.select(ops)
+        feed.yield(opening)
+        await arrived.wait()
+        #expect(await harness.send(archiving(ops, seqs: [1, 2]), on: feed) { harness.store.selectedId == nil })
+        let marked = harness.tracker.marked
+        release.open()
+        #expect(await eventually { returned.withLock { $0 } })
+        for _ in 0 ..< 50 {
+            await Task.yield()
+        }
+        #expect(harness.store.selectedId == nil)
+        #expect(harness.store.thread.messages.isEmpty)
+        #expect(harness.store.thread.loading == false)
+        #expect(harness.tracker.marked == marked)
         await harness.stop()
     }
 

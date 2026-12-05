@@ -27,14 +27,23 @@ from callboard.cli.admin import (
     stream,
     text_formats,
 )
+from callboard.conversations import ensure_dm
 from callboard.errors import CallboardError
 from callboard.federation import queue_direct, receive_direct
 from callboard.federation_store import next_work, settle_work
 from callboard.federation_wire import Direct, Origin
 from callboard.models import ADMIN_BODY_LIMIT, Batch, Message
-from callboard.observe import MAX_BATCH, MAX_BODY_BYTES, batch, fingerprint
+from callboard.observe import MAX_BATCH, MAX_BODY_BYTES, FeedRevision, batch, fingerprint
 from callboard.paths import attachments_dir, store_path
-from callboard.store import MIGRATIONS, connect, migrate, open_readonly, open_store, pin_machine
+from callboard.store import (
+    MIGRATIONS,
+    connect,
+    join_participant,
+    migrate,
+    open_readonly,
+    open_store,
+    pin_machine,
+)
 from helpers import CLOCK, Callboard, FakeBellhop, chat_scenario, load_golden, seed
 
 type Step = Callable[[], None]
@@ -400,8 +409,10 @@ def test_watch_keeps_a_delivery_settled_between_message_and_status_reads(
             draft = Message(second, conversation, "enki", "Reply", first, CLOCK)
             queue_direct(conn, "laptop", draft, "studio/alex", ping="none")
 
-    def batch_then_settle(conn: sqlite3.Connection, cursor: int) -> tuple[Batch, str]:
-        result = batch(conn, cursor)
+    def batch_then_settle(
+        conn: sqlite3.Connection, cursor: int, *, known_archived: frozenset[str] = frozenset()
+    ) -> tuple[Batch, FeedRevision]:
+        result = batch(conn, cursor, known_archived=known_archived)
         if result[0].messages:
             settle_studio_delivery()
         return result
@@ -424,6 +435,12 @@ def test_watch_keeps_a_delivery_settled_between_message_and_status_reads(
         [{"recipient": "studio/alex", "delivery": {"state": "received", "error": None}}],
     )
     assert sent["status_revision"] < settled["status_revision"]
+
+
+@pytest.mark.usefixtures("scenario")
+def test_an_archive_only_event_matches_the_golden(cb: Callboard) -> None:
+    events, _ = watched(archiving(cb, "archive", "group:ops"))
+    assert events[1] == load_golden("admin-watch-archive.json")
 
 
 @pytest.mark.usefixtures("scenario")
@@ -551,8 +568,10 @@ def test_a_message_committed_right_after_a_read_is_not_lost(
 ) -> None:
     reads = itertools.count()
 
-    def racing(conn: sqlite3.Connection, cursor: int) -> Any:
-        found = batch(conn, cursor)
+    def racing(
+        conn: sqlite3.Connection, cursor: int, *, known_archived: frozenset[str] = frozenset()
+    ) -> Any:
+        found = batch(conn, cursor, known_archived=known_archived)
         if next(reads) == 0:
             ok(cb, "--as", "enki", "group", "send", "ops", "late")()
         return found
@@ -750,3 +769,136 @@ def test_watch_end_to_end(cb: Callboard) -> None:
             reader.join(timeout=5)
     assert (first["event"], first["cursor"]) == ("snapshot", 3)
     assert [(item["seq"], item["body"]) for item in event["messages"]] == [(4, "lgtm")]
+
+
+def archiving(cb: Callboard, verb: str, *conversation_ids: str) -> Step:
+    def step() -> None:
+        seed(("operator", None))
+        for conversation_id in conversation_ids:
+            ok(cb, "--as", "operator", verb, conversation_id)()
+
+    return step
+
+
+def archived(event: dict[str, Any]) -> list[tuple[str, bool]]:
+    return [(item["id"], item["archived"]) for item in event["conversations"]]
+
+
+@pytest.mark.usefixtures("scenario")
+def test_batch_reports_archive_changes_against_the_known_set(cb: Callboard) -> None:
+    archiving(cb, "archive", "group:ops")()
+    with opened() as conn:
+        changed, revision = batch(conn, 3)
+        settled, again = batch(conn, 3, known_archived=revision.archived_ids)
+        restored, cleared = batch(conn, 3, known_archived=frozenset({"group:ops", "dm:enki:nanna"}))
+    assert revision.archived_ids == frozenset({"group:ops"})
+    assert (changed.cursor, changed.messages, changed.full) == (3, (), False)
+    assert [(item.conversation.id, item.conversation.archived) for item in changed.touched] == [
+        ("group:ops", True)
+    ]
+    assert (settled.messages, settled.touched, again) == ((), (), revision)
+    assert [(item.conversation.id, item.conversation.archived) for item in restored.touched] == [
+        ("dm:enki:nanna", False)
+    ]
+    assert cleared == revision
+
+
+@pytest.mark.usefixtures("scenario")
+def test_archiving_keeps_the_structural_fingerprint(cb: Callboard) -> None:
+    before = fingerprint_now()
+    archiving(cb, "archive", "group:ops", "dm:enki:nanna")()
+    assert fingerprint_now() == before
+
+
+@pytest.mark.usefixtures("scenario")
+def test_archive_and_restore_emit_metadata_only_messages_events(cb: Callboard) -> None:
+    events, _ = watched(
+        archiving(cb, "archive", "group:ops"),
+        lambda: None,
+        archiving(cb, "restore", "group:ops"),
+    )
+    assert [(event["event"], event["cursor"]) for event in events] == [
+        ("snapshot", 3),
+        ("messages", 3),
+        ("messages", 3),
+    ]
+    assert [event["messages"] for event in events[1:]] == [[], []]
+    assert [archived(event) for event in events[1:]] == [
+        [("group:ops", True)],
+        [("group:ops", False)],
+    ]
+    assert summary(events[1], "group:ops")["last"]["seq"] == 3
+
+
+@pytest.mark.usefixtures("scenario")
+def test_an_archive_and_a_send_in_one_poll_arrive_once(cb: Callboard) -> None:
+    def other() -> None:
+        archiving(cb, "archive", "dm:enki:nanna")()
+        ok(cb, "--as", "nanna", "group", "send", "ops", "lgtm")()
+
+    def same() -> None:
+        archiving(cb, "archive", "group:ops")()
+        ok(cb, "--as", "nanna", "group", "send", "ops", "again")()
+
+    events, _ = watched(other, lambda: None, same, lambda: None)
+    assert [event["event"] for event in events] == ["snapshot", "messages", "messages"]
+    assert seqs(events) == [[4], [5]]
+    assert [event["cursor"] for event in events[1:]] == [4, 5]
+    assert [archived(event) for event in events[1:]] == [
+        [("group:ops", False), ("dm:enki:nanna", True)],
+        [("group:ops", True)],
+    ]
+    assert summary(events[2], "group:ops")["last"]["seq"] == 5
+
+
+@pytest.mark.usefixtures("scenario")
+def test_a_watch_of_an_all_archived_store_still_shows_everything(cb: Callboard) -> None:
+    archiving(cb, "archive", "group:ops", "dm:enki:nanna")()
+    events, _ = watched(ok(cb, "--as", "nanna", "group", "send", "ops", "lgtm"))
+    assert [archived(event) for event in events] == [
+        [("group:ops", True), ("dm:enki:nanna", True)],
+        [("group:ops", True)],
+    ]
+    assert seqs(events) == [[4]]
+
+
+@pytest.mark.usefixtures("scenario")
+def test_text_mode_prints_only_real_messages_around_archive_changes(cb: Callboard) -> None:
+    lines: list[str] = []
+    script = Script(
+        archiving(cb, "archive", "group:ops"),
+        ok(cb, "--as", "nanna", "group", "send", "ops", "lgtm"),
+        archiving(cb, "restore", "group:ops"),
+    )
+    seams = Seams(script, lines.append, file_identity, open_watched)
+    assert stream(store(), 1.0, text_formats(store()), seams) == 0
+    assert lines == [
+        f"watching {store()}: 2 conversations, cursor 3",
+        "#4  group:ops  nanna: lgtm",
+    ]
+
+
+def test_watch_reads_an_unmigrated_store_without_changing_it() -> None:
+    path = store()
+    path.parent.mkdir(parents=True)
+    with closing(connect(path)) as conn:
+        migrate(conn, MIGRATIONS[:-1])
+        join_participant(conn, "enki", "human", None, CLOCK)
+        join_participant(conn, "nanna", "agent", "sess-nanna", CLOCK)
+        ensure_dm(conn, "enki", "nanna", CLOCK)
+        conn.execute(
+            "INSERT INTO conversations (id, kind, name, created_by, created_at)"
+            " VALUES ('group:ops', 'group', 'ops', 'enki', ?)",
+            (CLOCK,),
+        )
+    insert("dm:enki:nanna", "enki", ["hello"])
+    insert("group:ops", "enki", ["kickoff"])
+    events, _ = watched(lambda: insert("group:ops", "enki", ["legacy"]))
+    assert [archived(event) for event in events] == [
+        [("group:ops", False), ("dm:enki:nanna", False)],
+        [("group:ops", False)],
+    ]
+    with closing(sqlite3.connect(path)) as conn:
+        assert conn.execute("SELECT value FROM meta WHERE key = 'schema_version'").fetchone() == (
+            str(len(MIGRATIONS) - 1),
+        )

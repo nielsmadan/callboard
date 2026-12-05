@@ -36,6 +36,7 @@ public struct ThreadState: Equatable, Sendable {
     public private(set) var state: FeedState = .starting
     public private(set) var selectedId: String?
     public private(set) var thread = ThreadState.empty
+    public private(set) var tab = ConversationTab.chats
     public var isViewing = false {
         didSet {
             if isViewing, !oldValue { markSelectedViewed() }
@@ -76,12 +77,12 @@ public struct ThreadState: Equatable, Sendable {
         loadedLimit = threadLimit
     }
 
-    public var chatConversations: [ConversationSummary] {
+    public var allChats: [ConversationSummary] {
         conversations.filter(\.kind.isChat)
     }
 
     public var totalNew: Int {
-        chatConversations.reduce(0) { $0 + newCount(for: $1.id) }
+        conversations.filter(ConversationTab.chats.includes).reduce(0) { $0 + newCount(for: $1.id) }
     }
 
     public func newCount(for conversationId: String) -> Int {
@@ -89,7 +90,14 @@ public struct ThreadState: Equatable, Sendable {
     }
 
     public func sections(mode: ListMode) -> [RowSection] {
-        ListArrangement.sections(conversations, newCounts: newCounts, mode: mode)
+        ListArrangement.sections(conversations, newCounts: newCounts, mode: mode, tab: tab)
+    }
+
+    public func show(_ tab: ConversationTab) {
+        guard tab != self.tab else { return }
+        self.tab = tab
+        reload?.cancel()
+        clearSelection()
     }
 
     public func run() async {
@@ -124,6 +132,7 @@ public struct ThreadState: Equatable, Sendable {
     }
 
     public func select(_ conversationId: String?) async {
+        guard !Task.isCancelled, conversationId.map(isEligible) ?? true else { return }
         reload?.cancel()
         reconcileOlder = false
         statusDuringHistory.removeAll()
@@ -143,7 +152,7 @@ public struct ThreadState: Equatable, Sendable {
         defer { finishHistory() }
         do {
             let page = try await readPage(conversationId, before: nil)
-            guard token == generation, epoch == pagingEpoch else { return }
+            guard token == generation, epoch == pagingEpoch, isEligible(conversationId) else { return }
             loadingSelection = false
             thread = Self.trimmed(Self.merging(withCurrentStatus(page), into: thread), limit: loadedLimit)
             thread.loading = false
@@ -218,7 +227,7 @@ public struct ThreadState: Equatable, Sendable {
         state = .live
         refreshCounts()
         guard let selectedId else { return }
-        guard let summary = conversations.first(where: { $0.id == selectedId }) else {
+        guard let summary = selectedInTab else {
             clearSelection()
             return
         }
@@ -238,11 +247,13 @@ public struct ThreadState: Equatable, Sendable {
             markSelectedViewed()
         }
         reload?.cancel()
-        reload = Task { await reloadThread(selectedId) }
+        let token = generation
+        reload = Task { await reloadThread(selectedId, token: token) }
     }
 
     private func apply(_ batch: MessageBatch) {
         conversations = Self.upserting(batch.conversations, into: conversations)
+        if let selectedId, !isEligible(selectedId) { clearSelection() }
         if let selectedId {
             let lastSeq = thread.messages.last?.seq ?? Int64.min
             let posted = batch.messages.filter { $0.conversationId == selectedId }
@@ -323,13 +334,13 @@ public struct ThreadState: Equatable, Sendable {
         }
     }
 
-    private func reloadThread(_ conversationId: String) async {
-        let token = generation
+    private func reloadThread(_ conversationId: String, token: Int) async {
+        guard isCurrent(conversationId, token: token) else { return }
         historyRequests += 1
         defer { finishHistory() }
         do {
             let page = try await readPage(conversationId, before: nil)
-            guard token == generation, !Task.isCancelled else { return }
+            guard isCurrent(conversationId, token: token) else { return }
             let gap = Self.replaces(thread, with: page)
             let finishesSelection = loadingSelection
             if gap || finishesSelection {
@@ -351,9 +362,17 @@ public struct ThreadState: Equatable, Sendable {
             guard token == generation, !Task.isCancelled else { return }
             reconcileOlder = false
         } catch {
-            guard token == generation, !Task.isCancelled else { return }
+            guard isCurrent(conversationId, token: token) else { return }
             thread.error = error.localizedDescription
         }
+    }
+
+    private func isCurrent(_ conversationId: String, token: Int) -> Bool {
+        token == generation && !Task.isCancelled && selectedId == conversationId && isEligible(conversationId)
+    }
+
+    private func isEligible(_ conversationId: String) -> Bool {
+        conversations.first { $0.id == conversationId }.map(tab.includes) ?? true
     }
 
     private func clearSelection() {
@@ -366,8 +385,13 @@ public struct ThreadState: Equatable, Sendable {
         thread = .empty
     }
 
+    private var selectedInTab: ConversationSummary? {
+        guard let selectedId else { return nil }
+        return conversations.first { $0.id == selectedId && tab.includes($0) }
+    }
+
     private func markSelectedViewed() {
-        guard let selectedId, let summary = conversations.first(where: { $0.id == selectedId }) else { return }
+        guard let summary = selectedInTab else { return }
         tracker.markViewed(summary)
         refreshCounts()
     }

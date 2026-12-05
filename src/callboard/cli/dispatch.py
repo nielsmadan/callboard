@@ -6,14 +6,22 @@ from importlib.metadata import PackageNotFoundError, version
 
 from callboard.cli.admin import admin
 from callboard.cli.chat import dm, group, mail
-from callboard.cli.commands import join, prune, who
+from callboard.cli.commands import archive, join, prune, restore, who
 from callboard.cli.doctor import doctor
 from callboard.cli.federation import federation
 from callboard.cli.invitations import invite
 from callboard.cli.log import log
-from callboard.cli.parsing import TEXT_COMMANDS, json_requested, parse, text_operation
+from callboard.cli.parsing import PRIVATE_COMMANDS, json_requested, parse, private_operation
 from callboard.cli.presentation import report_error
-from callboard.cli.reading import attachment, history, inbox, read, receipts
+from callboard.cli.reading import (
+    attachment,
+    conversations,
+    history,
+    inbox,
+    read,
+    receipts,
+    search,
+)
 from callboard.cli.security import security
 from callboard.cli.sessions import sessions
 from callboard.errors import CallboardError
@@ -24,7 +32,9 @@ type Command = Callable[[argparse.Namespace, Runtime], int]
 
 COMMANDS: Mapping[str, Command] = {
     "admin": admin,
+    "archive": archive,
     "attachment": attachment,
+    "conversations": conversations,
     "dm": dm,
     "doctor": doctor,
     "federation": federation,
@@ -38,6 +48,8 @@ COMMANDS: Mapping[str, Command] = {
     "prune": prune,
     "read": read,
     "receipts": receipts,
+    "restore": restore,
+    "search": search,
     "security": security,
     "sessions": sessions,
     "who": who,
@@ -79,7 +91,7 @@ def _run(argv: Sequence[str], runtime: Runtime) -> tuple[tuple[str, ...], int | 
     except sqlite3.Error as error:
         return command, CallboardError(f"store error: {error}", code="store_unavailable")
     except CallboardError as error:
-        return command or text_operation(argv) or (), error
+        return command or private_operation(argv) or (), error
 
 
 def command_fields(
@@ -95,7 +107,7 @@ def command_fields(
         "code": failure.code if failure else None,
         "ms": round(seconds * 1000),
     }
-    if command in TEXT_COMMANDS or (not command and failure is not None):
+    if command in PRIVATE_COMMANDS or (not command and failure is not None):
         return {"argv": list(command) or None, **result}
     return {
         "argv": list(argv),

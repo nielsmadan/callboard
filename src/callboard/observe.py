@@ -4,6 +4,7 @@ import json
 import sqlite3
 from collections.abc import Iterable, Sequence
 from contextlib import closing
+from dataclasses import dataclass
 
 from callboard.attachments import attachments_of
 from callboard.conversations import conversation_of
@@ -25,7 +26,7 @@ from callboard.models import (
     StatusBatch,
 )
 from callboard.receipts import delivery_details
-from callboard.store import has_screening_audit, read_transaction, schema_version
+from callboard.store import has_archive, has_screening_audit, read_transaction, schema_version
 
 MAX_BATCH = 200
 MAX_BODY_BYTES = 4_000_000
@@ -59,6 +60,12 @@ _GROUP_FIELDS = """
 _LEGACY_LOCAL_MEMBER = """EXISTS (
     SELECT 1 FROM group_legacy_members WHERE instance_id = i.id AND instr(handle, '/') = 0
 )"""
+
+
+@dataclass(frozen=True)
+class FeedRevision:
+    structure: str
+    archived_ids: frozenset[str]
 
 
 def audit(conn: sqlite3.Connection, limit: int) -> list[AuditEvent]:
@@ -240,28 +247,32 @@ def _recency(summary: ConversationSummary) -> tuple[int, int, str]:
     return (0, -summary.last.seq, summary.conversation.id)
 
 
-def _snapshot(conn: sqlite3.Connection) -> Snapshot:
+def _snapshot(conn: sqlite3.Connection, *, include_archived: bool = True) -> Snapshot:
     scope = _Scope(conn)
     cursor = _cursor(conn, "messages")
     status_cursor = _cursor(conn, "observer_messages") if scope.revisioned else None
     conversations = [
-        conversation_of(row)
-        for row in conn.execute(
-            f"SELECT c.* FROM conversations AS c WHERE {scope.visible_conversation}"
+        found
+        for found in (
+            conversation_of(row)
+            for row in conn.execute(
+                f"SELECT c.* FROM conversations AS c WHERE {scope.visible_conversation}"
+            )
         )
+        if include_archived or not found.archived
     ]
     summaries = _summaries(conn, scope, conversations)
     return Snapshot(cursor, tuple(sorted(summaries, key=_recency)), status_cursor)
 
 
-def snapshot(conn: sqlite3.Connection) -> Snapshot:
+def snapshot(conn: sqlite3.Connection, *, include_archived: bool = True) -> Snapshot:
     with read_transaction(conn):
-        return _snapshot(conn)
+        return _snapshot(conn, include_archived=include_archived)
 
 
-def snapshot_with_fingerprint(conn: sqlite3.Connection) -> tuple[Snapshot, str]:
+def snapshot_with_fingerprint(conn: sqlite3.Connection) -> tuple[Snapshot, FeedRevision]:
     with read_transaction(conn):
-        return _snapshot(conn), _fingerprint(conn)
+        return _snapshot(conn), _revision(conn)
 
 
 def _visible_conversation(
@@ -344,6 +355,18 @@ def _fingerprint(conn: sqlite3.Connection) -> str:
     return digest.hexdigest()
 
 
+def _archived_ids(conn: sqlite3.Connection) -> frozenset[str]:
+    if not has_archive(conn):
+        return frozenset()
+    return frozenset(
+        row[0] for row in conn.execute("SELECT id FROM conversations WHERE archived = 1")
+    )
+
+
+def _revision(conn: sqlite3.Connection) -> FeedRevision:
+    return FeedRevision(_fingerprint(conn), _archived_ids(conn))
+
+
 def fingerprint(conn: sqlite3.Connection) -> str:
     with read_transaction(conn):
         return _fingerprint(conn)
@@ -366,7 +389,9 @@ def _capped(rows: Iterable[sqlite3.Row], limit: int) -> tuple[list[sqlite3.Row],
     return taken, False
 
 
-def batch(conn: sqlite3.Connection, cursor: int) -> tuple[Batch, str]:
+def batch(
+    conn: sqlite3.Connection, cursor: int, *, known_archived: frozenset[str] = frozenset()
+) -> tuple[Batch, FeedRevision]:
     with read_transaction(conn):
         scope = _Scope(conn)
         with closing(
@@ -379,18 +404,23 @@ def batch(conn: sqlite3.Connection, cursor: int) -> tuple[Batch, str]:
             selected, full = _capped(rows, MAX_BATCH)
         items = _sequenced(conn, scope, selected)
         last = items[-1].seq if items else cursor
+        revision = _revision(conn)
+        changed = revision.archived_ids ^ known_archived
+        ids = {item.message.conversation_id for item in items} | changed
         touched = [
             conversation_of(row)
             for row in conn.execute(
-                "SELECT * FROM conversations WHERE id IN (SELECT value FROM json_each(?))",
-                (json.dumps(sorted({item.message.conversation_id for item in items})),),
+                "SELECT c.* FROM conversations AS c"
+                f" WHERE c.id IN (SELECT value FROM json_each(?)) AND {scope.visible_conversation}",
+                (json.dumps(sorted(ids)),),
             )
         ]
         summaries = _summaries(conn, scope, touched, last)
         files = attachments_of(conn, [item.message.id for item in items])
-        found = _fingerprint(conn)
         scanned = last if full else _cursor(conn, "messages")
-    return Batch(last, items, files, tuple(sorted(summaries, key=_recency)), full, scanned), found
+    return Batch(
+        last, items, files, tuple(sorted(summaries, key=_recency)), full, scanned
+    ), revision
 
 
 def _updates(

@@ -23,13 +23,23 @@ extension ConversationKind {
     }
 }
 
+public enum ConversationTab: Hashable, CaseIterable, Sendable {
+    case chats
+    case archive
+
+    func includes(_ conversation: ConversationSummary) -> Bool {
+        conversation.kind.isChat && conversation.isArchived == (self == .archive)
+    }
+}
+
 public enum ListArrangement {
     public static func sections(
         _ conversations: [ConversationSummary],
         newCounts: [String: Int],
-        mode: ListMode
+        mode: ListMode,
+        tab: ConversationTab
     ) -> [RowSection] {
-        let rows = conversations.filter(\.kind.isChat).map { row(for: $0, newCount: newCounts[$0.id] ?? 0) }
+        let rows = conversations.filter(tab.includes).map { row(for: $0, newCount: newCounts[$0.id] ?? 0) }
         switch mode {
         case .grouped:
             let groups = rows.filter { $0.kind == .group }.sorted(by: byTitle)

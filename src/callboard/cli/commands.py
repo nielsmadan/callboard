@@ -7,10 +7,12 @@ from datetime import datetime, timedelta
 from callboard.bellhop_client import Caller
 from callboard.cli.context import active_caller, bellhop, settings
 from callboard.cli.presentation import diagnostic, emit
+from callboard.conversations import set_archived
 from callboard.errors import CallboardError
 from callboard.identity import (
     identity_source,
     live_routes,
+    require_human,
     route_of,
     session_routes,
     validate_handle,
@@ -20,6 +22,7 @@ from callboard.identity import (
 from callboard.jsonout import ok_payload
 from callboard.models import BellhopSession, Participant, ParticipantKind, Runtime
 from callboard.paths import store_path
+from callboard.refs import parse_conversation_id
 from callboard.store import (
     PeerSnapshot,
     PruneCandidate,
@@ -250,3 +253,24 @@ def prune(args: argparse.Namespace, runtime: Runtime) -> int:
     ]
     emit(ok_payload(fields), lines, json_mode=args.json)
     return 0
+
+
+def _set_archived(args: argparse.Namespace, runtime: Runtime, *, archived: bool) -> int:
+    verb = "archive" if archived else "restore"
+    if not args.as_handle:
+        raise CallboardError(f"{verb} needs --as HUMAN", code="usage")
+    conversation_id = parse_conversation_id(args.conversation_id)
+    with closing(open_store(store_path(runtime.env))) as conn:
+        require_human(conn, args.as_handle, verb)
+        set_archived(conn, conversation_id, archived=archived)
+    payload = ok_payload({"conversation_id": conversation_id, "archived": archived})
+    emit(payload, [f"{verb}d {conversation_id}"], json_mode=args.json)
+    return 0
+
+
+def archive(args: argparse.Namespace, runtime: Runtime) -> int:
+    return _set_archived(args, runtime, archived=True)
+
+
+def restore(args: argparse.Namespace, runtime: Runtime) -> int:
+    return _set_archived(args, runtime, archived=False)

@@ -2,6 +2,29 @@ import AppKit
 import CallboardKit
 import SwiftUI
 
+extension ConversationTab {
+    var title: String {
+        switch self {
+        case .chats: "Chats"
+        case .archive: "Archive"
+        }
+    }
+
+    var emptyTitle: String {
+        switch self {
+        case .chats: "No active chats"
+        case .archive: "No archived chats"
+        }
+    }
+
+    var symbol: String {
+        switch self {
+        case .chats: "bubble.left.and.bubble.right"
+        case .archive: "archivebox"
+        }
+    }
+}
+
 struct ChatsView: View {
     @Environment(AppModel.self) private var model
     @Environment(\.controlActiveState) private var controlActiveState
@@ -35,7 +58,7 @@ struct ChatsView: View {
         FeedStatusView(
             state: model.feedState,
             store: model.chats?.store,
-            isEmpty: model.chats?.chatConversations.isEmpty ?? true,
+            isEmpty: model.chats?.allChats.isEmpty ?? true,
             executablePath: model.executablePath,
             showsInstallHint: model.showsInstallHint
         ) {
@@ -72,12 +95,21 @@ struct ChatsView: View {
     }
 
     private func split(_ chats: ChatStore) -> some View {
-        NavigationSplitView {
+        let sections = chats.sections(mode: listMode)
+        return NavigationSplitView {
             ConversationListView(
-                sections: chats.sections(mode: listMode),
+                sections: sections,
                 mode: listMode,
                 selection: Binding(get: { chats.selectedId }, set: { select($0, in: chats) })
             )
+            .overlay {
+                if sections.isEmpty {
+                    ContentUnavailableView(chats.tab.emptyTitle, systemImage: chats.tab.symbol)
+                }
+            }
+            .safeAreaInset(edge: .top, spacing: 0) {
+                tabPicker(chats)
+            }
             .navigationSplitViewColumnWidth(min: 220, ideal: 280, max: 420)
         } detail: {
             if let selectedId = chats.selectedId,
@@ -93,6 +125,25 @@ struct ChatsView: View {
                 ContentUnavailableView("Select a conversation", systemImage: "bubble.left.and.bubble.right")
             }
         }
+    }
+
+    private func tabPicker(_ chats: ChatStore) -> some View {
+        Picker("Conversations", selection: Binding(get: { chats.tab }, set: { show($0, in: chats) })) {
+            ForEach(ConversationTab.allCases, id: \.self) { tab in
+                Text(tab.title).tag(tab)
+            }
+        }
+        .pickerStyle(.segmented)
+        .labelsHidden()
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+    }
+
+    private func show(_ tab: ConversationTab, in chats: ChatStore) {
+        guard tab != chats.tab else { return }
+        selecting?.cancel()
+        selecting = nil
+        chats.show(tab)
     }
 
     private func select(_ conversationId: String?, in chats: ChatStore) {

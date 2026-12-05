@@ -572,7 +572,7 @@ def test_audit_survives_group_deletion_and_limits_to_most_recent_events(
     assert cb("admin", "audit", "--limit", "501").code == 2
 
 
-@pytest.mark.parametrize("version", [1, 2, 3, 4])
+@pytest.mark.parametrize("version", [1, 2, 3, 4, 5])
 def test_admin_reads_legacy_rows_without_migration_and_next_send_migrates(
     cb: Callboard,
     version: int,
@@ -598,16 +598,20 @@ def test_admin_reads_legacy_rows_without_migration_and_next_send_migrates(
     before = (path.read_bytes(), path.stat().st_mtime_ns)
     assert audit(cb) == []
     [summary] = cb("admin", "conversations", "--json").json()["conversations"]
-    assert summary["last"]["preview"] == "legacy body"
+    assert (summary["last"]["preview"], summary["archived"]) == ("legacy body", False)
+    everything = cb("admin", "conversations", "--include-archived", "--json").json()
+    assert everything["conversations"] == [summary]
     [message] = cb("admin", "history", "dm:enki:nanna", "--json").json()["messages"]
     assert (message["body"], message.get("flagged", False)) == ("legacy body", False)
     observer = open_readonly(path)
     assert observer is not None
     with closing(observer):
-        changes, _ = batch(observer, 0)
+        changes, revision = batch(observer, 0, known_archived=frozenset({"dm:enki:nanna"}))
         assert [(item.message.body, item.message.flagged) for item in changes.messages] == [
             ("legacy body", False)
         ]
+        assert revision.archived_ids == frozenset()
+        assert [item.conversation.archived for item in changes.touched] == [False]
         assert schema_version(observer) == version
     assert (path.read_bytes(), path.stat().st_mtime_ns) == before
 

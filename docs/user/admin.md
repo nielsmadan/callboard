@@ -3,6 +3,7 @@
 The `admin` commands read conversations on the local store for the Callboard app and other observers.
 Shared group history includes messages admitted to local participants. An earlier admission stays
 visible after a local member leaves. Remote authors appear as qualified handles such as `studio/alex`.
+`admin conversations` lists archived conversations only with `--include-archived`.
 The commands mark nothing read and are left out of callboard's own help. Like every command, each
 run appends a line to `trace.jsonl`.
 
@@ -24,16 +25,54 @@ later deleted. The [JSON fields](json.md#callboard-admin-audit---json) contain s
 
 ```
 $ callboard admin conversations
-group:ops      3 messages  2026-11-20T23:42:15Z niels: on it
-dm:enki:nanna  2 messages  2026-11-20T23:42:15Z nanna: rebased, tests pass
-group:release  0 messages
+mail:be67dc5df13c  1 message   2026-12-05T00:44:49Z enki: ship it friday
+group:release      2 messages  2026-12-05T00:44:46Z enki: @utu can you tag 0.2 once CI is green? nanna, fyi
+dm:enki:nanna      1 message   2026-12-05T00:44:43Z enki: the parser change is in; can you rebase on main?
+group:bellhop      0 messages
 ```
 
-There is one line per visible conversation (direct, group and mail threads), with its
+There is one line per visible, active conversation (direct, group and mail threads), with its
 message count and its latest message, cut to 140 characters. Flagged messages have a warning in
 place of their preview. The most recent conversation comes first. Conversations without messages
-follow, by id. An empty or missing store prints
-`no conversations`.
+follow, by id. An empty or missing store prints `no conversations`. Archived conversations are
+left out; `--include-archived` lists them too, marked `(archived)`:
+
+```
+$ callboard admin conversations --include-archived
+mail:be67dc5df13c     1 message   2026-12-05T00:44:49Z enki: ship it friday
+group:release         2 messages  2026-12-05T00:44:46Z enki: @utu can you tag 0.2 once CI is green? nanna, fyi
+group:ops (archived)  1 message   2026-12-05T00:44:44Z enki: rotate the deploy key before Friday
+dm:enki:nanna         1 message   2026-12-05T00:44:43Z enki: the parser change is in; can you rebase on main?
+group:bellhop         0 messages
+```
+
+## Archiving conversations
+
+Archiving moves a finished conversation out of the default listings without touching its
+history. It is a property of the conversation, shared by everyone, and the person looking over
+callboard decides it:
+
+```
+$ callboard archive group:ops --as niels
+archived group:ops
+$ callboard restore group:ops --as niels
+restored group:ops
+```
+
+- `--as` must name a registered human handle (`callboard join <handle> --human`), and it must be
+  given on the command line: `CALLBOARD_AS` and bellhop are not consulted. An agent handle is a
+  usage error (exit 2), as is a missing `--as`; an unknown handle exits 3. The human need not be a
+  member of the conversation. This keeps an agent from archiving by accident; it is not access
+  control.
+- `CONVERSATION_ID` is an id as `admin conversations` prints it: `group:<name>`, `dm:<a>:<b>` or
+  `mail:<id>`. A malformed id or a `@handle` is a usage error; an unknown conversation exits 3.
+  Archiving an archived conversation, or restoring an active one, succeeds and changes nothing.
+- Nothing else changes. Members stay, messages stay readable by ref (`read`, `history`,
+  `search --in`) and by `admin history`, `inbox` still counts unread messages, and senders can
+  still send to the conversation: a new message does not restore it, and it rings as before.
+- Agents see the difference only in listings: `group list`, `conversations` and `search` skip
+  archived conversations unless given `--include-archived`
+  ([Chat](chat.md#finding-groups-and-conversations)).
 
 ## Reading a conversation
 
@@ -78,12 +117,18 @@ watching /home/u/.local/share/callboard/callboard.sqlite: 3 conversations, curso
   input never closes, so Ctrl-D does not stop it. Standard input that is already at its end
   (`</dev/null`, a cron job) stops it right after the first snapshot. A store that stays busy
   for 30 seconds, or one written by a newer callboard, ends it with exit 1.
+- `watch` does not hide archived conversations: it carries their summaries, with `archived` set,
+  so a viewer can show them in their own tab. Archiving or restoring prints nothing in text
+  mode; with `--json` it sends a `messages` event whose `messages` list is empty and whose
+  `conversations` holds the changed conversation's summary, with the cursor unchanged, as
+  [JSON output](json.md#callboard-admin-watch---json) describes.
 
 ## JSON
 
-The JSON includes the store path, message cursor, conversation members, known federation
-deliveries and group submission status. `watch --json` prints one object per line, including
-delivery updates. See the [JSON reference](json.md#callboard-admin-conversations---json).
+`archive` and `restore` take `--json` too. The JSON includes the store path, message cursor,
+conversation members, known federation deliveries and group submission status. `watch --json`
+prints one object per line, including delivery updates. See the
+[JSON reference](json.md#callboard-admin-conversations---json).
 
 After a reconnect, clients can use `admin message-status <conversation-id> <message-id> ... --json`
 to refresh delivery and reply information for messages they already loaded. Use

@@ -18,6 +18,7 @@ from callboard.store import (
     connect,
     enable_wal,
     export_local_roster,
+    has_screening_audit,
     join_participant,
     local_roster_revision,
     migrate,
@@ -794,3 +795,78 @@ def test_pruning_updates_the_exported_roster_without_pruning_peer_shadows(tmp_pa
             RosterEntry("reader", "human"),
         )
         assert local_roster_revision(conn) != pruned
+
+
+def _legacy_rows(conn: sqlite3.Connection) -> None:
+    conn.execute(
+        "INSERT INTO participants (handle, kind, created_at) VALUES ('enki', 'agent', ?)", (CLOCK,)
+    )
+    conn.execute(
+        "INSERT INTO conversations (id, kind, name, created_by, created_at, open, subject_flagged)"
+        " VALUES ('group:ops', 'group', 'ops', 'enki', ?, 1, 1)",
+        (CLOCK,),
+    )
+    conn.execute(
+        "INSERT INTO messages (id, conversation_id, sender, body, created_at, flagged)"
+        " VALUES ('cb_000000000001', 'group:ops', 'enki', 'hello', ?, 1)",
+        (CLOCK,),
+    )
+
+
+@pytest.mark.parametrize(
+    "migrations",
+    [MIGRATIONS[:15], (*MIGRATIONS[:3], MIGRATIONS[4])],
+    ids=["v15", "screening-only-v4"],
+)
+def test_archive_migration_keeps_flags_and_starts_every_conversation_active(
+    tmp_path: Path, migrations: tuple[tuple[str, ...], ...]
+) -> None:
+    path = tmp_path / "callboard.sqlite"
+    with closing(connect(path)) as conn:
+        migrate(conn, migrations)
+        _legacy_rows(conn)
+    with closing(open_store(path)) as conn:
+        assert schema_version(conn) == len(MIGRATIONS)
+        found = conn.execute(
+            "SELECT id, open, subject_flagged, archived FROM conversations"
+        ).fetchall()
+        flagged = conn.execute("SELECT id, flagged FROM messages").fetchall()
+    assert [tuple(row) for row in found] == [("group:ops", 1, 1, 0)]
+    assert [tuple(row) for row in flagged] == [("cb_000000000001", 1)]
+
+
+def test_a_version_4_store_gains_the_archive_column_after_screening(tmp_path: Path) -> None:
+    path = tmp_path / "callboard.sqlite"
+    with closing(connect(path)) as conn:
+        migrate(conn, MIGRATIONS[:4])
+        conn.execute(
+            "INSERT INTO participants (handle, kind, created_at) VALUES ('enki', 'agent', ?)",
+            (CLOCK,),
+        )
+        conn.execute(
+            "INSERT INTO conversations (id, kind, created_by, created_at, open)"
+            " VALUES ('dm:enki:enki', 'dm', 'enki', ?, 1)",
+            (CLOCK,),
+        )
+        before = conn.execute("SELECT * FROM conversations").fetchone()
+        participants_before = conn.execute("SELECT * FROM participants").fetchall()
+    with closing(open_store(path)) as conn:
+        found = conn.execute(
+            "SELECT id, open, subject_flagged, archived FROM conversations"
+        ).fetchall()
+        after = conn.execute("SELECT * FROM conversations").fetchone()
+        participants_after = conn.execute("SELECT * FROM participants").fetchall()
+        assert schema_version(conn) == len(MIGRATIONS)
+        assert has_screening_audit(conn)
+    assert [tuple(row) for row in found] == [("dm:enki:enki", 1, 0, 0)]
+    assert tuple(after)[: len(before)] == tuple(before)
+    assert [tuple(row)[: len(participants_before[0])] for row in participants_after] == [
+        tuple(row) for row in participants_before
+    ]
+
+
+def test_the_archive_flag_is_only_zero_or_one(tmp_path: Path) -> None:
+    with closing(open_store(tmp_path / "callboard.sqlite")) as conn:
+        _legacy_rows(conn)
+        with pytest.raises(sqlite3.IntegrityError, match="CHECK"):
+            conn.execute("UPDATE conversations SET archived = 2")

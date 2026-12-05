@@ -35,6 +35,11 @@ public struct ConversationSummary: Decodable, Sendable, Equatable, Identifiable 
     public let messages: Int
     public let firstSeq: Int64?
     public let last: LastMessage?
+    private let archived: Bool?
+
+    public var isArchived: Bool {
+        archived ?? false
+    }
 }
 
 public struct AttachmentInfo: Decodable, Sendable, Equatable, Identifiable {

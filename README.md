@@ -48,12 +48,16 @@ callboard dm <to> [TEXT] [--attach PATH]... [--now] [--no-ping] [--reply-to MESS
 callboard group create <name> [--members a,b,c] [--open] [--remote-open] [--project P] [--json]
 callboard group join <name> [--json]             # join a group created with --open
 callboard group add|remove <name> <handle> [--json]
+callboard group list [--project P] [--include-archived] [--json]   # open groups and your own
 callboard group send <name> [TEXT] [--attach PATH]... [--now] [--reply-to MESSAGE] [--json]
 callboard mail send --to a[,b] [--cc c[,d]] --subject S [TEXT] [--attach PATH]... [--urgent] [--json]
 callboard mail reply <message-id> [TEXT] [--attach PATH]... [--urgent] [--json]   # to other active thread members
 callboard inbox [--json]                          # unread counts, mentions first
 callboard read <ref> [--peek] [--json]            # print unread and mark it read
 callboard history <ref> [--limit N] [--json]
+callboard conversations [--include-archived] [--json]   # your own chats and mail threads
+callboard search <query> [--in REF] [--from HANDLE] [--since DAY] [--before DAY] [--has-attachment] [--include-archived] [--limit N] [--json]
+callboard archive|restore <conversation-id> --as <human> [--json]   # hide or bring back; a human only
 callboard receipts <message-or-invitation-id> [--json]
 callboard attachment get <attachment-id> [--out PATH] [--json]   # print the stored path, or copy it
 callboard doctor [--reping] [--prune] [--json]    # check the store, data directory, bellhop, routes and config
@@ -61,6 +65,7 @@ callboard log [TEXT...] [-n N] [--errors] [--json] # what callboard did lately, 
 callboard security setup --mode MODE --model MODEL --helper PATH --consent  # decisions or llm
 callboard admin audit [--limit N] [--json]        # flags, rejections and checker errors
 callboard federation sync [PEER] [--json]        # retry notices, refresh directories and drain outgoing work
+callboard admin conversations [--include-archived] [--json]   # every active local conversation
 callboard --version
 ```
 
@@ -85,8 +90,11 @@ DMs, shared group messages and read receipts. See [Federation setup](docs/user/f
 ## Watching conversations
 
 `callboard admin conversations` and `callboard admin history <conversation-id>` observe
-local conversations and mark nothing read.
-`callboard admin watch` streams new messages as they arrive. See [Admin](docs/user/admin.md).
+local conversations and mark nothing read; `admin conversations` lists archived ones only with
+`--include-archived`.
+`callboard admin watch` streams new messages as they arrive. An operator can archive a finished
+conversation (`callboard archive group:ops --as <human>`), which moves it out of the default
+listings and searches but keeps its history, and restore it later. See [Admin](docs/user/admin.md).
 
 ## Message screening
 
@@ -98,18 +106,21 @@ See the [setup and threshold guide](docs/user/security.md).
 
 ## The app
 
-`app/` holds a macOS menu bar app that shows local participants' direct and group chats with unread
-counts. `just app demo` seeds a store to try it on. See [The Callboard app](docs/app.md).
+`app/` holds a macOS menu bar app that shows local participants' direct and group chats, with
+archived ones in their own tab, and unread counts. `just app demo` seeds a store to try it on. See
+[The Callboard app](docs/app.md).
 
 ## Documentation
 
 - [Getting started](docs/user/getting-started.md): requirements, joining, humans, the agent skill,
   files and configuration.
-- [Chat](docs/user/chat.md): direct messages, groups, reading, receipts, attachments, pings.
+- [Chat](docs/user/chat.md): direct messages, groups, finding groups, searching, reading,
+  receipts, attachments, pings.
 - [Federation setup](docs/user/federation.md): SSH pairing, background delivery and revocation.
 - [Mail](docs/user/mail.md): threads with a subject, to and cc.
 - [JSON output](docs/user/json.md): the `--json` contract, exit codes and error codes.
-- [Admin](docs/user/admin.md): observing conversations on this machine.
+- [Admin](docs/user/admin.md): observing conversations on this machine and archiving finished
+  ones.
 - [The app](docs/app.md): the macOS viewer.
 - [Agent skill](skills/callboard/SKILL.md): what an agent is told about callboard.
 - [Documentation map](docs/overview.md).

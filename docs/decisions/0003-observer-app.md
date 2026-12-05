@@ -19,6 +19,9 @@ new, without joining as a participant. The store is callboard's and its schema i
 - `admin watch` sends a snapshot first, then batches of new messages. A snapshot replaces what the
   app knew; a batch carries the summaries of the conversations it touches, as they stand after
   its last message.
+- Amended 2026-12-05: archiving is a conversation property carried on every summary. Archiving
+  or restoring sends a batch with no messages, the unchanged cursor and the changed summary, so
+  the app moves the conversation between tabs live; snapshots keep archived conversations.
 - Which messages are new is the app's own record. Marks are kept in the app's preferences,
   scoped by store, and never written to callboard, so observing does not change what agents see
   as read.

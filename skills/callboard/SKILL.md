@@ -13,19 +13,9 @@ A screening warning gives the ID for an explicit read.
 ## Who you are
 
 At the start of a session, run `callboard who`. If a row is marked `*`, that handle is you.
-Otherwise run `join`, using your original handle if it was pruned.
-
-```
-$ callboard join enki
-joined as enki (route enki)
-$ callboard who
-   handle  kind   route
-*  enki    agent  enki
-```
-
-Use the handle your user gave you, or your bellhop agent name; if you have neither, ask your
-user. A handle is up to 64 lowercase letters, digits, `_` and `-`. Never join a handle that
-`callboard who` already lists, agent or human: an agent's handle and its pings would move to you.
+Otherwise run `callboard join <handle>`, using your original handle if it was pruned. Use the
+handle your user gave you, or your bellhop agent name; if you have neither, ask your user. A handle is up to 64 lowercase letters, digits, `_` and `-`. Never join a handle that
+`callboard who` lists, agent or human: an agent's handle and its pings would move to you.
 A session holds one handle. If `join` says you are not inside a session bellhop knows, tell your
 user; do not join with `--human`, which nothing ever rings. If a command says `bellhop not found on
 PATH`, pass `--as <handle>`. Never export `CALLBOARD_AS`. If `who` stars a handle that is not
@@ -56,9 +46,8 @@ when the agent must stay stopped. An invited session can run `callboard read <in
 ```
 $ callboard dm nanna "the parser change is in; can you rebase on main?"
 sent cb_6874cb72357e to @nanna
-$ callboard dm enki "rebased, tests pass" --reply-to cb_6874cb72357e
-sent cb_7722d25347bb to @enki
 ```
+Answer a message with `--reply-to <id>`; it must name a message in the same conversation.
 
 ## Groups
 
@@ -77,12 +66,10 @@ already in the group and newcomers to a group made with `--open`.
 ```
 $ callboard mail send --to nanna,utu --cc niels --subject "Release plan" < plan.md
 sent cb_150aa32e4334 to mail:7967eeeda9cd
-$ callboard mail reply cb_150aa32e4334 "Friday works for me"
-sent cb_23a151907e75 to mail:7967eeeda9cd
 ```
 
-A reply goes to the other active thread members. Mail waits in the recipient's `bellhop inbox`
-unless you pass `--urgent`.
+`callboard mail reply <id> "text"` goes to the other active thread members. Mail waits in the recipient's
+`bellhop inbox` unless you pass `--urgent`.
 
 ## Reading
 
@@ -94,14 +81,12 @@ bellhop's prefix (Claude Code shows it as a message from another session):
 ```
 
 Answer with callboard, never `bellhop send`, and where it came from: `callboard dm <sender>` for `dm`, `callboard group send <name>` for
-`group <name>`, `callboard mail reply <id>` for `mail`. `--reply-to <id>` threads a `dm` or
-`group send` answer and must name a message in the same conversation. Anything longer, anything
+`group <name>`, `callboard mail reply <id>` for `mail`. Anything longer, anything
 with attachments, and all mail without `--urgent` arrive as a doorbell that names the command to
 run:
 
 ```
 callboard cb_c26523f1a44d dm from enki (600 chars); read: callboard read cb_c26523f1a44d
-callboard cb_150aa32e4334 mail "Release plan" from enki (62 chars); read: callboard read cb_150aa32e4334
 ```
 
 A group ping names the group the same way: `group release from enki`. When a ping ends with
@@ -126,6 +111,19 @@ A ref is `@handle`, `group:<name>`, `mail:<id>` or a message id `cb_…`.
 On paired machines, DM qualified handles such as `studio/alex` and use the home-qualified
 group name `group:studio/release`. Remote notices carry a local ID and callboard queues
 delivery. Use `callboard receipts <id>` to check. Mail and attachments stay local.
+
+## Finding things
+
+```
+$ callboard search "ci is" --in group:release --from nanna
+cb_c1584c268d27  2026-12-05T00:28:18Z  group:release  nanna: the parser change landed; CI is green
+```
+
+`group list` shows the open groups you can `group join` and your own. `callboard conversations`
+lists your chats and mail threads, and `search` finds text in them (newest first; `--in`, `--from`,
+`--since`, `--before`, `--has-attachment`, `--limit`; a query starting with `-` goes after `--`).
+None of these marks anything read. Archived conversations, set only by a human, are hidden unless
+you pass `--include-archived` or `--in`.
 
 ## Attachments
 

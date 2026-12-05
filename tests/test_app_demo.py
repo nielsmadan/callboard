@@ -59,7 +59,9 @@ def admin_reply(target: Path, *args: str) -> dict[str, Any]:
 
 
 def admin_conversations(target: Path) -> list[dict[str, object]]:
-    conversations: list[dict[str, object]] = admin_reply(target, "conversations")["conversations"]
+    conversations: list[dict[str, object]] = admin_reply(
+        target, "conversations", "--include-archived"
+    )["conversations"]
     return conversations
 
 
@@ -82,6 +84,8 @@ def test_full_demo_seeds_local_and_federated_conversations(tmp_path: Path) -> No
     kinds = sorted(str(conversation["id"]).split(":")[0] for conversation in conversations)
     assert kinds == ["dm"] * 5 + ["group"] * 4
     assert sum(int(str(conversation["messages"])) for conversation in conversations) == 70
+    archived = [str(c["id"]) for c in conversations if c["archived"]]
+    assert archived == ["group:design"]
     assert f"callboard path: {shlex.quote(sys.executable)} -m callboard" in done.stdout
     dm = admin_reply(target, "history", "dm:enki:studio/alex")["messages"]
     assert [message["sender"] for message in dm] == ["studio/alex", "enki", "enki", "enki"]
@@ -101,6 +105,12 @@ def test_full_demo_seeds_local_and_federated_conversations(tmp_path: Path) -> No
         }
     ]
     assert pending["submission"]["state"] == "queued"
+
+
+def test_small_demo_archives_nothing(tmp_path: Path) -> None:
+    target = tmp_path / "demo"
+    assert run_demo(target, "--small").returncode == 0
+    assert [c["id"] for c in admin_conversations(target) if c["archived"]] == []
 
 
 def test_demo_wipes_a_previous_demo_store(tmp_path: Path) -> None:

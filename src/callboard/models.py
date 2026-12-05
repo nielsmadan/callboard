@@ -95,6 +95,14 @@ class Conversation:
     created_by: str
     created_at: str
     subject_flagged: bool = False
+    archived: bool = False
+
+
+@dataclass(frozen=True)
+class ListedGroup:
+    conversation: Conversation
+    open: bool
+    joined: bool
 
 
 @dataclass(frozen=True)
@@ -191,6 +199,24 @@ class Sequenced:
     seq: int
     message: Message
     status: MessageStatus = MessageStatus()
+
+
+@dataclass(frozen=True)
+class SearchQuery:
+    text: str
+    conversation_id: str | None
+    sender: str | None
+    since: str | None
+    before: str | None
+    has_attachment: bool
+    include_archived: bool
+    limit: int
+
+
+@dataclass(frozen=True)
+class SearchHit:
+    message: Sequenced
+    conversation: Conversation
 
 
 @dataclass(frozen=True)

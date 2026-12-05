@@ -7,6 +7,8 @@ MESSAGE_ID = re.compile(r"cb_[0-9a-f]{12}")
 INVITATION_ID = re.compile(r"ci_[0-9a-f]{12}")
 NAME_LIMIT = 64
 NAME = re.compile(rf"[a-z0-9][a-z0-9_-]{{0,{NAME_LIMIT - 1}}}")
+TARGET = rf"{NAME.pattern}(?:/{NAME.pattern})?"
+CONVERSATION_ID = re.compile(rf"group:{TARGET}|mail:{NAME.pattern}|dm:{TARGET}:{TARGET}")
 
 
 @dataclass(frozen=True)
@@ -36,6 +38,16 @@ def is_target_name(text: str) -> bool:
 def dm_id(one: str, other: str) -> str:
     first, second = sorted((one, other))
     return f"dm:{first}:{second}"
+
+
+def parse_conversation_id(text: str) -> str:
+    if CONVERSATION_ID.fullmatch(text) is None:
+        raise CallboardError(
+            f"unknown conversation id '{text}'; use group:<name>, dm:<a>:<b> or mail:<id>"
+            " as callboard admin conversations lists them",
+            code="usage",
+        )
+    return text
 
 
 def ref_of(conversation_id: str, caller: str) -> str:

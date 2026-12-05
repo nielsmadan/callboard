@@ -43,6 +43,7 @@ GROUPS = {
     "release": ("niels", "nanna", "ishtar", "utu"),
     "design": ("enki", "ishtar", "marduk"),
 }
+ARCHIVED = "group:design"
 DMS = (("enki", "niels"), ("enki", "nanna"), ("ishtar", "niels"), ("utu", "marduk"))
 LINES = (
     "the parser change is in; can you rebase on main?",
@@ -212,6 +213,7 @@ def seed(cb: Callboard, target: Path, small: bool, rng: random.Random) -> None:
         cb.send(Post(first.sender, first.args, "release notes attached"), "--attach", str(notes))
         cb.send(Post(first.sender, first.args, MARKDOWN))
         cb.send(Post(first.sender, first.args, "that fixed it"), "--reply-to", first_id)
+        cb.run("archive", ARCHIVED, sender=PEOPLE[0])
         seed_federation(cb, target, utc_now())
 
 

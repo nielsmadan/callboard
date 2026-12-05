@@ -9,6 +9,7 @@
     "name": null,
     "subject": null,
     "project": null,
+    "archived": false,
     "created_by": "studio/alex",
     "created_at": "2026-11-14T09:00:00Z",
     "members": [

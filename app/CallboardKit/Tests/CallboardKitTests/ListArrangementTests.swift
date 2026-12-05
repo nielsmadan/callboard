@@ -14,7 +14,7 @@ struct ListArrangementTests {
     ].map(Make.summary)
 
     @Test func groupedListsGroupsThenDirectMessagesAlphabetically() {
-        let sections = ListArrangement.sections(conversations, newCounts: ["group:ops": 2], mode: .grouped)
+        let sections = ListArrangement.sections(conversations, newCounts: ["group:ops": 2], mode: .grouped, tab: .chats)
         #expect(sections.map(\.title) == ["Groups", "Direct messages"])
         #expect(sections[0].rows.map(\.title) == ["#Alpha", "#build", "#ops"])
         #expect(sections[1].rows.map(\.title) == ["enki ↔ nanna", "nanna ↔ niels"])
@@ -22,12 +22,17 @@ struct ListArrangementTests {
     }
 
     @Test func groupedOmitsEmptySections() {
-        let sections = ListArrangement.sections(Array(conversations.prefix(1)), newCounts: [:], mode: .grouped)
+        let sections = ListArrangement.sections(
+            Array(conversations.prefix(1)),
+            newCounts: [:],
+            mode: .grouped,
+            tab: .chats
+        )
         #expect(sections.map(\.id) == ["groups"])
     }
 
     @Test func recentOrdersByLatestMessageWithSilentConversationsLast() {
-        let sections = ListArrangement.sections(conversations, newCounts: [:], mode: .recent)
+        let sections = ListArrangement.sections(conversations, newCounts: [:], mode: .recent, tab: .chats)
         #expect(sections.count == 1)
         #expect(sections[0].title == nil)
         #expect(sections[0].rows.map(\.id) == [
@@ -46,9 +51,30 @@ struct ListArrangementTests {
     @Test func everyModeListsOnlyTheChats() {
         let chats: Set = ["group:ops", "dm:nanna:niels", "group:Alpha", "dm:enki:nanna", "group:build"]
         for mode in ListMode.allCases {
-            let ids = ListArrangement.sections(conversations, newCounts: [:], mode: mode).flatMap(\.rows).map(\.id)
+            let ids = ListArrangement.sections(conversations, newCounts: [:], mode: mode, tab: .chats).flatMap(\.rows)
+                .map(\.id)
             #expect(Set(ids) == chats)
             #expect(ids.count == chats.count)
+        }
+    }
+
+    @Test func eachTabListsItsOwnChatsInEveryMode() {
+        let mixed = [
+            Make.conversation("group:ops", name: "ops", seqs: [1, 4]),
+            Make.conversation("group:old", name: "old", seqs: [2], archived: true),
+            Make.conversation("dm:enki:nanna", members: ["enki", "nanna"], seqs: [3], archived: true),
+            Make.conversation("mail:7", seqs: [6], archived: true)
+        ].map(Make.summary)
+        let counts = ["group:old": 1, "dm:enki:nanna": 2]
+        let grouped = ListArrangement.sections(mixed, newCounts: counts, mode: .grouped, tab: .archive)
+        #expect(grouped.map(\.title) == ["Groups", "Direct messages"])
+        #expect(grouped.flatMap(\.rows).map(\.id) == ["group:old", "dm:enki:nanna"])
+        #expect(grouped.flatMap(\.rows).map(\.newCount) == [1, 2])
+        let recent = ListArrangement.sections(mixed, newCounts: counts, mode: .recent, tab: .archive)
+        #expect(recent.flatMap(\.rows).map(\.id) == ["dm:enki:nanna", "group:old"])
+        for mode in ListMode.allCases {
+            let active = ListArrangement.sections(mixed, newCounts: counts, mode: mode, tab: .chats)
+            #expect(active.flatMap(\.rows).map(\.id) == ["group:ops"])
         }
     }
 
@@ -62,7 +88,7 @@ struct ListArrangementTests {
         last?["flagged"] = true
         conversation["last"] = last
         for mode in ListMode.allCases {
-            let rows = ListArrangement.sections([Make.summary(conversation)], newCounts: [:], mode: mode)
+            let rows = ListArrangement.sections([Make.summary(conversation)], newCounts: [:], mode: mode, tab: .chats)
                 .flatMap(\.rows)
             #expect(rows.map(\.flagged) == [true])
             #expect(rows.map(\.preview) == [Formatting.screeningWarning])

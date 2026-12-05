@@ -9,6 +9,7 @@
     "name": "ops",
     "subject": null,
     "project": "bellhop",
+    "archived": false,
     "created_by": "enki",
     "created_at": "2026-11-14T09:00:00Z",
     "members": [

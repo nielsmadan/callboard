@@ -1,8 +1,12 @@
+import os
+import sqlite3
+from contextlib import closing
 from pathlib import Path
 
 import pytest
 
 from callboard.mentions import mentioned
+from callboard.paths import store_path
 from helpers import NEXT_WEEK, Callboard, FakeBellhop, rows, seed
 
 pytestmark = pytest.mark.usefixtures("ringing")
@@ -293,3 +297,101 @@ def test_a_session_that_has_not_joined_callboard_cannot_join_a_group(cb: Callboa
         "callboard: --as: no participant 'ghost'; run: callboard join ghost\n",
     )
     assert rows("SELECT handle FROM members") == [("enki",)]
+
+
+def _listed(cb: Callboard, handle: str, *argv: str) -> list[tuple[str, bool, bool]]:
+    result = cb("--as", handle, "group", "list", "--json", *argv)
+    assert result.code == 0, result.err
+    return [(g["id"], g["open"], g["joined"]) for g in result.json()["groups"]]
+
+
+def _set(sql: str, *params: object) -> None:
+    with closing(sqlite3.connect(store_path(os.environ))) as conn, conn:
+        conn.execute(sql, params)
+
+
+def test_an_open_group_is_discoverable_then_joinable(cb: Callboard) -> None:
+    assert cb("--as", "enki", "group", "create", "bellhop", "--open").code == 0
+    assert _listed(cb, "utu") == [("group:bellhop", True, False)]
+    assert cb("--as", "utu", "group", "list") == (
+        0,
+        "group:bellhop  open  not joined  -\n",
+        "",
+    )
+    assert cb("--as", "utu", "group", "join", "bellhop").code == 0
+    assert _listed(cb, "utu") == [("group:bellhop", True, True)]
+
+
+def test_an_outsider_never_sees_a_closed_group_until_added(cb: Callboard, ops: None) -> None:
+    assert _listed(cb, "utu") == []
+    assert cb("--as", "utu", "group", "list") == (0, "no groups\n", "")
+    assert cb("--as", "nanna", "group", "add", "ops", "utu").code == 0
+    assert _listed(cb, "utu") == [("group:ops", False, True)]
+
+
+def test_group_list_shows_no_messages_members_or_previews(
+    cb: Callboard, ringing: FakeBellhop
+) -> None:
+    assert cb("--as", "enki", "group", "create", "bellhop", "--open", "--project", "p").code == 0
+    assert cb("--as", "enki", "group", "send", "bellhop", "secret plan").code == 0
+    snapshot = "SELECT message_id, recipient, read_at, ping_state FROM receipts ORDER BY 1, 2"
+    before, calls = rows(snapshot), len(ringing.calls())
+    result = cb("--as", "utu", "group", "list", "--json")
+    assert result.json()["groups"] == [
+        {
+            "id": "group:bellhop",
+            "ref": "group:bellhop",
+            "kind": "group",
+            "name": "bellhop",
+            "subject": None,
+            "project": "p",
+            "archived": False,
+            "open": True,
+            "joined": False,
+        }
+    ]
+    assert "secret plan" not in result.out
+    assert (rows(snapshot), len(ringing.calls())) == (before, calls)
+
+
+def test_group_list_filters_by_project_and_archive_state_in_name_order(cb: Callboard) -> None:
+    for name, project in (("zeta", "a"), ("alpha", "b"), ("mid", "a")):
+        assert cb("--as", "enki", "group", "create", name, "--open", "--project", project).code == 0
+    assert [g[0] for g in _listed(cb, "enki")] == ["group:alpha", "group:mid", "group:zeta"]
+    assert [g[0] for g in _listed(cb, "enki", "--project", "a")] == ["group:mid", "group:zeta"]
+    assert _listed(cb, "enki", "--project", "none") == []
+    assert cb("--as", "niels", "archive", "group:mid").code == 0
+    assert [g[0] for g in _listed(cb, "enki")] == ["group:alpha", "group:zeta"]
+    assert [g[0] for g in _listed(cb, "enki", "--include-archived")] == [
+        "group:alpha",
+        "group:mid",
+        "group:zeta",
+    ]
+    text = cb("--as", "enki", "group", "list", "--include-archived", "--project", "a")
+    assert text.out == (
+        "group:mid (archived)  open  joined  a\ngroup:zeta            open  joined  a\n"
+    )
+
+
+def test_a_removed_member_stops_seeing_a_closed_group_even_when_archived(
+    cb: Callboard, ops: None
+) -> None:
+    assert cb("--as", "nanna", "group", "remove", "ops", "niels").code == 0
+    assert cb("--as", "niels", "archive", "group:ops").code == 0
+    assert _listed(cb, "niels", "--include-archived") == []
+    assert _listed(cb, "nanna", "--include-archived") == [("group:ops", False, True)]
+
+
+def test_an_archived_open_group_shows_to_a_non_member_only_when_asked(cb: Callboard) -> None:
+    assert cb("--as", "enki", "group", "create", "bellhop", "--open").code == 0
+    assert cb("--as", "niels", "archive", "group:bellhop").code == 0
+    assert _listed(cb, "utu") == []
+    assert _listed(cb, "utu", "--include-archived") == [("group:bellhop", True, False)]
+
+
+def test_group_list_does_not_show_a_flagged_subject(cb: Callboard) -> None:
+    assert cb("--as", "enki", "group", "create", "bellhop", "--open").code == 0
+    _set("UPDATE conversations SET subject = 'secret plan', subject_flagged = 1")
+    result = cb("--as", "utu", "group", "list", "--json")
+    assert [(g["subject"], g["subject_flagged"]) for g in result.json()["groups"]] == [(None, True)]
+    assert "secret plan" not in result.out

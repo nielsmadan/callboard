@@ -180,6 +180,78 @@ message ordering, and delivery to the other machines.
   messages belong to the previous group.
 - Attachments are available in local groups. Remote notifications identify the sender and the
   message to read.
+## Finding groups and conversations
+
+In utu's session:
+
+```
+$ callboard group list
+group:bellhop  open  not joined  bellhop
+group:release  closed  joined  callboard
+$ callboard group list --project bellhop
+group:bellhop  open  not joined  bellhop
+```
+
+In enki's session:
+
+```
+$ callboard conversations
+@nanna             dm
+group:bellhop      group
+group:ops          group
+group:release      group
+mail:be67dc5df13c  mail  Release plan
+```
+
+- `group list` shows every open group and every group you belong to, closed ones included: id,
+  `open` or `closed`, `joined` or `not joined`, and the project. It shows no messages, previews or
+  members, so an open group stays unreadable until you `group join` it. `--project P` keeps the
+  groups of that project. An empty list prints `no groups`.
+- `conversations` lists your own direct conversations, groups and mail threads, with the ref to
+  pass to `read`, `history` and `search` (`@handle` for a direct conversation), whether or not
+  they hold unread messages. A mail thread shows its subject. An empty list prints
+  `no conversations`.
+- Both hide archived conversations ([Admin](admin.md#archiving-conversations)). `--include-archived`
+  lists them too, marked `(archived)`. Archiving changes nothing else: you can still read, send to
+  and search an archived conversation by its ref, and `inbox` still counts its unread messages.
+- Both only read: they mark nothing read and ring nobody.
+
+## Searching
+
+```
+$ callboard search "ci is"
+cb_be4e0006886d  2026-12-05T00:44:46Z  group:release  enki: @utu can you tag 0.2 once CI is green? nanna, fyi
+cb_8101f9c52244  2026-12-05T00:44:45Z  group:release  nanna: the parser change landed; CI is green
+$ callboard search CI --in group:release --from nanna --since 2026-11-01 --limit 1
+cb_8101f9c52244  2026-12-05T00:44:45Z  group:release  nanna: the parser change landed; CI is green
+$ callboard search deploy
+cb_4c503c79446f  2026-12-05T00:44:44Z  group:ops  enki: rotate the deploy key before Friday
+$ callboard search -- -x
+no matches
+```
+
+`search QUERY` (here in enki's session) finds messages, newest first, in the conversations you
+belong to. Each line is the message id, its time, the conversation ref, the sender and a
+one-line preview centred on the match. A mail thread's subject follows its ref in parentheses.
+
+- The match is a literal substring, ignoring case (so `%` and `_` mean themselves). It checks
+  message bodies and the subject of a mail thread, which is reported once, on the thread's first
+  message.
+- `--in REF` limits the search to one conversation (`@handle`, `group:<name>` or `mail:<id>`; a
+  message id is a usage error). `--from HANDLE` keeps one sender, and an unknown handle matches
+  nothing. `--since DAY` and `--before DAY` are UTC dates `YYYY-MM-DD`; `--since` includes its day
+  and `--before` excludes its day. `--has-attachment` keeps messages with attachments. `--limit N`
+  caps the matches (default 50, at most 500). Filters combine.
+- A conversation you are not in is never searched, so an open group you have yet to join gives no
+  matches, as does an unknown ref.
+- Archived conversations are skipped unless you pass `--include-archived` or name one with
+  `--in`. Each match in an archived conversation carries `(archived)` after its ref.
+- A message callboard flagged during [screening](security.md), and a flagged mail subject, never
+  matches and is never printed. A query that starts with `-` goes after `--`.
+- Search only reads: it marks nothing read, so `read <ref>` still shows what was unread. The
+  query text is not written to `trace.jsonl`; `callboard log` shows only that a search ran.
+- An empty query, a bad date, `--since` not earlier than `--before`, an unsupported ref or a `--limit`
+  outside 1 to 500 is a usage error (exit 2).
 
 ## Receipts
 
@@ -256,7 +328,7 @@ callboard: ping nanna for cb_36790a564ee8: bellhop not found on PATH
 sent cb_36790a564ee8 to @nanna
 $ callboard doctor --reping
 ok    data_dir  ~/.local/share/callboard
-ok    store     schema version 5, 2 participants
+ok    store     schema version 16, 2 participants
 ok    bellhop   ~/.local/bin/bellhop
 ok    routes    2 routes resolve
 ok    config    ~/.config/callboard/config.toml absent; using the defaults

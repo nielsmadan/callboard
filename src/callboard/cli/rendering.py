@@ -11,10 +11,12 @@ from callboard.models import (
     ConversationSummary,
     Delivery,
     InboxEntry,
+    ListedGroup,
     Message,
     MessageStatus,
     MessageUpdate,
     Receipt,
+    SearchHit,
     Sequenced,
     Snapshot,
 )
@@ -22,6 +24,7 @@ from callboard.refs import ref_of
 from callboard.text import one_line, shortened, visible
 
 PREVIEW_LIMIT = 140
+MATCH_CONTEXT = 30
 
 
 def attachment_json(item: Attachment, directory: Path) -> dict[str, object]:
@@ -126,11 +129,7 @@ def _flagged_unread(entry: InboxEntry) -> str:
 
 
 def mail_line(entry: InboxEntry, width: int) -> str:
-    subject = (
-        SCREENING_SUBJECT_WARNING
-        if entry.conversation.subject_flagged
-        else one_line(entry.conversation.subject or "")
-    )
+    subject = _shown_subject(entry.conversation)
     return (
         f"{entry.conversation.id:<{width}}  {entry.unread} unread{_flagged_unread(entry)}"
         f"  from {entry.sender}: {subject}"
@@ -258,6 +257,7 @@ def summary_json(summary: ConversationSummary) -> dict[str, object]:
         "name": found.name,
         **_subject_fields(found),
         "project": found.project,
+        "archived": found.archived,
         "created_by": found.created_by,
         "created_at": found.created_at,
         "members": list(summary.members),
@@ -290,8 +290,16 @@ def message_count(summary: ConversationSummary) -> str:
     return f"{summary.messages} message{'' if summary.messages == 1 else 's'}"
 
 
+def _archived_label(label: str, found: Conversation) -> str:
+    return f"{label} (archived)" if found.archived else label
+
+
+def summary_label(summary: ConversationSummary) -> str:
+    return _archived_label(summary.conversation.id, summary.conversation)
+
+
 def summary_line(summary: ConversationSummary, widths: tuple[int, int]) -> str:
-    head = f"{summary.conversation.id:<{widths[0]}}  {message_count(summary):<{widths[1]}}"
+    head = f"{summary_label(summary):<{widths[0]}}  {message_count(summary):<{widths[1]}}"
     last = summary.last
     if last is None:
         return head.rstrip()
@@ -301,7 +309,7 @@ def summary_line(summary: ConversationSummary, widths: tuple[int, int]) -> str:
 
 def summary_lines(summaries: Sequence[ConversationSummary]) -> list[str]:
     widths = (
-        max((len(summary.conversation.id) for summary in summaries), default=0),
+        max((len(summary_label(summary)) for summary in summaries), default=0),
         max((len(message_count(summary)) for summary in summaries), default=0),
     )
     return [summary_line(summary, widths) for summary in summaries] or ["no conversations"]
@@ -366,3 +374,94 @@ def audit_line(event: AuditEvent) -> str:
         f"{event.created_at}  {event.outcome.action}  {event.attempt_id}"
         f"  {event.sender} -> {event.conversation_id}{recipients}{details}"
     )
+
+
+def listed_json(found: Conversation, caller: str) -> dict[str, object]:
+    return {**conversation_json(found, caller), "archived": found.archived}
+
+
+def listed_group_json(listed: ListedGroup, caller: str) -> dict[str, object]:
+    return {
+        **listed_json(listed.conversation, caller),
+        "open": listed.open,
+        "joined": listed.joined,
+    }
+
+
+def _listed_label(found: Conversation, caller: str) -> str:
+    return _archived_label(ref_of(found.id, caller), found)
+
+
+def listed_group_lines(groups: Sequence[ListedGroup], caller: str) -> list[str]:
+    width = max((len(_listed_label(item.conversation, caller)) for item in groups), default=0)
+    return [
+        "  ".join(
+            (
+                _listed_label(item.conversation, caller).ljust(width),
+                "open" if item.open else "closed",
+                "joined" if item.joined else "not joined",
+                item.conversation.project or "-",
+            )
+        )
+        for item in groups
+    ] or ["no groups"]
+
+
+def _shown_subject(found: Conversation) -> str:
+    if found.subject_flagged:
+        return SCREENING_SUBJECT_WARNING
+    return one_line(found.subject) if found.subject is not None else ""
+
+
+def listed_lines(conversations: Sequence[Conversation], caller: str) -> list[str]:
+    width = max((len(_listed_label(found, caller)) for found in conversations), default=0)
+    return [
+        f"{_listed_label(found, caller).ljust(width)}  {found.kind}  {_shown_subject(found)}".rstrip()
+        for found in conversations
+    ] or ["no conversations"]
+
+
+def _match_start(text: str, needle: str) -> int:
+    folded = [(index, piece) for index, char in enumerate(text) for piece in char.casefold()]
+    at = "".join(piece for _, piece in folded).find(needle)
+    return folded[at][0] if at >= 0 else 0
+
+
+def _match_preview(message: Message, needle: str) -> str:
+    if message.flagged:
+        return SCREENING_WARNING
+    flat = one_line(message.body)
+    if len(flat) <= PREVIEW_LIMIT:
+        return flat
+    match = _match_start(flat, needle.casefold())
+    start = max(0, min(match - MATCH_CONTEXT, len(flat) - (PREVIEW_LIMIT - 1)))
+    lead = "…" if start else ""
+    return lead + shortened(flat[start:], PREVIEW_LIMIT - len(lead))
+
+
+def search_json(hit: SearchHit, caller: str, *, needle: str) -> dict[str, object]:
+    found = hit.conversation
+    message = hit.message.message
+    return {
+        "message_id": message.id,
+        "conversation_id": found.id,
+        "ref": ref_of(found.id, caller),
+        "sender": message.sender,
+        "created_at": message.created_at,
+        **_subject_fields(found),
+        "preview": _match_preview(message, needle),
+        "archived": found.archived,
+    }
+
+
+def _search_line(hit: SearchHit, caller: str, *, needle: str) -> str:
+    found = hit.conversation
+    message = hit.message.message
+    label = _listed_label(found, caller)
+    subject = _shown_subject(found)
+    where = f"{label} ({subject})" if subject else label
+    return f"{message.id}  {message.created_at}  {where}  {message.sender}: {_match_preview(message, needle)}"
+
+
+def search_lines(hits: Sequence[SearchHit], caller: str, *, needle: str) -> list[str]:
+    return [_search_line(hit, caller, needle=needle) for hit in hits] or ["no matches"]

@@ -172,6 +172,15 @@ def has_screening_audit(conn: sqlite3.Connection) -> bool:
     )
 
 
+def has_archive(conn: sqlite3.Connection) -> bool:
+    return (
+        conn.execute(
+            "SELECT 1 FROM pragma_table_info('conversations') WHERE name = 'archived'"
+        ).fetchone()
+        is not None
+    )
+
+
 def insert_audit(
     conn: sqlite3.Connection, message: Message, recipients: Iterable[str], outcome: AuditOutcome
 ) -> None:
@@ -548,6 +557,13 @@ SCHEMA_V15: tuple[str, ...] = (
        END""",
 )
 
+SCHEMA_V16: tuple[str, ...] = (
+    (
+        "ALTER TABLE conversations ADD COLUMN archived INTEGER NOT NULL DEFAULT 0"
+        " CHECK (archived IN (0, 1))"
+    ),
+)
+
 
 MIGRATIONS: tuple[tuple[str, ...], ...] = (
     SCHEMA_V1,
@@ -565,6 +581,7 @@ MIGRATIONS: tuple[tuple[str, ...], ...] = (
     SCHEMA_V13,
     SCHEMA_V14,
     SCHEMA_V15,
+    SCHEMA_V16,
 )
 
 
@@ -591,6 +608,14 @@ def enable_wal(
         sleep(WAL_RETRY_SECONDS)
 
 
+def _casefold(text: object) -> str | None:
+    return text.casefold() if isinstance(text, str) else None
+
+
+def _add_functions(conn: sqlite3.Connection) -> None:
+    conn.create_function("callboard_casefold", 1, _casefold, deterministic=True)
+
+
 def connect(
     path: Path, busy_timeout: float = BUSY_TIMEOUT_SECONDS, *, check_same_thread: bool = True
 ) -> sqlite3.Connection:
@@ -604,6 +629,7 @@ def connect(
     except BaseException:
         conn.close()
         raise
+    _add_functions(conn)
     conn.row_factory = sqlite3.Row
     return conn
 
@@ -620,6 +646,7 @@ def connect_readonly(path: Path, busy_timeout: float = BUSY_TIMEOUT_SECONDS) -> 
     except BaseException:
         conn.close()
         raise
+    _add_functions(conn)
     conn.row_factory = sqlite3.Row
     return conn
 

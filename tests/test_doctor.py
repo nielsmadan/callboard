@@ -211,14 +211,16 @@ def test_store_checks(tmp_path: Path) -> None:
     assert check.detail.startswith(f"cannot read {corrupt}: ")
 
 
+@pytest.mark.parametrize("version", [len(MIGRATIONS) - 2, len(MIGRATIONS) - 1])
 def test_reping_upgrades_a_legacy_store_and_rings_existing_receipts(
     cb: Callboard,
     ringing: FakeBellhop,
+    version: int,
 ) -> None:
     path = store_path(os.environ)
     path.parent.mkdir(parents=True)
     with closing(connect(path)) as conn:
-        migrate(conn, MIGRATIONS[:-1])
+        migrate(conn, MIGRATIONS[:version])
         join_participant(conn, "enki", "human", None, CLOCK)
         join_participant(conn, "nanna", "agent", "sess-nanna", CLOCK)
         conversation = ensure_dm(conn, "enki", "nanna", CLOCK)
@@ -233,9 +235,7 @@ def test_reping_upgrades_a_legacy_store_and_rings_existing_receipts(
         )
 
     assert cb("doctor", "--json").json()["checks"][1]["status"] == "warn"
-    assert rows("SELECT value FROM meta WHERE key = 'schema_version'") == [
-        (str(len(MIGRATIONS) - 1),)
-    ]
+    assert rows("SELECT value FROM meta WHERE key = 'schema_version'") == [(str(version),)]
     result = cb("doctor", "--reping", "--json")
     assert (result.code, result.json()["checks"][1]["status"], result.json()["repinged"]) == (
         0,

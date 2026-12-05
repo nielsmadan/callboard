@@ -100,14 +100,23 @@ def route_of(session: BellhopSession) -> str:
     return session.agent or session.session_id
 
 
-def _explicit(conn: sqlite3.Connection, handle: str, source: str) -> Participant:
+def _explicit(
+    conn: sqlite3.Connection, handle: str, source: str, join_flags: str = ""
+) -> Participant:
     found = participant(conn, validate_handle(handle, source))
     if found is None:
         raise CallboardError(
-            f"{source}: no participant '{handle}'; run: callboard join {handle}",
+            f"{source}: no participant '{handle}'; run: callboard join {handle}{join_flags}",
             code="unknown_handle",
         )
     return found
+
+
+def require_human(conn: sqlite3.Connection, handle: str, verb: str) -> None:
+    if _explicit(conn, handle, "--as", " --human").kind != "human":
+        raise CallboardError(
+            f"--as: '{handle}' is an agent; {verb} takes a human handle", code="usage"
+        )
 
 
 def _participant_for(

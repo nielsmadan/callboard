@@ -144,8 +144,8 @@ skills folder, for example `~/.claude/skills/callboard` for Claude Code or
 - Store: `$XDG_DATA_HOME/callboard/callboard.sqlite` (default `~/.local/share/callboard`).
 - Attachments: `attachments/<sha256>` next to the store, read-only (mode 0400).
 - Trace: `trace.jsonl` next to the store (4 MiB, then one older file `trace.jsonl.1`). It gets one
-  line per traced command and one per message sent. Send commands record their operation name, exit code
-  and any stable error code. Sent events record the receipts and warning count. `callboard log`
+  line per traced command and one per message sent. Send commands and `search` record their operation
+  name, exit code and any stable error code. Sent events record the receipts and warning count. `callboard log`
   prints the last 40 events, `callboard log cb_1e84944a8cea` filters to one message, and
   `callboard log --errors` shows failed commands and sends with warnings. `CALLBOARD_TRACE=off`
   stops a command from writing to the trace. Both `callboard log` and `callboard prune --dry-run`

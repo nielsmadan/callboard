@@ -17,17 +17,22 @@ from callboard.cli.rendering import (
     attachment_json,
     inbox_json,
     inbox_lines,
+    listed_json,
+    listed_lines,
     message_json,
     messages_json,
     messages_lines,
     receipt_json,
     receipt_lines,
+    search_json,
+    search_lines,
     submission_line,
 )
+from callboard.conversations import list_conversations
 from callboard.errors import CallboardError
 from callboard.jsonout import ok_payload
 from callboard.messages import history as history_of
-from callboard.messages import read_conversation, read_message, require_message
+from callboard.messages import read_conversation, read_message, require_message, search_messages
 from callboard.models import (
     SCREENING_SUBJECT_WARNING,
     SCREENING_WARNING,
@@ -35,6 +40,7 @@ from callboard.models import (
     Conversation,
     Message,
     Runtime,
+    SearchQuery,
 )
 from callboard.paths import attachments_dir
 from callboard.ping import refresh
@@ -66,6 +72,59 @@ def inbox(args: argparse.Namespace, runtime: Runtime) -> int:
     me = caller.handle
     payload = ok_payload({"conversations": [inbox_json(entry, me) for entry in entries]}, warnings)
     emit(payload, inbox_lines(entries, me), json_mode=args.json)
+    return 0
+
+
+def conversations(args: argparse.Namespace, runtime: Runtime) -> int:
+    bell = bellhop(runtime, settings(runtime))
+    with as_caller(args, runtime, bell) as (conn, caller), read_transaction(conn):
+        found = list_conversations(conn, caller.handle, include_archived=args.include_archived)
+    me = caller.handle
+    payload = ok_payload({"conversations": [listed_json(item, me) for item in found]})
+    emit(payload, listed_lines(found, me), json_mode=args.json)
+    return 0
+
+
+def _check_search(args: argparse.Namespace) -> None:
+    if not args.query.strip():
+        raise CallboardError("empty search; pass the text to find", code="usage")
+    if args.since is not None and args.before is not None and args.since >= args.before:
+        raise CallboardError(
+            f"--since {args.since} must be earlier than --before {args.before}", code="usage"
+        )
+
+
+def _scope(text: str, caller: str) -> str:
+    try:
+        ref = parse_ref(text, caller)
+    except CallboardError:
+        ref = None
+    if not isinstance(ref, ConversationRef):
+        raise CallboardError(
+            f"--in: '{text}' is not a conversation; use @handle, group:<name> or mail:<id>",
+            code="usage",
+        )
+    return ref.conversation_id
+
+
+def search(args: argparse.Namespace, runtime: Runtime) -> int:
+    _check_search(args)
+    bell = bellhop(runtime, settings(runtime))
+    with as_caller(args, runtime, bell) as (conn, caller), read_transaction(conn):
+        query = SearchQuery(
+            text=args.query,
+            conversation_id=None if args.scope is None else _scope(args.scope, caller.handle),
+            sender=args.sender,
+            since=args.since,
+            before=args.before,
+            has_attachment=args.has_attachment,
+            include_archived=args.include_archived,
+            limit=args.limit,
+        )
+        hits = search_messages(conn, caller.handle, query)
+    me = caller.handle
+    payload = ok_payload({"matches": [search_json(hit, me, needle=args.query) for hit in hits]})
+    emit(payload, search_lines(hits, me, needle=args.query), json_mode=args.json)
     return 0
 
 

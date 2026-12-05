@@ -27,7 +27,8 @@ The app runs the `callboard` executable and nothing else.
   none is found, the app looks again every 5 seconds.
 - **The watch.** It starts `callboard admin watch --json --interval 0.25` and reads one JSON
   object per line. The first line is a `snapshot` of the conversations. The `messages` lines
-  carry new messages and their updated conversation summaries. The `message_status` lines
+  carry new messages and their updated conversation summaries, or no messages and the summary of
+  a conversation that was archived or restored. The `message_status` lines
   update delivery and submission for messages in an open thread. A new snapshot replaces
   what the app knew. An event kind it does not know is skipped, and a line over 64 MB counts as
   unreadable output.
@@ -75,10 +76,27 @@ track different events.
 - Messages count as viewed while a conversation is selected and you can see it: the main window
   is visible and key, the app is active, and the screen is awake and unlocked. Opening the window
   marks the selected conversation viewed.
-- The menu bar item shows the total over all chats (`99+` above 99, nothing at zero); the
-  popover lists the sections with their counts. While the feed is reconnecting or has stopped,
-  the item shows a warning icon and its tooltip says why. Right-clicking the item opens a menu
-  with Open Callboard, Settings and Quit.
+- The menu bar item shows the total over active chats, those not archived (`99+` above 99,
+  nothing at zero); the popover lists the sections with their counts, on the same basis. Unread
+  counts of archived chats are kept and shown on their rows in the Archive tab. While the feed is
+  reconnecting or has stopped, the item shows a warning icon and its tooltip says why.
+  Right-clicking the item opens a menu with Open Callboard, Settings and Quit.
+
+## Chats and Archive
+
+A picker above the list switches between two tabs. **Chats** holds the conversations that are
+not archived; **Archive** holds the ones an operator archived with
+`callboard archive group:ops --as <human>` ([Admin](user/admin.md#archiving-conversations)). The
+app only shows the state: it cannot archive or restore, and mail threads are in neither tab.
+
+- The tabs follow the live feed: archiving or restoring a conversation moves it between them
+  without a restart, whether or not a message arrives with it. A conversation archived while
+  open is closed, since it no longer belongs to the tab.
+- Both tabs use the same list modes and keyboard navigation (below), and open a conversation's
+  history the same way, in the Archive tab too. Unread counts survive archiving and restoring.
+- An empty tab says "No active chats" or "No archived chats". When every chat is archived, the
+  sidebar and the picker stay, so the Archive tab is still reachable.
+- Switching tabs clears the selection.
 
 ## List modes
 
@@ -112,7 +130,8 @@ kit's JSON fixtures match the Python goldens and run the demo script.
 `app/scripts/demo.py` on the repository's Python through `uv run`, which wipes
 `app/build/demo-data` and fills it with six local human participants, four groups, five
 direct-message conversations and 70 messages, including a reply, an attachment and a multi-line
-Markdown message. The remote DM with `studio/alex` and the `studio/handoff` group show simulated
+Markdown message. It archives the `design` group (`--small` archives nothing). The remote DM with
+`studio/alex` and the `studio/handoff` group show simulated
 queued, received, failed and unconfirmed deliveries and a pending group submission. Every callboard it runs gets `HOME`,
 `XDG_DATA_HOME`, `XDG_CONFIG_HOME` and `XDG_STATE_HOME` inside the target, and the config sets
 `ping_command = ["false"]`, so even a stray ping cannot reach bellhop.
@@ -124,8 +143,14 @@ Settings -> Store folder: <repo>/app/build/demo-data/data
 Settings -> callboard path: <repo>/.venv/bin/callboard
 ```
 
-(`<repo>` stands for the checkout's absolute path.) Paste those two paths into Settings. Options,
-passed after the recipe name:
+(`<repo>` stands for the checkout's absolute path.) To see the archived `design` group in the app:
+
+1. Run `just app demo` and keep the two printed paths.
+2. Run `just app run` to launch the app, and open Settings from its menu bar item.
+3. Paste the paths into the Store folder and callboard path fields.
+4. Open the main window and choose Archive in the picker above the list.
+
+Options, passed after the recipe name:
 
 - `--live` keeps posting a message every 1 to 3 seconds to a random conversation until Ctrl-C.
 - `--small` seeds 2 groups, 1 direct-message conversation and 6 messages.
