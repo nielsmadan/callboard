@@ -1,3 +1,4 @@
+import itertools
 import json
 import os
 import signal
@@ -11,10 +12,19 @@ from typing import Any, TypedDict
 
 import pytest
 
+from callboard.mail import mail_level
 from callboard.messages import send_direct
-from callboard.models import BellhopMessage, PingState
+from callboard.models import (
+    DEFAULT_ATTENTION,
+    Attention,
+    BellhopMessage,
+    ConversationKind,
+    Ping,
+    PingState,
+)
 from callboard.paths import store_path
 from callboard.ping import Ring, Rung, record, send_worst
+from callboard.receipts import attended, ring_level
 from callboard.store import open_store
 from helpers import FAKES, Callboard, FakeBellhop, rows, seed
 
@@ -1089,3 +1099,64 @@ def test_a_detail_or_warning_from_bellhop_is_escaped_and_cut(
     assert result.json()["warnings"] == [
         f"ping nanna for cb_000000000001: bellhop send: {shown[:299]}…"
     ]
+
+
+KINDS: tuple[ConversationKind, ...] = ("dm", "group", "mail", "topic")
+LEVELS: tuple[Attention | None, ...] = (None, "all", "mentions", "mute")
+REQUESTS: tuple[Ping, ...] = ("none", "hold", "idle", "now")
+CELLS = list(itertools.product(KINDS, LEVELS, REQUESTS, (False, True), (False, True)))
+
+
+def _attended(cell: tuple[ConversationKind, Attention | None, Ping, bool, bool]) -> Ping:
+    kind, level, requested, mentioned, silenced = cell
+    return attended(kind, level, requested=requested, mentioned=mentioned, silenced=silenced)
+
+
+def test_attended_covers_every_cell_of_the_matrix() -> None:
+    expected: dict[Attention, dict[bool, dict[Ping, Ping]]] = {
+        "all": {
+            False: {"none": "none", "hold": "hold", "idle": "idle", "now": "now"},
+            True: {"none": "none", "hold": "hold", "idle": "idle", "now": "now"},
+        },
+        "mentions": {
+            False: {"none": "none", "hold": "none", "idle": "none", "now": "now"},
+            True: {"none": "none", "hold": "hold", "idle": "idle", "now": "now"},
+        },
+        "mute": {
+            False: {"none": "none", "hold": "none", "idle": "none", "now": "now"},
+            True: {"none": "none", "hold": "none", "idle": "none", "now": "now"},
+        },
+    }
+    assert len(CELLS) == 256
+    for cell in CELLS:
+        kind, level, requested, mentioned, silenced = cell
+        effective = level or DEFAULT_ATTENTION[kind]
+        want = "none" if silenced else expected[effective][mentioned][requested]
+        assert (cell, _attended(cell)) == (cell, want)
+
+
+@pytest.mark.parametrize("kind", KINDS)
+def test_no_stored_level_means_the_kinds_default(kind: ConversationKind) -> None:
+    for _, _, requested, mentioned, silenced in CELLS:
+        assert _attended((kind, None, requested, mentioned, silenced)) == _attended(
+            (kind, DEFAULT_ATTENTION[kind], requested, mentioned, silenced)
+        )
+
+
+def test_default_levels_reproduce_the_pings_from_before_attention() -> None:
+    for now, no_ping, tagged in itertools.product((False, True), repeat=3):
+        dm = attended("dm", None, requested=ring_level(now=now), mentioned=tagged, silenced=no_ping)
+        assert dm == ("none" if no_ping else ring_level(now=now))
+        group = attended(
+            "group",
+            None,
+            requested=ring_level(now=now) if tagged else "idle",
+            mentioned=tagged,
+            silenced=False,
+        )
+        assert group == (ring_level(now=now) if tagged else "none")
+        urgent = now
+        mail = attended(
+            "mail", None, requested=mail_level(urgent=urgent), mentioned=tagged, silenced=False
+        )
+        assert mail == mail_level(urgent=urgent)

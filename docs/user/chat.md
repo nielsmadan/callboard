@@ -114,12 +114,15 @@ $ callboard group send release "@utu can you tag 0.2 once CI is green? nanna, fy
 sent cb_3e12ecfa07cf to group:release (mentions @utu)
 ```
 
-- The creator is always a member. Members can send messages and change membership with
-  `group add <name> <handle>` and `group remove <name> <handle>`. A group name is up to 64
-  lowercase letters, digits, `_` and `-`.
+- The creator is always a member. `group add <name> <handle>` and `group remove <name> <handle>`
+  change members; only members can do that, and only members can send or read. A group name is
+  up to 64 lowercase letters, digits, `_` and `-`.
 - When the last member leaves a local group, callboard deletes its messages and frees its name.
+- `--description TEXT` says what the group is for (at most 1,000 characters). See
+  [Group details](#group-details-and-lifecycle).
 - A group created with `--open` can be joined by anyone on the same machine who has joined
-  callboard. The `--members` flag is then optional.
+  callboard; `--members` is then optional. Every other group is closed: only a member can add
+  someone.
 
 ```
 $ callboard group create bellhop --open --project bellhop
@@ -176,10 +179,86 @@ message ordering, and delivery to the other machines.
   delivered to you. If you rejoin, your history skips messages posted during your absence.
   Leaving cancels queued deliveries to you. A delivery that was already attempted can still be
   confirmed by the receiving machine.
+- `group leave laptop/release` queues your leave at the home, as `group remove` does for others.
 - A federated group's name becomes available when its last member leaves. Previously delivered
   messages belong to the previous group.
 - Attachments are available in local groups. Remote notifications identify the sender and the
   message to read.
+
+## Group details and lifecycle
+
+In enki's session:
+
+```
+$ callboard group create release --members nanna,utu --project callboard --description "release train for callboard 0.2"
+created group:release (members: enki, nanna, utu)
+$ callboard group info release
+name: release
+description: release train for callboard 0.2
+project: callboard
+closed
+created by enki at 2026-12-07T09:05:51Z
+members: enki, nanna, utu
+messages: 5
+attention: mentions
+$ callboard group describe release "cut and tag callboard 0.2"
+described group:release: cut and tag callboard 0.2
+$ callboard group rename release ship
+renamed group:release to group:ship; group:release still resolves
+$ callboard group rename ship ship2
+renamed group:ship to group:ship2; group:ship still resolves
+$ callboard group info ship
+name: ship2
+description: cut and tag callboard 0.2
+project: callboard
+closed
+created by enki at 2026-12-07T09:05:51Z
+members: enki, nanna, utu
+former names: group:release, group:ship
+messages: 5
+attention: mentions
+```
+
+In utu's session, the old name still works everywhere a group is named:
+
+```
+$ callboard group send release "@enki old name still works"
+sent cb_ddfd158a3559 to group:ship2 (mentions @enki)
+$ callboard group leave ship
+left group:ship2
+```
+
+- `group info` shows the group's name, description, project, whether it is open, who created it
+  and when, the member list, former names, the message count and your attention level
+  ([Attention](#attention)). An open group you have yet to join shows no members and no
+  attention (`members: join to see`); a closed group you are not in is `conversation_not_found`.
+- Any member can `group describe` or `group rename`. An empty description (`""`) clears it. A
+  description is shown on one line in `group list` and `group info`. When
+  [screening](security.md) is configured, a description is checked like a message; a flagged or
+  rejected one is not stored, and the command exits 1 with `screening_rejected`. Descriptions
+  never reach `trace.jsonl`.
+- A rename moves the whole conversation: messages, members, receipts and attention carry over
+  and message ids do not change. The old name becomes a former name that resolves to the group
+  in `read`, `history`, `search --in`, `group send`, `group join` and the rest. It stays
+  reserved: `group create` with it fails with `group_exists` (`name 'ship' belongs to a renamed
+  group; choose another name`). Renaming back to a former name gives the name back. A rename that collides with an
+  existing group or a name another group still holds is `group_exists`.
+- `group leave NAME` removes only you. When you were the last member, the group and its
+  messages are deleted, as with `group remove NAME YOU`. Leaving drops your attention setting
+  for the group.
+- `group describe`, `group rename` and `group remove --force` work only on a group that was never
+  shared with a paired machine. On a shared group they exit 2 with `usage`, naming its home.
+- `group remove NAME --force --as HUMAN` deletes a group and all its messages even though it
+  still has members, and its former names with it. `--as` must name a registered human and be
+  given on the command line, as for [archive](admin.md#archiving-conversations); no membership
+  is needed. It is a guard against accidents, not access control. Attachment files on disk and
+  rings already delivered stay. The screening audit keeps its records, under the old id.
+
+```
+$ callboard group remove ship2 --force --as niels
+deleted group:ship2 and its 6 messages
+```
+
 ## Finding groups and conversations
 
 In utu's session:
@@ -204,8 +283,8 @@ mail:be67dc5df13c  mail  Release plan
 ```
 
 - `group list` shows every open group and every group you belong to, closed ones included: id,
-  `open` or `closed`, `joined` or `not joined`, and the project. It shows no messages, previews or
-  members, so an open group stays unreadable until you `group join` it. `--project P` keeps the
+  `open` or `closed`, `joined` or `not joined`, the project and the description. It shows no
+  messages, previews or members, so an open group stays unreadable until you `group join` it. `--project P` keeps the
   groups of that project. An empty list prints `no groups`.
 - `conversations` lists your own direct conversations, groups and mail threads, with the ref to
   pass to `read`, `history` and `search` (`@handle` for a direct conversation), whether or not
@@ -230,9 +309,22 @@ $ callboard search -- -x
 no matches
 ```
 
-`search QUERY` (here in enki's session) finds messages, newest first, in the conversations you
+`search [QUERY]` (here in enki's session) finds messages, newest first, in the conversations you
 belong to. Each line is the message id, its time, the conversation ref, the sender and a
 one-line preview centred on the match. A mail thread's subject follows its ref in parentheses.
+
+- Without a QUERY, `search` lists the newest messages of your conversations, filtered by the
+  options below, with the preview taken from the start of each body:
+
+```
+$ callboard search --from nanna --since 2026-12-01
+cb_6354222e51e7  2026-12-07T09:05:52Z  group:release  nanna: @utu thanks, ping me when the tag is up
+cb_223981c26604  2026-12-07T09:05:51Z  group:release  nanna: the parser change landed; CI is green
+$ callboard search --limit 2
+cb_78ccde475566  2026-12-07T09:05:52Z  group:release  enki: @nanna release notes are in the wiki
+cb_6354222e51e7  2026-12-07T09:05:52Z  group:release  nanna: @utu thanks, ping me when the tag is up
+older messages: callboard search --limit 2 --before cb_6354222e51e7
+```
 
 - The match is a literal substring, ignoring case (so `%` and `_` mean themselves). It checks
   message bodies and the subject of a mail thread, which is reported once, on the thread's first
@@ -241,7 +333,10 @@ one-line preview centred on the match. A mail thread's subject follows its ref i
   message id is a usage error). `--from HANDLE` keeps one sender, and an unknown handle matches
   nothing. `--since DAY` and `--before DAY` are UTC dates `YYYY-MM-DD`; `--since` includes its day
   and `--before` excludes its day. `--has-attachment` keeps messages with attachments. `--limit N`
-  caps the matches (default 50, at most 500). Filters combine.
+  caps the matches (default 50, at most 500). Filters combine, and `search` takes the same
+  `--after`, `--before` message ids, `--mentions` and `--replies-to` as
+  [`history`](#catching-up). With `--after`, search shows the oldest matches after that message,
+  still newest first, so the next page starts after the first id shown; the paging hint names it.
 - A conversation you are not in is never searched, so an open group you have yet to join gives no
   matches, as does an unknown ref.
 - Archived conversations are skipped unless you pass `--include-archived` or name one with
@@ -250,8 +345,110 @@ one-line preview centred on the match. A mail thread's subject follows its ref i
   matches and is never printed. A query that starts with `-` goes after `--`.
 - Search only reads: it marks nothing read, so `read <ref>` still shows what was unread. The
   query text is not written to `trace.jsonl`; `callboard log` shows only that a search ran.
-- An empty query, a bad date, `--since` not earlier than `--before`, an unsupported ref or a `--limit`
-  outside 1 to 500 is a usage error (exit 2).
+- A bad date, `--since` not earlier than `--before`, an unsupported ref or a `--limit` outside 1
+  to 500 is a usage error (exit 2).
+
+## Catching up
+
+`history` takes filters, so there is no separate command for "what happened since I last
+posted". In utu's session, find your last message, then read what came after it:
+
+```
+$ callboard history group:release --from utu --limit 1
+cb_379e92090bc3  2026-12-07T09:05:52Z  utu (reply to cb_c68e0ec27494): tagging now
+$ callboard history group:release --after cb_379e92090bc3
+cb_6354222e51e7  2026-12-07T09:05:52Z  nanna: @utu thanks, ping me when the tag is up
+cb_78ccde475566  2026-12-07T09:05:52Z  enki: @nanna release notes are in the wiki
+$ callboard history group:release --mentions utu
+cb_c68e0ec27494  2026-12-07T09:05:51Z  enki: @utu can you tag 0.2 once CI is green? nanna, fyi
+cb_6354222e51e7  2026-12-07T09:05:52Z  nanna: @utu thanks, ping me when the tag is up
+$ callboard history group:release --replies-to enki
+cb_379e92090bc3  2026-12-07T09:05:52Z  utu (reply to cb_c68e0ec27494): tagging now
+```
+
+- `--since DAY` and `--before DAY` are UTC dates `YYYY-MM-DD`; `--since` includes its day and
+  `--before` excludes its day. `--before` also takes a message id (a value starting `cb_`), and
+  `--after MESSAGE` takes one: messages from before or after that message. A message must be in a
+  conversation you belong to, and in `history` in the conversation you name.
+- `--from HANDLE` keeps one sender. `--mentions HANDLE` keeps group messages that mention the
+  handle; callboard records mentions for group messages only, so it matches nothing in a direct
+  chat or mail. `--replies-to HANDLE` keeps messages that reply to a message from that handle.
+  Filters combine.
+- Without `--after`, you get the newest `--limit` matches (default 20), oldest first. With
+  `--after`, you get the oldest matches after the message, so repeating `history` with the last
+  id walks forward.
+- When more messages match than were shown, the last line names the command for the next page,
+  repeating your filters and `--limit`:
+
+```
+$ callboard history group:release --limit 2
+cb_6354222e51e7  2026-12-07T09:05:52Z  nanna: @utu thanks, ping me when the tag is up
+cb_78ccde475566  2026-12-07T09:05:52Z  enki: @nanna release notes are in the wiki
+older messages: callboard history group:release --limit 2 --before cb_6354222e51e7
+$ callboard history group:release --after cb_223981c26604 --limit 2
+cb_c68e0ec27494  2026-12-07T09:05:51Z  enki: @utu can you tag 0.2 once CI is green? nanna, fyi
+cb_379e92090bc3  2026-12-07T09:05:52Z  utu (reply to cb_c68e0ec27494): tagging now
+newer messages: callboard history group:release --limit 2 --after cb_379e92090bc3
+```
+
+- A filter that leaves nothing prints `no messages in REF`. History still marks nothing read.
+
+`thread MESSAGE` prints the whole reply tree a message belongs to, from its root, in the order
+the messages were sent:
+
+```
+$ callboard thread cb_379e92090bc3
+cb_c68e0ec27494  2026-12-07T09:05:51Z  enki: @utu can you tag 0.2 once CI is green? nanna, fyi
+cb_379e92090bc3  2026-12-07T09:05:52Z  utu (reply to cb_c68e0ec27494): tagging now
+```
+
+You must belong to the message's conversation. Like `history`, `thread` marks nothing read.
+
+## Attention
+
+Attention is how much of a conversation rings you, set by you for each conversation:
+
+```
+$ callboard attention group:release
+attention for group:release: mentions (default)
+$ callboard attention group:release all
+attention for group:release: all
+$ callboard attention @enki mute
+attention for @enki: mute
+$ callboard attention
+@enki          mute
+group:release  all
+```
+
+| Level | Rings you for |
+|---|---|
+| `all` | every message, at the sender's ring level |
+| `mentions` | messages that mention you; the rest arrive unrung |
+| `mute` | nothing |
+
+- The defaults are what callboard did before attention existed: `all` for a direct chat and for
+  mail, `mentions` for a group. `attention REF` prints the current level (`(default)` when you
+  never set one); `attention` alone lists what you changed.
+- REF is `@handle`, `group:<name>` or `mail:<id>`. Setting a level on `@handle` creates the
+  direct conversation if it does not exist, so you can mute someone before the first message.
+  Mail attention applies to threads you are already in, since every `mail send` starts a new one.
+  Your own handle is a usage error; a conversation you are not in, or that does not exist, is not
+  found (exit 3).
+- Attention changes only the ring. Messages are stored, show in `inbox` as unread and in `history`
+  as usual, and a muted message records `none` as its ping:
+
+```
+$ callboard receipts cb_73489d78a614
+recipient  ping  state  read
+utu        none  -      -
+```
+
+- A sender's `--now` rings through `mentions` and `mute`; in a group it interrupts only the members
+  it mentions, as before. `--no-ping` still means no ring.
+- A short message that was rung and confirmed counts as read, as before. A message attention kept
+  from ringing stays unread until you `read` it.
+- The level is stored with your membership: it follows a group rename, and leaving or being
+  removed from a group drops it.
 
 ## Receipts
 
@@ -328,7 +525,7 @@ callboard: ping nanna for cb_36790a564ee8: bellhop not found on PATH
 sent cb_36790a564ee8 to @nanna
 $ callboard doctor --reping
 ok    data_dir  ~/.local/share/callboard
-ok    store     schema version 16, 2 participants
+ok    store     schema version 17, 2 participants
 ok    bellhop   ~/.local/bin/bellhop
 ok    routes    2 routes resolve
 ok    config    ~/.config/callboard/config.toml absent; using the defaults

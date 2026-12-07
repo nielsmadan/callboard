@@ -10,6 +10,7 @@
       "kind": "group",
       "name": "ops",
       "subject": null,
+      "description": null,
       "project": "bellhop",
       "archived": false,
       "created_by": "enki",
@@ -19,6 +20,7 @@
         "nanna",
         "niels"
       ],
+      "aliases": [],
       "messages": 2,
       "first_seq": 2,
       "last": {
@@ -34,6 +36,7 @@
       "kind": "dm",
       "name": null,
       "subject": null,
+      "description": null,
       "project": null,
       "archived": false,
       "created_by": "enki",
@@ -42,6 +45,7 @@
         "enki",
         "nanna"
       ],
+      "aliases": [],
       "messages": 1,
       "first_seq": 1,
       "last": {

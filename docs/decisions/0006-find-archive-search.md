@@ -32,6 +32,8 @@ someone or replaying a chat.
   `--in` naming an archived conversation searches it, since naming is a reference; unscoped
   search needs `--include-archived`. Previews are a bounded window around the first match. The
   query, filters and error text never reach `trace.jsonl`.
+- Amended 2026-12-07 by [0007](0007-lifecycle-attention-filters.md): the query is optional, and
+  search takes the same filters as `history` and reports `more`.
 - **The observer feed carries archive state live.** Every admin summary has `archived`; an
   archive-only change is a `messages` event with no messages and an unchanged cursor. The app
   shows Chats and Archive tabs from that feed and stays read-only.

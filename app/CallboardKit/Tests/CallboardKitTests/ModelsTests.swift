@@ -32,6 +32,8 @@ struct ModelsTests {
         #expect(ops.last?.preview == "on it")
         #expect(try ops.last?.createdAt == isoDate("2026-11-14T09:00:00Z"))
         #expect(snapshot.conversations.map(\.isArchived) == [false, false])
+        #expect(snapshot.conversations.map(\.description) == [nil, nil])
+        #expect(snapshot.conversations.map(\.formerIds) == [[], []])
     }
 
     @Test func archiveOnlyWatchLineDecodesAsAMetadataBatch() throws {
@@ -54,6 +56,24 @@ struct ModelsTests {
             from: Data(summaryJSON(kind: "group", archived: "false").utf8)
         )
         #expect([missing, archived, active].map(\.isArchived) == [false, true, false])
+    }
+
+    @Test func descriptionAndFormerIdsDecodeWhenPresent() throws {
+        let json = """
+        {"id": "group:standup", "kind": "group", "name": "standup", "subject": null,
+         "description": "release train", "project": null, "created_by": "a",
+         "created_at": "2026-11-14T09:00:00Z", "members": ["a"], "aliases": ["group:ops"],
+         "messages": 0, "first_seq": null, "last": null}
+        """
+        let summary = try decoder.decode(ConversationSummary.self, from: Data(json.utf8))
+        #expect(summary.description == "release train")
+        #expect(summary.formerIds == ["group:ops"])
+    }
+
+    @Test func olderSummariesDecodeWithoutDescriptionOrFormerIds() throws {
+        let summary = try decoder.decode(ConversationSummary.self, from: Data(summaryJSON(kind: "group").utf8))
+        #expect(summary.description == nil)
+        #expect(summary.formerIds == [])
     }
 
     @Test func historyFixtureDecodes() throws {

@@ -74,6 +74,18 @@ restored group:ops
   archived conversations unless given `--include-archived`
   ([Chat](chat.md#finding-groups-and-conversations)).
 
+## Deleting a group
+
+`callboard group remove NAME --force --as HUMAN` deletes a group and its messages although it
+still has members. It follows the rules of archiving: `--as` names a registered human on the
+command line, and the human need not be a member. See
+[Chat](chat.md#group-details-and-lifecycle) for what a delete leaves behind.
+
+```
+$ callboard group remove ship2 --force --as niels
+deleted group:ship2 and its 6 messages
+```
+
 ## Reading a conversation
 
 ```
@@ -117,6 +129,10 @@ watching /home/u/.local/share/callboard/callboard.sqlite: 3 conversations, curso
   input never closes, so Ctrl-D does not stop it. Standard input that is already at its end
   (`</dev/null`, a cron job) stops it right after the first snapshot. A store that stays busy
   for 30 seconds, or one written by a newer callboard, ends it with exit 1.
+- A rename, a description change and a forced delete (`callboard group remove NAME --force --as
+  HUMAN`) each print a fresh snapshot line. Every summary in `--json` carries the group's
+  `description` and its former ids as `aliases`, so a viewer can follow a renamed conversation,
+  and a deleted one is missing from the next snapshot.
 - `watch` does not hide archived conversations: it carries their summaries, with `archived` set,
   so a viewer can show them in their own tab. Archiving or restoring prints nothing in text
   mode; with `--json` it sends a `messages` event whose `messages` list is empty and whose
@@ -126,9 +142,9 @@ watching /home/u/.local/share/callboard/callboard.sqlite: 3 conversations, curso
 ## JSON
 
 `archive` and `restore` take `--json` too. The JSON includes the store path, message cursor,
-conversation members, known federation deliveries and group submission status. `watch --json`
-prints one object per line, including delivery updates. See the
-[JSON reference](json.md#callboard-admin-conversations---json).
+conversation members, each conversation's description and former ids (`aliases`), known
+federation deliveries and group submission status. `watch --json` prints one object per line,
+including delivery updates. See the [JSON reference](json.md#callboard-admin-conversations---json).
 
 After a reconnect, clients can use `admin message-status <conversation-id> <message-id> ... --json`
 to refresh delivery and reply information for messages they already loaded. Use

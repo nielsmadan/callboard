@@ -4,7 +4,12 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
 
 from callboard.config import Peer
-from callboard.conversations import ensure_dm, require_participant, require_participants
+from callboard.conversations import (
+    attention_of,
+    ensure_dm,
+    require_participant,
+    require_participants,
+)
 from callboard.errors import CallboardError
 from callboard.federation_store import (
     DeliveryKey,
@@ -33,8 +38,10 @@ from callboard.group_wire import (
     group_accepted,
     without_parent,
 )
+from callboard.mentions import mentioned
 from callboard.messages import check_parent, insert_delivery, message
 from callboard.models import AuditOutcome, Message, Notification, Participant, RosterEntry
+from callboard.receipts import attended
 from callboard.refs import dm_id
 from callboard.store import add_peer_participant, durable_write, participant, pin_machine
 from callboard.transport import ExchangeError, Request
@@ -149,7 +156,14 @@ def receive_direct(
         stored = Message(
             message_id, conversation_id, sender, direct.body, parent, direct.created_at
         )
-        ping = direct.ping if target.kind == "agent" else "none"
+        wanted = attended(
+            "dm",
+            attention_of(conn, conversation_id, [target.handle])[target.handle],
+            requested=direct.ping,
+            mentioned=target.handle in mentioned(direct.body, [target.handle], sender),
+            silenced=direct.ping == "none",
+        )
+        ping = wanted if target.kind == "agent" else "none"
         insert_delivery(conn, stored, (), {target.handle: ping}, flag, inline_allowed=False)
         record_origin(conn, direct.origin, stored.id, digest, relay_peer=peer)
 

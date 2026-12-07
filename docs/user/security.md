@@ -3,6 +3,8 @@
 Screening is optional and starts disabled. When enabled, every DM, group send, mail send and
 mail reply submits its body, effective mail subject and attachment basenames to OpenRouter
 and the provider serving the selected model. This includes messages sent with `--no-ping`.
+A group description set with `group create --description` or `group describe` is submitted the
+same way, and one that is flagged or rejected is not stored.
 Attachment contents stay on the machine. Text or secrets pasted into a body are submitted.
 Check the routing and retention settings on the OpenRouter account before enabling it.
 Each receiving machine applies its own screening configuration to incoming federated messages.

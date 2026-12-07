@@ -276,3 +276,30 @@ def test_control_characters_in_subjects_cannot_forge_inbox_lines(cb: Callboard) 
     assert cb("--as", "nanna", "inbox").out == (
         "mail:\n  mail:000000000002  1 unread  from enki: Plan\\nmail:fake  9 unread\n"
     )
+
+
+def test_a_mail_reply_under_mentions_rings_only_the_mentioned_recipient(cb: Callboard) -> None:
+    _send(cb)
+    assert cb("--as", "nanna", "attention", THREAD, "mentions").code == 0
+    assert cb("--as", "utu", "attention", THREAD, "mentions") == (
+        0,
+        f"attention for {THREAD}: mentions\n",
+        "",
+    )
+    assert cb("--as", "enki", "mail", "reply", "cb_000000000001", "@nanna please check").code == 0
+    assert _receipts("cb_000000000003") == [
+        ("nanna", "hold", "pending"),
+        ("niels", "none", None),
+        ("utu", "none", None),
+    ]
+
+
+def test_mute_silences_an_urgent_mail_reply_even_with_a_mention(cb: Callboard) -> None:
+    _send(cb)
+    assert cb("--as", "utu", "attention", THREAD, "mute").code == 0
+    assert cb("--as", "enki", "mail", "reply", "cb_000000000001", "@utu now", "--urgent").code == 0
+    assert _receipts("cb_000000000003") == [
+        ("nanna", "idle", "pending"),
+        ("niels", "none", None),
+        ("utu", "none", None),
+    ]

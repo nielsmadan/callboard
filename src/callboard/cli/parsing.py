@@ -2,10 +2,13 @@ import argparse
 import re
 from collections.abc import Callable, Sequence
 from datetime import date
+from itertools import pairwise
 from pathlib import Path
 from typing import Any, NoReturn
 
 from callboard.errors import CallboardError
+from callboard.models import MAX_SEQ
+from callboard.refs import MESSAGE_ID
 
 
 class _Parser(argparse.ArgumentParser):
@@ -17,9 +20,15 @@ class _Parser(argparse.ArgumentParser):
 
 
 AS_HELP = "act as this handle"
+ATTENTION_LEVELS = ("all", "mentions", "mute")
 SECURITY_CONSENT = (
-    "send message subjects, bodies and attachment filenames to the screening provider"
+    "send message subjects, bodies, attachment filenames and group descriptions"
+    " to the screening provider"
 )
+DESCRIBE_DASH_HINT = (
+    "; a TEXT that starts with '-' goes after --, as in: callboard group describe ops -- -x"
+)
+DESCRIPTION_DASH_HINT = "; a TEXT that starts with '-' is written --description=-x"
 SEARCH_DASH_HINT = "; a QUERY that starts with '-' goes after --, as in: callboard search -- -x"
 DASH_HINT = "; a TEXT that starts with '-' goes after --, as in: callboard dm nanna -- -x"
 
@@ -132,7 +141,6 @@ def _add_session_commands(commands: "argparse._SubParsersAction[_Parser]") -> No
 MAX_LIMIT = 1_000_000
 MAX_ADMIN_LIMIT = 500
 MAX_SEARCH_LIMIT = 500
-MAX_SEQ = 2**63 - 1
 MIN_INTERVAL = 0.05
 MAX_INTERVAL = 10.0
 
@@ -173,6 +181,38 @@ def _day(text: str) -> str:
     raise argparse.ArgumentTypeError(f"must be a UTC date as YYYY-MM-DD, got '{text}'")
 
 
+def _day_or_message(text: str) -> str:
+    return _message_id(text) if text.startswith("cb_") else _day(text)
+
+
+def _message_id(text: str) -> str:
+    if MESSAGE_ID.fullmatch(text):
+        return text
+    raise argparse.ArgumentTypeError(f"must be a message id as cb_…, got '{text}'")
+
+
+def _add_filters(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--since", type=_day, metavar="YYYY-MM-DD", help="only messages from this UTC day on"
+    )
+    parser.add_argument(
+        "--before",
+        type=_day_or_message,
+        metavar="DAY|MESSAGE",
+        help="only messages before this UTC day or message",
+    )
+    parser.add_argument(
+        "--after", type=_message_id, metavar="MESSAGE", help="only messages after this message"
+    )
+    parser.add_argument("--from", dest="sender", metavar="HANDLE", help="only messages from HANDLE")
+    parser.add_argument(
+        "--mentions", metavar="HANDLE", help="only group messages that mention HANDLE"
+    )
+    parser.add_argument(
+        "--replies-to", metavar="HANDLE", help="only replies to messages from HANDLE"
+    )
+
+
 def _handles(text: str) -> list[str]:
     return [handle.strip() for handle in text.split(",") if handle.strip()]
 
@@ -202,6 +242,7 @@ def _add_chat(commands: "argparse._SubParsersAction[_Parser]") -> None:
         "--remote-open", action="store_true", help="let participants on paired machines join"
     )
     create.add_argument("--project", metavar="P")
+    create.add_argument("--description", metavar="TEXT", help="what the group is for")
     create.add_argument("--json", action="store_true", help="print one JSON object")
     join = actions.add_parser("join", parents=[_as_flag()], help="join an open group")
     join.add_argument("name")
@@ -212,11 +253,22 @@ def _add_chat(commands: "argparse._SubParsersAction[_Parser]") -> None:
     listing.add_argument("--project", metavar="P", help="only groups of this project")
     listing.add_argument("--include-archived", action="store_true", help="list archived groups too")
     listing.add_argument("--json", action="store_true", help="print one JSON object")
-    for action, verb in (("add", "add a member"), ("remove", "remove a member")):
-        change = actions.add_parser(action, parents=[_as_flag()], help=verb)
-        change.add_argument("name")
-        change.add_argument("handle")
-        change.add_argument("--json", action="store_true", help="print one JSON object")
+    add = actions.add_parser("add", parents=[_as_flag()], help="add a member")
+    add.add_argument("name")
+    add.add_argument("handle")
+    add.add_argument("--json", action="store_true", help="print one JSON object")
+    remove = actions.add_parser(
+        "remove", parents=[_as_flag()], help="remove a member, or delete the group with --force"
+    )
+    remove.add_argument("name", metavar="NAME", help="the group")
+    remove.add_argument("handle", nargs="?", metavar="HANDLE", help="the member to remove")
+    remove.add_argument(
+        "--force",
+        action="store_true",
+        help="delete the group and its messages; needs --as HUMAN",
+    )
+    remove.add_argument("--json", action="store_true", help="print one JSON object")
+    _add_group_lifecycle(actions)
     send = actions.add_parser(
         "send", parents=[_as_flag()], help="post to a group; @handle rings a member"
     )
@@ -229,6 +281,28 @@ def _add_chat(commands: "argparse._SubParsersAction[_Parser]") -> None:
     )
     send.add_argument("--json", action="store_true", help="print one JSON object")
     _add_mail(commands)
+
+
+def _add_group_lifecycle(actions: "argparse._SubParsersAction[_Parser]") -> None:
+    for action, verb in (
+        ("info", "show a group's description, members and former names"),
+        ("leave", "leave a group"),
+    ):
+        change = actions.add_parser(action, parents=[_as_flag()], help=verb)
+        change.add_argument("name", metavar="NAME", help="the group")
+        change.add_argument("--json", action="store_true", help="print one JSON object")
+    rename = actions.add_parser(
+        "rename", parents=[_as_flag()], help="rename a group; the old name keeps resolving"
+    )
+    rename.add_argument("name", metavar="NAME", help="the group's current or former name")
+    rename.add_argument("new_name", metavar="NEW_NAME", help="the name it takes")
+    rename.add_argument("--json", action="store_true", help="print one JSON object")
+    describe = actions.add_parser(
+        "describe", parents=[_as_flag()], help='set a group\'s description; "" clears it'
+    )
+    describe.add_argument("name", metavar="NAME", help="the group")
+    describe.add_argument("text", metavar="TEXT", help='the description; "" clears it')
+    describe.add_argument("--json", action="store_true", help="print one JSON object")
 
 
 def _add_mail(commands: "argparse._SubParsersAction[_Parser]") -> None:
@@ -279,9 +353,31 @@ def _add_reading(commands: "argparse._SubParsersAction[_Parser]") -> None:
         "history", parents=[_as_flag()], help="print the latest messages of a conversation"
     )
     history.add_argument("ref", help="@handle, group:<name>, mail:<id> or a message id")
-    history.add_argument("--limit", type=_positive, default=20, metavar="N")
+    history.add_argument(
+        "--limit", type=_positive, default=20, metavar="N", help="how many messages, default 20"
+    )
+    _add_filters(history)
     history.add_argument("--json", action="store_true", help="print one JSON object")
+    thread = commands.add_parser(
+        "thread", parents=[_as_flag()], help="print the whole reply tree a message belongs to"
+    )
+    thread.add_argument("message_id", metavar="MESSAGE", help="any message in the thread")
+    thread.add_argument("--json", action="store_true", help="print one JSON object")
     _add_search(commands)
+    attention = commands.add_parser(
+        "attention", parents=[_as_flag()], help="choose which messages ring you, per conversation"
+    )
+    attention.add_argument(
+        "ref", nargs="?", metavar="REF", help="@handle, group:<name> or mail:<id>; omit to list"
+    )
+    attention.add_argument(
+        "level",
+        nargs="?",
+        choices=ATTENTION_LEVELS,
+        metavar="LEVEL",
+        help="all, mentions or mute; omit to show the current level",
+    )
+    attention.add_argument("--json", action="store_true", help="print one JSON object")
     receipts = commands.add_parser(
         "receipts", parents=[_as_flag()], help="ping and read state per recipient"
     )
@@ -300,20 +396,16 @@ def _add_search(commands: "argparse._SubParsersAction[_Parser]") -> None:
     search = commands.add_parser(
         "search", parents=[_as_flag()], help="find messages in your conversations by text"
     )
-    search.add_argument("query", metavar="QUERY", help="text to find, ignoring case")
+    search.add_argument(
+        "query", nargs="?", metavar="QUERY", help="text to find, ignoring case; omit to list"
+    )
     search.add_argument(
         "--in",
         dest="scope",
         metavar="REF",
         help="only this conversation: @handle, group:<name> or mail:<id>",
     )
-    search.add_argument("--from", dest="sender", metavar="HANDLE", help="only messages from HANDLE")
-    search.add_argument(
-        "--since", type=_day, metavar="YYYY-MM-DD", help="only messages from this UTC day on"
-    )
-    search.add_argument(
-        "--before", type=_day, metavar="YYYY-MM-DD", help="only messages before this UTC day"
-    )
+    _add_filters(search)
     search.add_argument(
         "--has-attachment", action="store_true", help="only messages with attachments"
     )
@@ -325,7 +417,7 @@ def _add_search(commands: "argparse._SubParsersAction[_Parser]") -> None:
         type=_within(MAX_SEARCH_LIMIT),
         default=50,
         metavar="N",
-        help=f"how many matches, at most {MAX_SEARCH_LIMIT}",
+        help=f"how many matches, default 50, at most {MAX_SEARCH_LIMIT}",
     )
     search.add_argument("--json", action="store_true", help="print one JSON object")
 
@@ -467,11 +559,15 @@ def _utf8(argument: str) -> bool:
 
 
 SEARCH_FLAGS = frozenset(
-    {"--", "--as", "--json", "--in", "--from", "--since", "--before"}
-    | {"--has-attachment", "--include-archived", "--limit"}
+    {"--", "--as", "--json", "--in", "--from", "--since", "--before", "--after"}
+    | {"--has-attachment", "--include-archived", "--limit", "--mentions", "--replies-to"}
+)
+DESCRIBE_FLAGS = frozenset({"--", "--as", "--json", "-h", "--help"})
+CREATE_FLAGS = frozenset(
+    {"--as", "--members", "--open", "--project", "--description", "--json", "-h", "--help"}
 )
 TEXT_COMMANDS = (("dm",), ("invite",), ("group", "send"), ("mail", "send"), ("mail", "reply"))
-PRIVATE_COMMANDS = (*TEXT_COMMANDS, ("search",))
+PRIVATE_COMMANDS = (*TEXT_COMMANDS, ("search",), ("group", "create"), ("group", "describe"))
 
 
 def _words(argv: Sequence[str]) -> list[str]:
@@ -487,15 +583,16 @@ def _words(argv: Sequence[str]) -> list[str]:
     return words
 
 
+def _dash_word(word: str, known: frozenset[str]) -> bool:
+    return word.startswith("-") and word.split("=", 1)[0] not in known
+
+
 def _dash_query(argv: Sequence[str], message: str) -> bool:
-    missing = message == "the following arguments are required: QUERY"
+    unknown = message.startswith("unrecognized arguments: ")
     return (
-        missing
+        unknown
         and private_operation(argv) == ("search",)
-        and any(
-            argument.startswith("-") and argument.split("=", 1)[0] not in SEARCH_FLAGS
-            for argument in argv
-        )
+        and any(_dash_word(argument, SEARCH_FLAGS) for argument in argv)
     )
 
 
@@ -503,6 +600,26 @@ def _dash_text(argv: Sequence[str], message: str) -> bool:
     unknown = message.removeprefix("unrecognized arguments: ")
     single = unknown != message and unknown.startswith("-") and not unknown.startswith("--")
     return single and text_operation(argv) is not None
+
+
+def _dash_description(argv: Sequence[str], message: str) -> str | None:
+    operation = private_operation(argv)
+    if (
+        message == "the following arguments are required: TEXT"
+        and operation == ("group", "describe")
+        and any(_dash_word(argument, DESCRIBE_FLAGS) for argument in argv)
+    ):
+        return DESCRIBE_DASH_HINT
+    if (
+        message == "argument --description: expected one argument"
+        and operation == ("group", "create")
+        and any(
+            flag == "--description" and _dash_word(value, CREATE_FLAGS)
+            for flag, value in pairwise(argv)
+        )
+    ):
+        return DESCRIPTION_DASH_HINT
+    return None
 
 
 def _operation(argv: Sequence[str], commands: Sequence[tuple[str, ...]]) -> tuple[str, ...] | None:
@@ -526,6 +643,9 @@ def parse(argv: Sequence[str]) -> argparse.Namespace:
     except CallboardError as error:
         if error.code == "usage" and _dash_query(argv, str(error)):
             raise CallboardError(f"{error}{SEARCH_DASH_HINT}", code="usage") from error
+        hint = _dash_description(argv, str(error)) if error.code == "usage" else None
+        if hint is not None:
+            raise CallboardError(f"{error}{hint}", code="usage") from error
         if error.code != "usage" or not _dash_text(argv, str(error)):
             raise
         raise CallboardError(f"{error}{DASH_HINT}", code="usage") from error

@@ -8,6 +8,7 @@
     "kind": "dm",
     "name": null,
     "subject": null,
+    "description": null,
     "project": null,
     "archived": false,
     "created_by": "studio/alex",
@@ -16,6 +17,7 @@
       "enki",
       "studio/alex"
     ],
+    "aliases": [],
     "messages": 2,
     "first_seq": 1,
     "last": {

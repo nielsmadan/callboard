@@ -15,12 +15,14 @@ from callboard.cli.parsing import PRIVATE_COMMANDS, json_requested, parse, priva
 from callboard.cli.presentation import report_error
 from callboard.cli.reading import (
     attachment,
+    attention,
     conversations,
     history,
     inbox,
     read,
     receipts,
     search,
+    thread,
 )
 from callboard.cli.security import security
 from callboard.cli.sessions import sessions
@@ -34,6 +36,7 @@ COMMANDS: Mapping[str, Command] = {
     "admin": admin,
     "archive": archive,
     "attachment": attachment,
+    "attention": attention,
     "conversations": conversations,
     "dm": dm,
     "doctor": doctor,
@@ -52,6 +55,7 @@ COMMANDS: Mapping[str, Command] = {
     "search": search,
     "security": security,
     "sessions": sessions,
+    "thread": thread,
     "who": who,
 }
 

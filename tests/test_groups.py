@@ -894,7 +894,7 @@ def test_historical_audience_is_per_handle_and_undelivered_copies_are_canceled(
     ]
 
 
-def test_disconnected_submissions_reconcile_idempotently_and_keep_home_order(
+def test_disconnected_submissions_reconcile_idempotently_and_keep_home_positions(
     nodes: tuple[Network, Machine, Machine, Machine],
 ) -> None:
     network, home, studio, shed = nodes
@@ -927,16 +927,21 @@ def test_disconnected_submissions_reconcile_idempotently_and_keep_home_order(
     ]
     assert studio.ok("federation", "sync")["peers"][0]["outbox"]["completed"] == 2
     home.ok("federation", "sync")
-    for node, ref in ((home, LOCAL), (studio, REMOTE), (shed, REMOTE)):
+    for node, ref in ((home, LOCAL), (shed, REMOTE)):
         history = node.history("sam", ref)
-        assert [item["body"] for item in history] == [
-            "home orders this first",
-            "offline post",
-            "pending reply",
+        assert [(item["body"], item["group_position"]) for item in history] == [
+            ("home orders this first", 4),
+            ("offline post", 5),
+            ("pending reply", 6),
         ]
         assert history[2]["parent_id"] == history[1]["id"]
-        assert [item["group_position"] for item in history] == [4, 5, 6]
-    assert [item["id"] for item in studio.history("sam")[1:]] == [pending, child]
+    local = studio.history("sam", REMOTE)
+    assert [(item["id"], item["group_position"]) for item in local[:2]] == [
+        (pending, 5),
+        (child, 6),
+    ]
+    assert (local[2]["body"], local[2]["group_position"]) == ("home orders this first", 4)
+    assert local[1]["parent_id"] == local[0]["id"]
     observed = studio.ok("admin", "history", REMOTE)["messages"]
     assert [(item["seq"], item["id"], item["submission"]["state"]) for item in observed[:2]] == [
         (1, pending, "received"),
@@ -1718,3 +1723,115 @@ def test_sync_identifies_a_rejected_membership_request(
             "error": "unknown_handle",
         }
     ]
+
+
+def _usage(machine: Machine, message: str, *argv: str) -> None:
+    refused = machine.call(*argv)
+    assert (refused.code, refused.json()["error"]) == (2, {"code": "usage", "message": message})
+
+
+def test_lifecycle_commands_work_only_on_groups_never_shared(
+    nodes: tuple[Network, Machine, Machine, Machine],
+) -> None:
+    _, home, studio, _ = nodes
+    _create(home, "studio/sam")
+    home.ok("federation", "sync")
+    home.join("niels")
+    shared = "group:ops is shared with paired machines (home laptop); {} works only on groups never shared"
+    _usage(home, shared.format("group rename"), "--as", "sam", "group", "rename", "ops", "crew")
+    _usage(home, shared.format("group describe"), "--as", "sam", "group", "describe", "ops", "x")
+    _usage(
+        home,
+        shared.format("group remove --force"),
+        "--as",
+        "niels",
+        "group",
+        "remove",
+        "ops",
+        "--force",
+    )
+    _usage(
+        studio,
+        "group:laptop/ops is shared with paired machines (home laptop);"
+        " group rename works only on groups never shared",
+        "--as",
+        "sam",
+        "group",
+        "rename",
+        "laptop/ops",
+        "mine",
+    )
+    _usage(
+        home,
+        "--description works only on groups never shared with paired machines",
+        "--as",
+        "sam",
+        "group",
+        "create",
+        "crew",
+        "--members",
+        "studio/sam",
+        "--description",
+        "release crew",
+    )
+    assert home.as_("sam", "group", "info", "ops")["group"]["name"] == "ops"
+
+
+def test_leaving_a_remote_group_is_queued_at_its_home(
+    nodes: tuple[Network, Machine, Machine, Machine],
+) -> None:
+    _, home, studio, _ = nodes
+    _create(home, "studio/sam")
+    home.ok("federation", "sync")
+    left = studio.as_("sam", "group", "leave", "laptop/ops")
+    assert (left["conversation"], left["handle"], left["queued"]) == (
+        "group:laptop/ops",
+        "sam",
+        True,
+    )
+    studio.ok("federation", "sync")
+    home.ok("federation", "sync")
+    later = _send(home, "after the leave")
+    assert home.rows("SELECT recipient FROM receipts WHERE message_id = ?", later) == []
+    _error(studio, "not_a_member", "--as", "sam", "group", "send", "laptop/ops", "still here?")
+
+
+def test_attention_decides_the_ring_of_federated_group_posts(
+    nodes: tuple[Network, Machine, Machine, Machine],
+) -> None:
+    _, home, studio, shed = nodes
+    home.join("lee", "lee-route")
+    _create(home, "lee", "studio/sam", "shed/sam")
+    home.ok("federation", "sync")
+    home.as_("lee", "attention", "group:ops", "mute")
+    studio.as_("sam", "attention", "group:laptop/ops", "all")
+    _send(studio, "@laptop/lee @laptop/sam status", group="laptop/ops")
+    studio.ok("federation", "sync")
+    pings = home.rows(
+        "SELECT r.recipient, r.ping FROM receipts AS r JOIN messages AS m ON m.id = r.message_id"
+        " WHERE m.body = '@laptop/lee @laptop/sam status' AND r.recipient IN ('lee', 'sam')"
+        " ORDER BY r.recipient"
+    )
+    assert pings == [("lee", "none"), ("sam", "idle")]
+    _send(home, "plain update")
+    home.ok("federation", "sync")
+    for node, ping in ((studio, "idle"), (shed, "none")):
+        assert node.rows(
+            "SELECT r.ping FROM receipts AS r JOIN messages AS m ON m.id = r.message_id"
+            " WHERE m.body = 'plain update' AND r.recipient = 'sam'"
+        ) == [(ping,)]
+
+
+def test_attention_decides_the_ring_of_an_incoming_federated_direct_message(
+    nodes: tuple[Network, Machine, Machine, Machine],
+) -> None:
+    _, home, studio, _ = nodes
+    home.as_("sam", "attention", "@studio/sam", "mute")
+    studio.ok("federation", "sync")
+    studio.as_("sam", "dm", "laptop/sam", "quiet one")
+    studio.as_("sam", "dm", "laptop/sam", "urgent one", "--now")
+    studio.ok("federation", "sync")
+    assert home.rows(
+        "SELECT m.body, r.ping FROM receipts AS r JOIN messages AS m ON m.id = r.message_id"
+        " WHERE r.recipient = 'sam' ORDER BY m.seq"
+    ) == [("quiet one", "none"), ("urgent one", "now")]

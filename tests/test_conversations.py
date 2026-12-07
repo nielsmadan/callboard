@@ -83,3 +83,17 @@ def test_conversations_needs_a_known_caller_and_changes_nothing(cb: Callboard) -
     )
     assert cb("--as", "nanna", "conversations").code == 0
     assert (history_rows(), archived_state()) == before
+
+
+def test_search_archive_and_restore_follow_a_former_group_name(cb: Callboard) -> None:
+    archive_scenario(cb)
+    assert cb("--as", "enki", "group", "rename", "ops", "standup").code == 0
+    found = cb("--as", "nanna", "search", "review", "--in", "group:ops", "--json").json()
+    assert [(hit["conversation_id"], hit["message_id"]) for hit in found["matches"]] == [
+        ("group:standup", "cb_000000000002")
+    ]
+    assert cb("--as", "operator", "archive", "group:ops") == (0, "archived group:standup\n", "")
+    assert ("group:standup", 1) in archived_state()
+    restored = cb("--as", "operator", "restore", "group:ops", "--json").json()
+    assert (restored["conversation_id"], restored["archived"]) == ("group:standup", False)
+    assert ("group:standup", 0) in archived_state()

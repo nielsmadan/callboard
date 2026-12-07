@@ -5,15 +5,16 @@ User guides:
 - [README](../README.md): what callboard is and the command list.
 - [Getting started](user/getting-started.md): requirements, joining, humans, the agent skill,
   files and configuration.
-- [Chat](user/chat.md): direct messages, groups, finding groups, searching, reading,
-  receipts, attachments, pings.
+- [Chat](user/chat.md): direct messages, groups and their lifecycle, finding groups,
+  searching, catching up, attention, reading, receipts, attachments, pings.
 - [Federation](user/federation.md): SSH pairing and the macOS or Linux delivery worker.
 - [Mail](user/mail.md): threads with a subject, to and cc.
 - [Message screening](user/security.md) covers setup, thresholds and checker failures.
 - [JSON output](user/json.md): the `--json` contract, exit codes and error codes.
 - [Admin](user/admin.md): `admin conversations`, `admin history` and `admin watch`, which
-  observe conversations on this machine and mark nothing read, and `archive` and `restore`, which
-  move a finished conversation out of the default listings and back.
+  observe conversations on this machine and mark nothing read, `archive` and `restore`, which
+  move a finished conversation out of the default listings and back, and `group remove --force`,
+  which deletes a local group with its messages.
 
 App:
 
@@ -39,6 +40,12 @@ For builders:
   identity, delivery, shared group authority and the observer's scope.
 - [0006 — Finding, archiving and searching conversations](decisions/0006-find-archive-search.md):
   shared archive, member-scoped discovery and search, and the live archive feed.
+- [0007 — Group lifecycle, attention and history filters](decisions/0007-lifecycle-attention-filters.md):
+  general history and search filters, per-recipient attention, renames with aliases, forced
+  delete and group descriptions, and the schema v7 upgrade. In the code, a group name or
+  conversation id passes through `conversations.canonical_id`, which follows a renamed group's
+  former names in `conversation_aliases`; `receipts.attended` decides each recipient's ring from
+  the attention level stored on their member row.
 - [Loadout snippets](handoff/loadout-snippets.md): installing the skill and allowing the commands
   through loadout; proposed, not applied.
 - [Live smoke](tests/smoke.md): the end-to-end run against real agents, and its record.

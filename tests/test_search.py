@@ -1,3 +1,4 @@
+import shlex
 from pathlib import Path
 from typing import Any
 
@@ -274,7 +275,8 @@ def test_no_matches_says_so(cb: Callboard) -> None:
         (["x", "--in", "ops"], "--in: 'ops' is not a conversation"),
         (["x", "--limit", "0"], "must be an integer from 1 to 500"),
         (["x", "--limit", "501"], "must be an integer from 1 to 500"),
-        ([], "the following arguments are required: QUERY"),
+        (["x", "--after", "ops"], "must be a message id as cb_"),
+        (["x", "--before", "cb_12345"], "must be a message id as cb_"),
     ],
 )
 def test_malformed_searches_are_usage_errors(cb: Callboard, argv: list[str], message: str) -> None:
@@ -290,17 +292,136 @@ def test_a_query_starting_with_a_dash_points_at_the_double_dash(cb: Callboard) -
     assert "use --force sparingly" in cb("--as", "nanna", "search", "--", "--force").out
 
 
-@pytest.mark.parametrize("argv", [["--limit=5"], ["--in=group:ops"], ["--"]])
-def test_a_missing_query_after_known_flags_gets_no_dash_hint(
-    cb: Callboard, argv: list[str]
-) -> None:
-    result = cb("--as", "nanna", "search", *argv)
-    assert (result.code, result.err) == (
-        2,
-        "callboard: the following arguments are required: QUERY\n",
-    )
+def test_an_unknown_flag_after_known_flags_gets_the_dash_hint(cb: Callboard) -> None:
+    result = cb("--as", "nanna", "search", "--limit=5", "--force")
+    assert (result.code, "callboard search -- -x" in result.err) == (2, True)
+
+
+def test_a_known_flag_alone_is_a_search_without_a_query(cb: Callboard) -> None:
+    sent = send(cb, "--as", "enki", "dm", "nanna", "anything at all")
+    assert ids(cb, "nanna", "--limit=5") == [sent]
 
 
 def test_search_needs_a_known_caller(cb: Callboard) -> None:
     result = cb("--as", "stranger", "search", "x", "--json")
     assert (result.code, result.json()["error"]["code"]) == (3, "unknown_handle")
+
+
+def test_without_a_query_the_newest_messages_come_first_from_the_start_of_the_body(
+    cb: Callboard,
+) -> None:
+    first = send(cb, "--as", "enki", "dm", "nanna", "first " + "x" * 300)
+    second = send(cb, "--as", "utu", "dm", "nanna", "second")
+    send(cb, "--as", "enki", "dm", "nanna", f"{FLAG} hidden")
+    _, mail_id = mail(cb, "plan", "mail body")
+
+    found = matches(cb, "nanna")
+
+    assert [item["message_id"] for item in found] == [mail_id, second, first]
+    assert found[-1]["preview"] == "first " + "x" * 133 + "…"
+    assert matches(cb, "nanna", "--limit", "1")[0]["message_id"] == found[0]["message_id"]
+
+
+def test_without_a_query_archived_conversations_stay_out(cb: Callboard) -> None:
+    kept = send(cb, "--as", "utu", "dm", "nanna", "kept")
+    send(cb, "--as", "enki", "dm", "nanna", "archived")
+    assert cb("--as", "niels", "archive", "dm:enki:nanna").code == 0
+    assert ids(cb, "nanna") == [kept]
+
+
+def test_mentions_alone_finds_group_posts_that_tag_the_handle(cb: Callboard) -> None:
+    assert cb("--as", "enki", "group", "create", "ops", "--members", "nanna,utu").code == 0
+    tagged = send(cb, "--as", "enki", "group", "send", "ops", "@utu look")
+    send(cb, "--as", "enki", "group", "send", "ops", "plain")
+    assert ids(cb, "nanna", "--mentions", "utu") == [tagged]
+
+
+def test_search_pages_backwards_and_forwards(cb: Callboard) -> None:
+    sent = [send(cb, "--as", "enki", "dm", "nanna", f"note {n}") for n in range(5)]
+
+    page = cb("--as", "nanna", "search", "note", "--limit", "2", "--json").json()
+    assert ([m["message_id"] for m in page["matches"]], page["more"]) == (sent[:2:-1], True)
+
+    hint = cb("--as", "nanna", "search", "note", "--limit", "2").out.splitlines()[-1]
+    assert hint == f"older messages: callboard --as nanna search note --limit 2 --before {sent[3]}"
+
+    ahead = cb("--as", "nanna", "search", "note", "--after", sent[1], "--limit", "2")
+    assert ahead.out.splitlines()[-1] == (
+        f"newer messages: callboard --as nanna search note --limit 2 --after {sent[3]}"
+    )
+    last = cb("--as", "nanna", "search", "note", "--after", sent[2], "--json").json()
+    assert ([m["message_id"] for m in last["matches"]], last["more"]) == (sent[:2:-1], False)
+
+
+def test_a_bound_in_a_conversation_the_caller_is_not_in_is_refused(cb: Callboard) -> None:
+    other = send(cb, "--as", "enki", "dm", "utu", "private")
+    result = cb("--as", "nanna", "search", "--before", other, "--json")
+    assert (result.code, result.json()["error"]["code"]) == (3, "not_a_member")
+
+
+def follow(cb: Callboard, out: str) -> list[str]:
+    hint = out.splitlines()[-1].split(": ", 1)[1]
+    result = cb(*shlex.split(hint)[1:])
+    assert result.code == 0, result.err
+    return [line.split()[0] for line in result.out.splitlines() if line.startswith("cb_")]
+
+
+def test_a_hint_repeats_every_search_flag_and_quotes_the_query(
+    cb: Callboard, tmp_path: Path
+) -> None:
+    (tmp_path / "notes.txt").write_text("notes")
+    assert cb("--as", "enki", "group", "create", "ops", "--members", "nanna,utu").code == 0
+    root = send(cb, "--as", "utu", "group", "send", "ops", "start")
+    replies = [
+        send(
+            cb,
+            "--as",
+            "enki",
+            "group",
+            "send",
+            "ops",
+            f"two words @nanna {n}",
+            "--reply-to",
+            root,
+            "--attach",
+            "notes.txt",
+        )
+        for n in range(2)
+    ]
+    out = cb(
+        "--as",
+        "nanna",
+        "search",
+        "two words",
+        "--in",
+        "group:ops",
+        "--since",
+        "2026-12-01",
+        "--from",
+        "enki",
+        "--mentions",
+        "nanna",
+        "--replies-to",
+        "utu",
+        "--has-attachment",
+        "--include-archived",
+        "--limit",
+        "1",
+    ).out
+    assert out.splitlines()[-1] == (
+        "older messages: callboard --as nanna search 'two words' --in group:ops"
+        " --since 2026-12-01 --from enki --mentions nanna --replies-to utu --has-attachment"
+        f" --include-archived --limit 1 --before {replies[1]}"
+    )
+    assert follow(cb, out) == replies[:1]
+
+
+def test_a_hint_for_a_query_starting_with_a_dash_ends_with_the_double_dash(
+    cb: Callboard,
+) -> None:
+    sent = [send(cb, "--as", "enki", "dm", "nanna", f"-x flag {n}") for n in range(2)]
+    out = cb("--as", "nanna", "search", "--limit", "1", "--", "-x").out
+    assert out.splitlines()[-1] == (
+        f"older messages: callboard --as nanna search --limit 1 --before {sent[1]} -- -x"
+    )
+    assert follow(cb, out) == sent[:1]

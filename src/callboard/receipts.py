@@ -2,11 +2,14 @@
 import json
 import sqlite3
 from collections.abc import Mapping, Sequence
+from typing import Literal
 
 from callboard.conversations import conversation_of
 from callboard.federation_store import enqueue_reads
 from callboard.group_store import CALLER_CAN_READ_POST, GROUP_POST_JOINS
 from callboard.models import (
+    Attention,
+    ConversationKind,
     Delivery,
     DestinationDelivery,
     InboxEntry,
@@ -14,11 +17,30 @@ from callboard.models import (
     Notification,
     Ping,
     Receipt,
+    attention_level,
 )
 
 
 def ring_level(*, now: bool) -> Notification:
     return "now" if now else "idle"
+
+
+def attended[P: Ping](
+    kind: ConversationKind,
+    level: Attention | None,
+    *,
+    requested: P,
+    mentioned: bool,
+    silenced: bool,
+) -> P | Literal["none", "now"]:
+    if silenced:
+        return "none"
+    if requested == "now":
+        return "now"
+    effective = attention_level(kind, level)
+    if effective == "all" or (effective == "mentions" and mentioned):
+        return requested
+    return "none"
 
 
 def ping_for(level: Ping, route: str | None) -> Ping:

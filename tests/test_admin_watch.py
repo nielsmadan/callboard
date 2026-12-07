@@ -902,3 +902,89 @@ def test_watch_reads_an_unmigrated_store_without_changing_it() -> None:
         assert conn.execute("SELECT value FROM meta WHERE key = 'schema_version'").fetchone() == (
             str(len(MIGRATIONS) - 1),
         )
+
+
+def renames(cb: Callboard, *names: str) -> Step:
+    def step() -> None:
+        for old, new in itertools.pairwise(names):
+            ok(cb, "--as", "enki", "group", "rename", old, new)()
+
+    return step
+
+
+@pytest.mark.usefixtures("scenario")
+def test_a_rename_emits_a_snapshot_with_the_alias(cb: Callboard) -> None:
+    events, _ = watched(renames(cb, "ops", "standup"))
+    assert [event["event"] for event in events] == ["snapshot", "snapshot"]
+    renamed = summary(events[1], "group:standup")
+    assert (renamed["name"], renamed["aliases"], renamed["messages"]) == (
+        "standup",
+        ["group:ops"],
+        2,
+    )
+
+
+@pytest.mark.usefixtures("scenario")
+def test_a_rename_out_and_back_between_ticks_emits_a_snapshot(cb: Callboard) -> None:
+    events, _ = watched(renames(cb, "ops", "standup", "ops"))
+    assert [event["event"] for event in events] == ["snapshot", "snapshot"]
+    assert summary(events[1], "group:ops")["aliases"] == ["group:standup"]
+
+
+@pytest.mark.usefixtures("scenario")
+def test_a_description_change_emits_a_snapshot(cb: Callboard) -> None:
+    events, _ = watched(ok(cb, "--as", "enki", "group", "describe", "ops", "release train"))
+    assert [event["event"] for event in events] == ["snapshot", "snapshot"]
+    assert summary(events[1], "group:ops")["description"] == "release train"
+
+
+@pytest.mark.usefixtures("scenario")
+def test_a_forced_delete_emits_a_snapshot_without_the_group(cb: Callboard) -> None:
+    def delete() -> None:
+        seed(("operator", None))
+        ok(cb, "group", "remove", "ops", "--force", "--as", "operator")()
+
+    events, _ = watched(delete)
+    assert [event["event"] for event in events] == ["snapshot", "snapshot"]
+    assert [item["id"] for item in events[1]["conversations"]] == ["dm:enki:nanna"]
+
+
+@pytest.mark.usefixtures("scenario")
+def test_a_group_deleted_and_recreated_within_one_tick_emits_a_snapshot(cb: Callboard) -> None:
+    def recreate() -> None:
+        seed(("operator", None))
+        ok(cb, "group", "remove", "ops", "--force", "--as", "operator")()
+        ok(cb, "--as", "enki", "group", "create", "ops", "--members", "nanna,niels")()
+        insert("group:ops", "enki", ["fresh start"])
+
+    events, _ = watched(recreate)
+    assert [event["event"] for event in events] == ["snapshot", "snapshot"]
+    recreated = summary(events[1], "group:ops")
+    assert (recreated["messages"], recreated["last"]["preview"]) == (1, "fresh start")
+
+
+def test_watch_reads_a_version_16_store_without_changing_it() -> None:
+    path = store()
+    path.parent.mkdir(parents=True)
+    with closing(connect(path)) as conn:
+        migrate(conn, MIGRATIONS[:16])
+        join_participant(conn, "enki", "human", None, CLOCK)
+        conn.execute(
+            "INSERT INTO conversations (id, kind, name, created_by, created_at)"
+            " VALUES ('group:ops', 'group', 'ops', 'enki', ?)",
+            (CLOCK,),
+        )
+        conn.execute(
+            "INSERT INTO members (conversation_id, handle, role, joined_at)"
+            " VALUES ('group:ops', 'enki', 'member', ?)",
+            (CLOCK,),
+        )
+    insert("group:ops", "enki", ["kickoff"])
+    events, _ = watched(lambda: insert("group:ops", "enki", ["later"]))
+    assert [event["event"] for event in events] == ["snapshot", "messages"]
+    found = summary(events[1], "group:ops")
+    assert (found["description"], found["aliases"], found["messages"]) == (None, [], 2)
+    with closing(sqlite3.connect(path)) as conn:
+        assert conn.execute("SELECT value FROM meta WHERE key = 'schema_version'").fetchone() == (
+            "16",
+        )

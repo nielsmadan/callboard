@@ -601,6 +601,47 @@ def test_a_dash_text_error_names_the_double_dash(capsys: pytest.CaptureFixture[s
     )
 
 
+def test_a_dash_description_error_names_how_to_pass_it(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    assert _callboard("--as", "niels", "group", "describe", "ops", "-x") == 2
+    describe = capsys.readouterr().err
+    assert _callboard("--as", "niels", "group", "create", "ops", "--description", "-x") == 2
+    create = capsys.readouterr().err
+    assert describe == (
+        "callboard: the following arguments are required: TEXT; a TEXT that starts with '-'"
+        " goes after --, as in: callboard group describe ops -- -x\n"
+    )
+    assert create == (
+        "callboard: argument --description: expected one argument; a TEXT that starts with '-'"
+        " is written --description=-x\n"
+    )
+
+
+@pytest.mark.parametrize(
+    ("argv", "message"),
+    [
+        (["group", "describe", "ops"], "the following arguments are required: TEXT"),
+        (
+            ["group", "create", "ops", "--description"],
+            "argument --description: expected one argument",
+        ),
+        (
+            ["group", "create", "ops", "--description", "--open"],
+            "argument --description: expected one argument",
+        ),
+    ],
+)
+def test_a_missing_description_without_a_dash_value_gets_the_plain_error(
+    capsys: pytest.CaptureFixture[str], argv: list[str], message: str
+) -> None:
+    assert _callboard("--as", "niels", *argv) == 2
+    plain = capsys.readouterr().err
+    assert _callboard("--as", "niels", *argv, "--json") == 2
+    error = json.loads(capsys.readouterr().out)["error"]
+    assert (plain, error["message"]) == (f"callboard: {message}\n", message)
+
+
 def test_join_json_names_the_participant_and_what_it_replaced(
     bellhop: FakeBellhop, capsys: pytest.CaptureFixture[str]
 ) -> None:

@@ -7,7 +7,7 @@ from contextlib import closing
 from dataclasses import dataclass
 
 from callboard.attachments import attachments_of
-from callboard.conversations import conversation_of
+from callboard.conversations import aliases_of, canonical_id, conversation_of
 from callboard.group_store import GROUP_POST_JOINS
 from callboard.messages import message_of
 from callboard.models import (
@@ -26,7 +26,14 @@ from callboard.models import (
     StatusBatch,
 )
 from callboard.receipts import delivery_details
-from callboard.store import has_archive, has_screening_audit, read_transaction, schema_version
+from callboard.store import (
+    has_aliases,
+    has_archive,
+    has_description,
+    has_screening_audit,
+    read_transaction,
+    schema_version,
+)
 
 MAX_BATCH = 200
 MAX_BODY_BYTES = 4_000_000
@@ -229,6 +236,7 @@ def _summaries(
         (json.dumps([last for _, _, last in stats.values()]),),
     ).fetchall()
     lasts = {item.message.conversation_id: item for item in _sequenced(conn, scope, last_rows)}
+    aliases = aliases_of(conn, [item.id for item in conversations])
     return [
         ConversationSummary(
             item,
@@ -236,6 +244,7 @@ def _summaries(
             stats[item.id][0] if item.id in stats else 0,
             stats[item.id][1] if item.id in stats else None,
             lasts.get(item.id),
+            aliases[item.id],
         )
         for item in conversations
     ]
@@ -295,7 +304,8 @@ def page(
 ) -> Page | None:
     with read_transaction(conn):
         scope = _Scope(conn)
-        found = _visible_conversation(conn, scope, conversation_id)
+        current = canonical_id(conn, conversation_id)
+        found = _visible_conversation(conn, scope, current)
         if found is None:
             return None
         summary = _summaries(conn, scope, [conversation_of(found)])[0] if include_summary else None
@@ -305,13 +315,13 @@ def page(
                 f"""SELECT m.* {scope.message_fields} FROM messages AS m {scope.message_joins}
                     WHERE m.conversation_id = :conversation {seek}
                     AND {scope.visible_message} ORDER BY m.seq DESC LIMIT :limit""",
-                {"conversation": conversation_id, "before": before, "limit": limit + 1},
+                {"conversation": current, "before": before, "limit": limit + 1},
             )
         ) as rows:
             selected, more = _capped(rows, limit)
         items = _sequenced(conn, scope, list(reversed(selected)))
         files = attachments_of(conn, [item.message.id for item in items])
-    return Page(summary, items, files, more)
+    return Page(found["id"], summary, items, files, more)
 
 
 def message_statuses(
@@ -340,18 +350,29 @@ def _fingerprint(conn: sqlite3.Connection) -> str:
     scope = _Scope(conn)
     digest = hashlib.sha256()
     digest.update(str(scope.version).encode())
+    description = "c.description" if has_description(conn) else "NULL"
     conversations = conn.execute(
-        "SELECT c.id, c.created_at FROM conversations AS c"
+        f"SELECT c.id, c.created_at, {description} FROM conversations AS c"
         f" WHERE {scope.visible_conversation} ORDER BY c.id"
     ).fetchall()
+    firsts = conn.execute(
+        "SELECT c.id, (SELECT min(m.seq) FROM messages m WHERE m.conversation_id = c.id)"
+        " FROM conversations c WHERE c.id IN (SELECT value FROM json_each(?)) ORDER BY c.id",
+        (json.dumps([row["id"] for row in conversations]),),
+    )
     members = conn.execute(
         """SELECT conversation_id, handle FROM members
            WHERE conversation_id IN (SELECT value FROM json_each(?))
            ORDER BY conversation_id, handle""",
         (json.dumps([row["id"] for row in conversations]),),
     )
-    digest.update(json.dumps([[*row] for row in conversations]).encode())
-    digest.update(json.dumps([[*row] for row in members]).encode())
+    aliases = (
+        conn.execute("SELECT alias, conversation_id FROM conversation_aliases ORDER BY alias")
+        if has_aliases(conn)
+        else ()
+    )
+    for rows in (conversations, firsts, members, aliases):
+        digest.update(json.dumps([[*row] for row in rows]).encode())
     return digest.hexdigest()
 
 

@@ -282,11 +282,11 @@ for a new one. `displaced` lists other handles this session held, which lose the
 handles it deactivated. Both lists are sorted by handle. An incomplete route inventory gives
 `bellhop_failed` before the sweep is applied.
 
-## `callboard group create|join|add|remove … --json`
+## `callboard group create|join|add|remove|leave … --json`
 
 ```json
 {"schema_version": 1, "status": "ok", "warnings": [], "conversation": "group:release", "name": "release",
- "project": "callboard", "open": false, "members": ["enki", "nanna"]}
+ "project": "callboard", "description": "release train", "open": false, "members": ["enki", "nanna"]}
 {"schema_version": 1, "status": "ok", "warnings": [], "conversation": "group:ops", "handle": "utu", "joined": true}
 {"schema_version": 1, "status": "ok", "warnings": [], "conversation": "group:release", "handle": "niels", "added": true}
 {"schema_version": 1, "status": "ok", "warnings": [], "conversation": "group:release", "handle": "niels", "group_deleted": false}
@@ -294,11 +294,57 @@ handles it deactivated. Both lists are sorted by handle. An incomplete route inv
 
 A top-level `conversation` is a conversation id string, as in the send output below (only
 `admin history` puts a whole summary there); message objects name the same id `conversation_id`. `create` returns the group's name, project,
-whether it is `open`, and sorted members. `join` says whether the caller was added (`false` when
+description (`null` when none), whether it is `open`, and sorted members. `join` says whether the caller was added (`false` when
 it was already a member); a closed group fails with `group_closed` (exit 1) and a missing one
 with `conversation_not_found` (exit 3). `add` says whether the handle was added
-(`false` when it was already a member). `remove` says whether the group was deleted because its
-last member left.
+(`false` when it was already a member). `remove` and `leave` say whether the group was deleted
+because its last member left; `leave` names the caller as `handle`.
+
+`group remove NAME --force --as HUMAN` has no `handle` and returns how many messages went with
+the group:
+
+```json
+{"schema_version": 1, "status": "ok", "warnings": [], "conversation": "group:x", "group_deleted": true, "messages": 0}
+```
+
+A missing `--as`, or an agent handle, is `usage` (exit 2); an unknown group is
+`conversation_not_found`.
+
+## `callboard group describe <name> <text> --json` and `group rename --json`
+
+```json
+{"schema_version": 1, "status": "ok", "warnings": [], "conversation": "group:release", "description": "cut and tag 0.2"}
+{"schema_version": 1, "status": "ok", "warnings": [], "conversation": "group:ship", "previous": "group:release", "aliases": ["group:release"]}
+```
+
+`describe` returns the stored description, or `null` after an empty text cleared it. A
+description over 1,000 characters is `usage` (exit 2); one that screening flags or rejects is
+`screening_rejected` (exit 1) and is not stored. `rename` returns the new id as `conversation`,
+the id the caller named as `previous` and every former id of the group, sorted, as `aliases`. A
+name that is taken or reserved by another group's former name is `group_exists` (exit 1).
+
+## `callboard group info <name> --json`
+
+```json
+{"schema_version": 1, "status": "ok", "warnings": [], "group": {"conversation": "group:release",
+ "name": "release", "description": null, "project": "callboard", "open": false, "joined": true,
+ "created_by": "enki", "created_at": "2026-12-07T09:05:51Z", "archived": false,
+ "members": ["enki", "nanna", "utu"], "aliases": ["group:ship"], "messages": 5, "attention": "all"}}
+```
+
+`aliases` lists former ids. `members` and `attention` are `null` for an open group the caller has
+not joined; a closed group the caller is not in is `conversation_not_found` (exit 3).
+`attention` is the caller's effective level.
+
+## `callboard attention [<ref> [<level>]] --json`
+
+```json
+{"schema_version": 1, "status": "ok", "warnings": [], "ref": "group:release", "conversation_id": "group:release", "level": "all", "default": false}
+{"schema_version": 1, "status": "ok", "warnings": [], "settings": [{"ref": "@enki", "conversation_id": "dm:enki:utu", "level": "mute"}, {"ref": "group:release", "conversation_id": "group:release", "level": "all"}]}
+```
+
+With a ref, the object has the effective `level` (`all`, `mentions` or `mute`) and whether it is
+the kind's `default`. Without one, `settings` lists the levels the caller changed, by ref.
 
 An edit queued for a remote group's home returns `conversation`, `handle`,
 `queued: true`, and an `id` for the request. Use the ID to match any later refusal in
@@ -351,7 +397,7 @@ state and warning count. The fields are for people and may grow.
   "schema_version": 1, "status": "ok", "warnings": [],
   "checks": [
     {"name": "data_dir", "status": "ok", "detail": "/home/u/.local/share/callboard"},
-    {"name": "store", "status": "ok", "detail": "schema version 16, 3 participants"},
+    {"name": "store", "status": "ok", "detail": "schema version 17, 3 participants"},
     {"name": "bellhop", "status": "ok", "detail": "/usr/local/bin/bellhop"},
     {"name": "routes", "status": "warn", "detail": "1 of 2 routes no longer resolve"},
     {"name": "config", "status": "ok", "detail": "/home/u/.config/callboard/config.toml"}
@@ -486,62 +532,80 @@ now marked read unless `peek` is true. For a message id, `messages` holds that o
 ## `callboard history <ref> --json`
 
 ```json
-{"schema_version": 1, "status": "ok", "warnings": [], "ref": "@enki", "messages": [message, ...]}
+{"schema_version": 1, "status": "ok", "warnings": [], "ref": "@enki", "more": false, "messages": [message, ...]}
 ```
 
 When a member opens a flagged mail thread using `read` or `history`, the response includes the
 original `subject`, `subject_flagged: true`, and a screening warning in `warnings`.
 
-This returns the latest `--limit` messages (default 20) in `seq` order and marks nothing read. A
-message id selects that message's conversation.
+This returns the latest `--limit` messages (default 20) that match the filters, in `seq` order,
+and marks nothing read. A message id selects that message's conversation. `--since`, `--before`,
+`--after`, `--from`, `--mentions` and `--replies-to` narrow the messages ([Chat](chat.md#catching-up)).
+With `--after`, `messages` holds the oldest matches after that message. `more` is true when
+further matches exist beyond `messages`: older ones, or newer ones with `--after`.
+
+## `callboard thread <message-id> --json`
+
+```json
+{"schema_version": 1, "status": "ok", "warnings": [], "ref": "group:release", "root": "cb_c68e0ec27494",
+ "messages": [message, ...]}
+```
+
+`ref` is the thread's conversation, `root` the id of the message at the top of the reply tree, and
+`messages` the root and all its replies in `seq` order.
 
 ## `callboard group list --json`
 
 ```json
 {"schema_version": 1, "status": "ok", "warnings": [], "groups": [
   {"ref": "group:bellhop", "id": "group:bellhop", "kind": "group", "name": "bellhop", "subject": null,
-   "project": "bellhop", "archived": false, "open": true, "joined": false},
+   "project": "bellhop", "description": null, "archived": false, "attention": null, "open": true,
+   "joined": false},
   {"ref": "group:release", "id": "group:release", "kind": "group", "name": "release", "subject": null,
-   "project": "callboard", "archived": false, "open": false, "joined": true}
+   "project": "callboard", "description": "release train", "archived": false, "attention": "mentions",
+   "open": false, "joined": true}
 ]}
 ```
 
 `groups` holds the open groups and the groups the caller is a member of, ordered by name. `open`
 says whether anyone can `group join` it and `joined` whether the caller is a member. Archived
 groups are left out unless `--include-archived`; `--project P` keeps one project's groups. There
-are no messages, previews or members.
+are no messages, previews or members. `description` is `null` when none is set. `attention` is the
+caller's effective level, and `null` for a group the caller has not joined.
 
 ## `callboard conversations --json`
 
 ```json
 {"schema_version": 1, "status": "ok", "warnings": [], "conversations": [
   {"ref": "@nanna", "id": "dm:enki:nanna", "kind": "dm", "name": null, "subject": null,
-   "project": null, "archived": false},
+   "project": null, "description": null, "archived": false, "attention": "all"},
   {"ref": "group:release", "id": "group:release", "kind": "group", "name": "release", "subject": null,
-   "project": "callboard", "archived": false},
+   "project": "callboard", "description": "release train", "archived": false, "attention": "mentions"},
   {"ref": "mail:343d76ac1615", "id": "mail:343d76ac1615", "kind": "mail", "name": null,
-   "subject": "Release plan", "project": null, "archived": false}
+   "subject": "Release plan", "project": null, "description": null, "archived": false, "attention": "all"}
 ]}
 ```
 
 One entry per direct conversation, group and mail thread the caller belongs to, ordered by id.
 `ref` is what `read`, `history` and `search --in` take. A mail thread with a flagged subject has
 `subject: null` and `subject_flagged: true`, as in the inbox. Archived conversations are left out
-unless `--include-archived`.
+unless `--include-archived`. `attention` is the caller's effective level for each.
 
-## `callboard search <query> --json`
+## `callboard search [query] --json`
 
 ```json
 {"schema_version": 1, "status": "ok", "warnings": [], "matches": [
   {"message_id": "cb_b102ae07f718", "conversation_id": "mail:343d76ac1615",
    "ref": "mail:343d76ac1615", "sender": "enki", "created_at": "2026-12-05T01:20:40Z",
    "subject": "Release plan", "preview": "ship it friday", "archived": false}
-]}
+], "more": false}
 ```
 
-`matches` are the messages in the caller's conversations that contain the query, newest first, at
-most `--limit` (default 50, 1 to 500). `preview` is one line of the body around the match, cut
-with `…`. `subject` is the mail thread's subject, `null` otherwise or when it is flagged. No
+`matches` are the messages in the caller's conversations that contain the query (all of them without
+one, narrowed by the `history` filters), newest first, at
+most `--limit` (default 50, 1 to 500). With `--after`, `matches` holds the oldest matches after
+that message, still newest first. `more` is true when matches beyond `--limit` exist. `preview` is one line of the body around the
+match (from its start without a query), cut with `…`. `subject` is the mail thread's subject, `null` otherwise or when it is flagged. No
 match is `"matches": []`. The text body of a match is not returned: `read` or `history` the
 `ref` for it.
 
@@ -612,25 +676,27 @@ Shared group history is scoped to messages admitted to local participants.
 ```json
 {"schema_version": 1, "status": "ok", "warnings": [],
  "store": "/home/u/.local/share/callboard/callboard.sqlite", "cursor": 5, "conversations": [
-  {"id": "group:ops", "kind": "group", "name": "ops", "subject": null, "project": "bellhop",
-   "archived": false, "created_by": "enki", "created_at": "2026-11-20T23:42:15Z", "members": ["enki", "nanna", "niels"],
+  {"id": "group:ops", "kind": "group", "name": "ops", "subject": null, "description": "release train",
+   "project": "bellhop", "archived": false, "created_by": "enki", "created_at": "2026-11-20T23:42:15Z",
+   "members": ["enki", "nanna", "niels"], "aliases": ["group:deploys"],
    "messages": 3, "first_seq": 3,
    "last": {"seq": 5, "id": "cb_b6ec3819a4fa", "sender": "niels",
             "created_at": "2026-11-20T23:42:15Z", "preview": "on it"}},
-  {"id": "dm:enki:nanna", "kind": "dm", "name": null, "subject": null, "project": null,
-   "archived": false, "created_by": "enki", "created_at": "2026-11-20T23:42:15Z", "members": ["enki", "nanna"],
+  {"id": "dm:enki:nanna", "kind": "dm", "name": null, "subject": null, "description": null, "project": null,
+   "archived": false, "created_by": "enki", "created_at": "2026-11-20T23:42:15Z", "members": ["enki", "nanna"], "aliases": [],
    "messages": 2, "first_seq": 1,
    "last": {"seq": 2, "id": "cb_bcf0a84b8008", "sender": "nanna",
             "created_at": "2026-11-20T23:42:15Z", "preview": "rebased, tests pass"}},
-  {"id": "group:release", "kind": "group", "name": "release", "subject": null, "project": null,
-   "archived": false, "created_by": "enki", "created_at": "2026-11-20T23:42:15Z", "members": ["enki", "niels"],
+  {"id": "group:release", "kind": "group", "name": "release", "subject": null, "description": null, "project": null,
+   "archived": false, "created_by": "enki", "created_at": "2026-11-20T23:42:15Z", "members": ["enki", "niels"], "aliases": [],
    "messages": 0, "first_seq": null, "last": null}
 ]}
 ```
 
 `store` is the store file read. `cursor` is the highest message `seq` the store has ever handed
 out (deleted messages included), or 0 for an empty or missing store; a missing store is not
-created. Each conversation summary has the conversation's fields, its sorted `members`, its
+created. Each conversation summary has the conversation's fields, its sorted `members`, its `description`
+(`null` when none) and `aliases`, the group's former ids, sorted, its
 message count `messages`, the `seq` of its first message `first_seq`, and its latest message
 `last`, both `null` without messages. `archived` is `true` for an archived conversation, which
 `admin conversations` leaves out unless `--include-archived`; `admin history` and `admin watch`
@@ -648,9 +714,9 @@ the message's current `submission`, `deliveries` and `status_revision`.
 ```json
 {"schema_version": 1, "status": "ok", "warnings": [],
  "store": "/home/u/.local/share/callboard/callboard.sqlite",
- "conversation": {"id": "dm:enki:nanna", "kind": "dm", "name": null, "subject": null,
+ "conversation": {"id": "dm:enki:nanna", "kind": "dm", "name": null, "subject": null, "description": null,
   "project": null, "archived": false, "created_by": "enki", "created_at": "2026-11-20T23:42:15Z",
-  "members": ["enki", "nanna"], "messages": 2, "first_seq": 1,
+  "members": ["enki", "nanna"], "aliases": [], "messages": 2, "first_seq": 1,
   "last": {"seq": 2, "id": "cb_bcf0a84b8008", "sender": "nanna",
            "created_at": "2026-11-20T23:42:15Z", "preview": "rebased, tests pass"}},
  "messages": [
@@ -706,8 +772,8 @@ missing store, returns `conversation_not_found` (exit 3).
 ```json
 {"schema_version": 1, "status": "ok", "warnings": [], "event": "snapshot",
  "store": "/home/u/.local/share/callboard/callboard.sqlite", "cursor": 1, "conversations": [
-  {"id": "group:ops", "kind": "group", "name": "ops", "subject": null, "project": null,
-   "archived": false, "created_by": "enki", "created_at": "2026-11-21T00:02:17Z", "members": ["enki", "nanna", "niels"],
+  {"id": "group:ops", "kind": "group", "name": "ops", "subject": null, "description": null, "project": null,
+   "archived": false, "created_by": "enki", "created_at": "2026-11-21T00:02:17Z", "members": ["enki", "nanna", "niels"], "aliases": [],
    "messages": 1, "first_seq": 1,
    "last": {"seq": 1, "id": "cb_6d4063a14921", "sender": "enki",
             "created_at": "2026-11-21T00:02:17Z", "preview": "@nanna please review the release notes"}}
@@ -718,8 +784,8 @@ missing store, returns `conversation_not_found` (exit 3).
    "body": "two typos, otherwise fine", "parent_id": null, "created_at": "2026-11-21T00:02:17Z",
    "attachments": [], "body_truncated": false}
  ], "conversations": [
-  {"id": "group:ops", "kind": "group", "name": "ops", "subject": null, "project": null,
-   "archived": false, "created_by": "enki", "created_at": "2026-11-21T00:02:17Z", "members": ["enki", "nanna", "niels"],
+  {"id": "group:ops", "kind": "group", "name": "ops", "subject": null, "description": null, "project": null,
+   "archived": false, "created_by": "enki", "created_at": "2026-11-21T00:02:17Z", "members": ["enki", "nanna", "niels"], "aliases": [],
    "messages": 2, "first_seq": 1,
    "last": {"seq": 2, "id": "cb_0dcb2511f8a5", "sender": "nanna",
             "created_at": "2026-11-21T00:02:17Z", "preview": "two typos, otherwise fine"}}
@@ -732,8 +798,8 @@ missing store, returns `conversation_not_found` (exit 3).
   Its `store_identity` identifies the open file across watch reconnects and changes when the
   file is replaced at the same path. It is null when there is no readable store.
   A missing store, or one with no schema yet, is a snapshot with `cursor` 0 and no
-  conversations. A fresh snapshot follows whenever a conversation is created or dropped, its
-  members change, or the store file appears, disappears or is replaced. It covers the messages
+  conversations. A fresh snapshot follows whenever a conversation is created or dropped, a group is renamed or
+  its description changes, its members change, or the store file appears, disappears or is replaced. It covers the messages
   read with it, which do not appear in a `messages` line.
 - A `messages` line has 0 to 200 new messages (0 only on an archive change), oldest first, whose
   bodies, cut to 65,536 characters as in `admin history`, come to at most 4,000,000 bytes as

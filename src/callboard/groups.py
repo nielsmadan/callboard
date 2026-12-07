@@ -6,6 +6,7 @@ from dataclasses import dataclass, replace
 from callboard.config import Federation, Peer
 from callboard.conversations import (
     add_member,
+    attention_of,
     conversation,
     create_group,
     define_group,
@@ -93,7 +94,7 @@ from callboard.models import (
     ParticipantKind,
     RosterEntry,
 )
-from callboard.receipts import insert_receipts, ring_level
+from callboard.receipts import attended, insert_receipts, ring_level
 from callboard.refs import NAME_LIMIT, split_qualified_name
 from callboard.store import add_peer_participant, durable_write, participant, pin_machine
 from callboard.transport import ExchangeError, FailureKind, encode_request
@@ -495,12 +496,22 @@ def _publish(
         for handle in qualified_mentions(post.body, qualified, post.sender, post.origin.machine)
     )
     remote_author = post.origin.machine != machine
+    recipients = [handle for handle in handles if handle != draft.sender]
+    levels = attention_of(conn, group.conversation_id, recipients)
     pings = {
-        handle: _home_ping(conn, handle, post.ping, remote_author=remote_author)
-        if handle in tagged
-        else "none"
-        for handle in handles
-        if handle != draft.sender
+        handle: _home_ping(
+            conn,
+            handle,
+            attended(
+                "group",
+                levels[handle],
+                requested=post.ping if handle in tagged else "idle",
+                mentioned=handle in tagged,
+                silenced=post.ping == "none",
+            ),
+            remote_author=remote_author,
+        )
+        for handle in recipients
     }
     stored = insert_delivery(
         conn,
@@ -939,7 +950,15 @@ def _replica_receipt(
         raise _rejected("unknown_recipient")
     if event.mentioned:
         insert_mentions(conn, stored.id, [recipient])
-    ping = event.post.ping if event.mentioned and target.kind == "agent" else "none"
+    level = attention_of(conn, stored.conversation_id, [recipient])[recipient]
+    wanted = attended(
+        "group",
+        level,
+        requested=event.post.ping if event.mentioned else "idle",
+        mentioned=event.mentioned,
+        silenced=event.post.ping == "none",
+    )
+    ping = wanted if target.kind == "agent" else "none"
     if event.post.origin.machine == event.recipient.partition("/")[0]:
         conn.execute(
             "UPDATE message_origins SET relay_peer = ? WHERE message_id = ?",

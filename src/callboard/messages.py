@@ -6,6 +6,8 @@ from dataclasses import replace
 from callboard.attachments import insert_attachments
 from callboard.conversations import (
     active_members,
+    attention_of,
+    canonical_id,
     conversation,
     conversation_of,
     ensure_dm,
@@ -16,17 +18,20 @@ from callboard.errors import CallboardError
 from callboard.group_store import CALLER_CAN_READ_POST, GROUP_POST_JOINS
 from callboard.mentions import mentioned
 from callboard.models import (
+    MAX_SEQ,
     Attachment,
     AuditOutcome,
     Conversation,
     Delivery,
     Message,
+    MessageFilter,
     Ping,
+    Ringing,
     SearchHit,
     SearchQuery,
     Sequenced,
 )
-from callboard.receipts import insert_receipts, mark_read, ping_for, ring_level
+from callboard.receipts import attended, insert_receipts, mark_read, ping_for, ring_level
 from callboard.store import durable_write, insert_audit, participant, write
 
 
@@ -85,7 +90,7 @@ def require_message(
 
 
 def _history_access(
-    conn: sqlite3.Connection, conversation_id: str, caller: str
+    conn: sqlite3.Connection, conversation_id: str, caller: str, shown: str | None = None
 ) -> tuple[Conversation, bool]:
     params = {"conversation": conversation_id, "caller": caller}
     access = conn.execute(
@@ -113,7 +118,7 @@ def _history_access(
         ).fetchone()
         if prior is not None:
             return conversation_of(access), True
-    return require_member(conn, conversation_id, caller), shared
+    return require_member(conn, conversation_id, caller, shown), shared
 
 
 def check_parent(
@@ -187,13 +192,20 @@ def send_direct(
     recipient: str,
     attachments: Sequence[Attachment] = (),
     *,
-    level: Ping,
+    ringing: Ringing,
     flag: AuditOutcome | None = None,
 ) -> Message:
     with write(conn):
         require_participants(conn, [recipient])
         conversation_id = ensure_dm(conn, draft.sender, recipient, draft.created_at)
         check_parent(conn, draft.parent_id, conversation_id, caller=draft.sender)
+        level = attended(
+            "dm",
+            attention_of(conn, conversation_id, [recipient])[recipient],
+            requested=ring_level(now=ringing.now),
+            mentioned=recipient in mentioned(draft.body, [recipient], draft.sender),
+            silenced=ringing.silenced,
+        )
         return insert_delivery(
             conn,
             replace(draft, conversation_id=conversation_id),
@@ -216,21 +228,28 @@ def send_group(
     now: bool,
     flag: AuditOutcome | None = None,
 ) -> tuple[Message, tuple[str, ...]]:
-    require_member(conn, draft.conversation_id, draft.sender)
+    found = require_member(conn, draft.conversation_id, draft.sender)
     check_parent(conn, draft.parent_id, draft.conversation_id, caller=draft.sender)
     handles = active_members(conn, draft.conversation_id)
     tagged = mentioned(draft.body, handles, draft.sender)
+    recipients = [handle for handle in handles if handle != draft.sender]
+    levels = attention_of(conn, draft.conversation_id, recipients)
     stored = insert_delivery(
         conn,
         draft,
         attachments,
         {
             handle: ping_for(
-                ring_level(now=now) if handle in tagged else "none",
+                attended(
+                    found.kind,
+                    levels[handle],
+                    requested=ring_level(now=now) if handle in tagged else "idle",
+                    mentioned=handle in tagged,
+                    silenced=False,
+                ),
                 route_of_handle(conn, handle),
             )
-            for handle in handles
-            if handle != draft.sender
+            for handle in recipients
         },
         flag,
     )
@@ -245,42 +264,131 @@ def insert_mentions(conn: sqlite3.Connection, message_id: str, handles: Sequence
     )
 
 
+def seq_of(conn: sqlite3.Connection, message_id: str) -> tuple[int, str] | None:
+    row = conn.execute(
+        "SELECT seq, conversation_id FROM messages WHERE id = ?", (message_id,)
+    ).fetchone()
+    return None if row is None else (row["seq"], row["conversation_id"])
+
+
+_FILTERS = """
+  AND m.seq > :after_seq AND m.seq < :before_seq
+  AND (:since IS NULL OR m.created_at >= :since)
+  AND (:before_day IS NULL OR m.created_at < :before_day)
+  AND (:sender IS NULL OR m.sender = :sender)
+  AND (:mentions IS NULL
+    OR EXISTS (SELECT 1 FROM mentions n WHERE n.message_id = m.id AND n.handle = :mentions))
+  AND (:replies_to IS NULL
+    OR EXISTS (SELECT 1 FROM messages p WHERE p.id = m.parent_id AND p.sender = :replies_to))"""
+
+
+def _ordered(query: str) -> Mapping[bool, str]:
+    return {
+        ascending: f"{query}{_FILTERS}\nORDER BY m.seq {'ASC' if ascending else 'DESC'}"
+        "\nLIMIT :fetch"
+        for ascending in (True, False)
+    }
+
+
+def _fetch(
+    conn: sqlite3.Connection,
+    statements: Mapping[bool, str],
+    params: Mapping[str, object],
+    filters: MessageFilter,
+    limit: int,
+) -> tuple[list[sqlite3.Row], bool]:
+    rows = conn.execute(
+        statements[filters.ascending],
+        {
+            **params,
+            "since": filters.since,
+            "before_day": filters.before_day,
+            "before_seq": MAX_SEQ if filters.before_seq is None else filters.before_seq,
+            "after_seq": 0 if filters.after_seq is None else filters.after_seq,
+            "sender": filters.sender,
+            "mentions": filters.mentions,
+            "replies_to": filters.replies_to,
+            "fetch": limit + 1,
+        },
+    ).fetchall()
+    return rows[:limit], len(rows) > limit
+
+
+_HISTORY = _ordered(
+    _MESSAGE_VIEW
+    + " LEFT JOIN group_posts AS a ON a.message_id = :anchor"
+    + " WHERE m.conversation_id = :conversation AND "
+    + CALLER_CAN_READ_POST
+    + " AND (a.instance_id IS NULL OR g.instance_id = a.instance_id)"
+)
+
+
 def history(
     conn: sqlite3.Connection,
     conversation_id: str,
     limit: int,
     caller: str,
+    filters: MessageFilter,
     *,
     anchor: str | None = None,
-) -> tuple[Conversation, list[Message]]:
-    params = {"conversation": conversation_id, "caller": caller, "anchor": anchor, "limit": limit}
-    found, shared = _history_access(conn, conversation_id, caller)
-    if shared:
-        rows = conn.execute(
-            _MESSAGE_VIEW
-            + " LEFT JOIN group_posts AS a ON a.message_id = :anchor"
-            + " WHERE m.conversation_id = :conversation AND "
-            + CALLER_CAN_READ_POST
-            + " AND (a.instance_id IS NULL OR g.instance_id = a.instance_id)"
-            + " ORDER BY "
-            + _GROUP_ORDER
-            + " LIMIT :limit",
-            params,
-        )
-    else:
-        rows = conn.execute(
-            "SELECT * FROM messages WHERE conversation_id = :conversation"
-            " ORDER BY seq DESC LIMIT :limit",
-            params,
-        )
-    return found, [message_of(row) for row in reversed(rows.fetchall())]
+) -> tuple[Conversation, list[Message], bool]:
+    found, _ = _history_access(conn, conversation_id, caller)
+    rows, more = _fetch(
+        conn,
+        _HISTORY,
+        {"conversation": conversation_id, "caller": caller, "anchor": anchor},
+        filters,
+        limit,
+    )
+    items = [message_of(row) for row in rows]
+    return found, (items if filters.ascending else items[::-1]), more
+
+
+_VISIBLE_STEP = (
+    """
+  LEFT JOIN group_posts AS g ON g.message_id = m.id
+  LEFT JOIN group_instances AS i ON i.id = g.instance_id
+  WHERE """
+    + CALLER_CAN_READ_POST
+)
+_UP = (
+    """WITH RECURSIVE up(id, parent_id) AS (
+  SELECT id, parent_id FROM messages WHERE id = :id
+  UNION ALL
+  SELECT m.id, m.parent_id FROM messages AS m JOIN up ON m.id = up.parent_id"""
+    + _VISIBLE_STEP
+    + """
+) SELECT u.id FROM up AS u
+WHERE u.parent_id IS NULL OR NOT EXISTS (SELECT 1 FROM up AS p WHERE p.id = u.parent_id)"""
+)
+_TREE = (
+    """WITH RECURSIVE tree(id) AS (
+  SELECT id FROM messages WHERE id = :root
+  UNION
+  SELECT m.id FROM messages AS m JOIN tree ON m.parent_id = tree.id"""
+    + _VISIBLE_STEP
+    + """ AND m.conversation_id = :conversation_id
+)"""
+    + _MESSAGE_VIEW
+    + " JOIN tree ON tree.id = m.id ORDER BY m.seq"
+)
+
+
+def thread(
+    conn: sqlite3.Connection, message_id: str, caller: str
+) -> tuple[Conversation, str, list[Message]]:
+    conversation, found = require_message(conn, message_id, caller)
+    root = conn.execute(_UP, {"id": found.id, "caller": caller}).fetchone()["id"]
+    rows = conn.execute(_TREE, {"root": root, "conversation_id": conversation.id, "caller": caller})
+    return conversation, root, [message_of(row) for row in rows]
 
 
 def read_conversation(
     conn: sqlite3.Connection, conversation_id: str, caller: str, now: str, *, peek: bool
 ) -> tuple[Conversation, list[Message]]:
     with write(conn) if peek else durable_write(conn):
-        found, shared = _history_access(conn, conversation_id, caller)
+        current = canonical_id(conn, conversation_id)
+        found, shared = _history_access(conn, current, caller, conversation_id)
         view = _MESSAGE_VIEW if shared else "SELECT m.* FROM messages AS m"
         visible = " AND " + CALLER_CAN_READ_POST if shared else ""
         order = _GROUP_ORDER if shared else "m.seq DESC"
@@ -289,7 +397,7 @@ def read_conversation(
             + " JOIN receipts AS r ON r.message_id = m.id"
             + " WHERE m.conversation_id = :conversation AND r.recipient = :caller"
             " AND r.read_at IS NULL" + visible + " ORDER BY " + order,
-            {"conversation": conversation_id, "caller": caller},
+            {"conversation": current, "caller": caller},
         )
         unread = [message_of(row) for row in reversed(rows.fetchall())]
         if not peek:
@@ -318,18 +426,18 @@ JOIN conversations AS c ON c.id = m.conversation_id"""
     + GROUP_POST_JOINS
     + "WHERE m.flagged = 0 AND "
     + CALLER_CAN_READ_POST
-    + """  AND (instr(callboard_casefold(m.body), :text) > 0
+    + """  AND (:text IS NULL OR instr(callboard_casefold(m.body), :text) > 0
     OR (c.kind = 'mail' AND c.subject_flagged = 0 AND m.parent_id IS NULL
       AND instr(callboard_casefold(c.subject), :text) > 0))
-  AND (:conversation_id IS NULL OR m.conversation_id = :conversation_id)
-  AND (:sender IS NULL OR m.sender = :sender)
-  AND (:since IS NULL OR m.created_at >= :since)
-  AND (:before IS NULL OR m.created_at < :before)
-  AND (NOT :has_attachment OR EXISTS (SELECT 1 FROM attachments a WHERE a.message_id = m.id))
-  AND (:include_archived OR :conversation_id IS NOT NULL OR c.archived = 0)
-ORDER BY m.seq DESC
-LIMIT :limit"""
+  AND (NOT :has_attachment OR EXISTS (SELECT 1 FROM attachments a WHERE a.message_id = m.id))"""
 )
+# The unary + keeps SQLite on the seq range of the rowid, so ORDER BY seq needs no sort.
+_MINE = """
+  AND (+m.conversation_id IN (SELECT conversation_id FROM members WHERE handle = :caller)
+    OR i.shared = 1)
+  AND (:include_archived OR c.archived = 0)"""
+_SEARCH_ALL = _ordered(_SEARCH + _MINE)
+_SEARCH_IN = _ordered(_SEARCH + "\n  AND m.conversation_id = :conversation_id")
 
 
 def _hit(row: sqlite3.Row) -> SearchHit:
@@ -344,19 +452,21 @@ def _hit(row: sqlite3.Row) -> SearchHit:
     return SearchHit(Sequenced(row["message_seq"], found), conversation_of(row))
 
 
-def search_messages(conn: sqlite3.Connection, caller: str, query: SearchQuery) -> list[SearchHit]:
-    rows = conn.execute(
-        _SEARCH,
+def search_messages(
+    conn: sqlite3.Connection, caller: str, query: SearchQuery
+) -> tuple[list[SearchHit], bool]:
+    rows, more = _fetch(
+        conn,
+        _SEARCH_ALL if query.conversation_id is None else _SEARCH_IN,
         {
             "caller": caller,
-            "text": query.text.casefold(),
+            "text": None if query.text is None else query.text.casefold(),
             "conversation_id": query.conversation_id,
-            "sender": query.sender,
-            "since": query.since,
-            "before": query.before,
             "has_attachment": query.has_attachment,
             "include_archived": query.include_archived,
-            "limit": query.limit,
         },
-    ).fetchall()
-    return [_hit(row) for row in rows]
+        query.filters,
+        query.limit,
+    )
+    hits = [_hit(row) for row in rows]
+    return (hits[::-1] if query.filters.ascending else hits), more

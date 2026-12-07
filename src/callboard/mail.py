@@ -1,12 +1,17 @@
 import sqlite3
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 
-from callboard.conversations import active_members, require_participants
+from callboard.conversations import (
+    active_members,
+    attention_of,
+    require_participants,
+)
 from callboard.errors import CallboardError
+from callboard.mentions import mentioned
 from callboard.messages import insert_delivery, require_message, route_of_handle
 from callboard.models import Attachment, AuditOutcome, Conversation, MemberRole, Message, Ping
-from callboard.receipts import ping_for
+from callboard.receipts import attended, ping_for
 from callboard.store import write
 
 
@@ -28,9 +33,22 @@ def addressees(sender: str, to: Sequence[str], cc: Sequence[str]) -> dict[str, M
     return roles
 
 
-def _pings(conn: sqlite3.Connection, recipients: Iterable[str], *, urgent: bool) -> dict[str, Ping]:
+def _pings(
+    conn: sqlite3.Connection, draft: Message, recipients: Sequence[str], *, urgent: bool
+) -> dict[str, Ping]:
+    levels = attention_of(conn, draft.conversation_id, recipients)
+    tagged = mentioned(draft.body, recipients, draft.sender)
     return {
-        handle: ping_for(mail_level(urgent=urgent), route_of_handle(conn, handle))
+        handle: ping_for(
+            attended(
+                "mail",
+                levels[handle],
+                requested=mail_level(urgent=urgent),
+                mentioned=handle in tagged,
+                silenced=False,
+            ),
+            route_of_handle(conn, handle),
+        )
         for handle in recipients
     }
 
@@ -59,7 +77,11 @@ def send_mail(
             ],
         )
         return insert_delivery(
-            conn, draft, attachments, _pings(conn, envelope.roles, urgent=urgent), flag
+            conn,
+            draft,
+            attachments,
+            _pings(conn, draft, sorted(envelope.roles), urgent=urgent),
+            flag,
         )
 
 
@@ -88,5 +110,5 @@ def reply_mail(
         thread, recipients = require_mail_thread(conn, parent_id, draft.sender)
         reply = replace(draft, conversation_id=thread.id, parent_id=parent_id)
         return insert_delivery(
-            conn, reply, attachments, _pings(conn, recipients, urgent=urgent), flag
+            conn, reply, attachments, _pings(conn, reply, recipients, urgent=urgent), flag
         )

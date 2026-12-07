@@ -11,7 +11,7 @@ from callboard.models import ADMIN_BODY_LIMIT, ADMIN_STATUS_LIMIT
 from callboard.observe import MAX_BODY_BYTES, MAX_DELIVERIES
 from callboard.observe import page as observe_page
 from callboard.paths import store_path
-from callboard.store import MIGRATIONS, migrate, open_readonly
+from callboard.store import MIGRATIONS, connect, migrate, open_readonly, schema_version
 from helpers import CLOCK, Callboard, FakeBellhop, chat_scenario, load_golden, rows, seed
 
 
@@ -553,3 +553,79 @@ def test_admin_help_lists_its_actions(capsys: pytest.CaptureFixture[str]) -> Non
         if line[:4] == " " * 4
     ]
     assert listed == ["audit", "conversations", "history", "message-status", "watch"]
+
+
+@pytest.mark.usefixtures("scenario")
+def test_history_follows_a_former_group_name(cb: Callboard) -> None:
+    assert cb("--as", "enki", "group", "rename", "ops", "standup").code == 0
+    renamed = page(cb, "group:ops", "--limit", "1")
+    assert (renamed["conversation"]["id"], [item["seq"] for item in renamed["messages"]]) == (
+        "group:standup",
+        [3],
+    )
+    assert cb("admin", "history", "group:ops", "--limit", "1").out.splitlines()[-1] == (
+        "older messages: callboard admin history group:standup --before 3"
+    )
+
+
+def test_history_reads_a_version_16_store_without_migrating_it(cb: Callboard) -> None:
+    path = Path(store())
+    path.parent.mkdir(parents=True)
+    with closing(connect(path)) as conn:
+        migrate(conn, MIGRATIONS[:16])
+        conn.execute(
+            "INSERT INTO participants (handle, kind, created_at) VALUES ('enki', 'agent', ?)",
+            ("2026-11-14T09:00:00Z",),
+        )
+        conn.execute(
+            "INSERT INTO conversations (id, kind, name, created_by, created_at)"
+            " VALUES ('group:ops', 'group', 'ops', 'enki', '2026-11-14T09:00:00Z')"
+        )
+        conn.execute(
+            "INSERT INTO messages (id, conversation_id, sender, body, created_at)"
+            " VALUES ('cb_000000000001', 'group:ops', 'enki', 'hello', '2026-11-14T09:00:00Z')"
+        )
+    found = page(cb, "group:ops")
+    assert [item["body"] for item in found["messages"]] == ["hello"]
+    assert cb("admin", "history", "group:gone").code == 3
+    with closing(connect(path)) as conn:
+        assert schema_version(conn) == 16
+
+
+@pytest.mark.usefixtures("scenario")
+def test_summaries_carry_the_description_and_former_ids(cb: Callboard) -> None:
+    assert cb("--as", "enki", "group", "describe", "ops", "release train").code == 0
+    assert cb("--as", "enki", "group", "rename", "ops", "standup").code == 0
+    assert cb("--as", "enki", "group", "rename", "standup", "deploys").code == 0
+    found = summaries(cb)[0]
+    assert (found["id"], found["description"], found["aliases"]) == (
+        "group:deploys",
+        "release train",
+        ["group:ops", "group:standup"],
+    )
+    assert page(cb, "group:ops")["conversation"]["aliases"] == ["group:ops", "group:standup"]
+
+
+def test_conversations_read_a_version_16_store_without_migrating_it(cb: Callboard) -> None:
+    path = Path(store())
+    path.parent.mkdir(parents=True)
+    with closing(connect(path)) as conn:
+        migrate(conn, MIGRATIONS[:16])
+        conn.execute(
+            "INSERT INTO participants (handle, kind, created_at) VALUES ('enki', 'agent', ?)",
+            ("2026-11-14T09:00:00Z",),
+        )
+        conn.execute(
+            "INSERT INTO conversations (id, kind, name, created_by, created_at)"
+            " VALUES ('group:ops', 'group', 'ops', 'enki', '2026-11-14T09:00:00Z')"
+        )
+        conn.execute(
+            "INSERT INTO members (conversation_id, handle, role, joined_at)"
+            " VALUES ('group:ops', 'enki', 'member', '2026-11-14T09:00:00Z')"
+        )
+    found = summaries(cb)
+    assert [(item["id"], item["description"], item["aliases"]) for item in found] == [
+        ("group:ops", None, [])
+    ]
+    with closing(connect(path)) as conn:
+        assert schema_version(conn) == 16

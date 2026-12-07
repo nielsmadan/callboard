@@ -14,7 +14,7 @@ from callboard.identity import resolve_caller
 from callboard.models import Attachment, AuditOutcome, Message, Participant, Runtime
 from callboard.paths import attachments_dir, config_path, store_path
 from callboard.ping import ring_messages
-from callboard.security import ScreenResult, screen
+from callboard.security import ScreenAction, ScreenResult, screen
 from callboard.store import insert_audit, open_store, record_agent_activity, write
 
 
@@ -77,6 +77,47 @@ def attach(sources: list[str], runtime: Runtime, config: Config) -> list[Attachm
     )
 
 
+@dataclass(frozen=True)
+class Screening:
+    noun: str
+    refused: frozenset[ScreenAction]
+    filenames: tuple[str, ...] = ()
+
+
+def _screened(
+    conn: sqlite3.Connection,
+    draft: Message,
+    destination: Destination,
+    config: Config,
+    runtime: Runtime,
+    policy: Screening,
+) -> ScreenResult:
+    try:
+        result = screen(config, destination.subject, draft.body, policy.filenames, runtime.env)
+    except CallboardError as error:
+        with write(conn):
+            insert_audit(
+                conn, draft, destination.recipients, AuditOutcome("error", error_code=error.code)
+            )
+        raise CallboardError(
+            str(error), code=error.code, extra={**error.extra, "attempt_id": draft.id}
+        ) from error
+    if result.action in policy.refused:
+        with write(conn):
+            insert_audit(
+                conn,
+                draft,
+                destination.recipients,
+                AuditOutcome("reject", result.model, result.score, result.category),
+            )
+        raise CallboardError(
+            f"{draft.id}: {policy.noun} rejected by screening",
+            code="screening_rejected",
+            extra={"attempt_id": draft.id},
+        )
+    return result
+
+
 def admit(
     conn: sqlite3.Connection,
     draft: Message,
@@ -90,29 +131,8 @@ def admit(
         if config.security.enabled
         else ()
     )
-    try:
-        result = screen(config, destination.subject, draft.body, filenames, runtime.env)
-    except CallboardError as error:
-        with write(conn):
-            insert_audit(
-                conn, draft, destination.recipients, AuditOutcome("error", error_code=error.code)
-            )
-        raise CallboardError(
-            str(error), code=error.code, extra={**error.extra, "attempt_id": draft.id}
-        ) from error
-    if result.action == "reject":
-        with write(conn):
-            insert_audit(
-                conn,
-                draft,
-                destination.recipients,
-                AuditOutcome("reject", result.model, result.score, result.category),
-            )
-        raise CallboardError(
-            f"{draft.id}: message rejected by screening",
-            code="screening_rejected",
-            extra={"attempt_id": draft.id},
-        )
+    policy = Screening("message", frozenset({"reject"}), filenames)
+    result = _screened(conn, draft, destination, config, runtime, policy)
     return Admitted(result, attach(sources, runtime, config))
 
 
@@ -134,6 +154,18 @@ def group_attachment_guard(runtime: Runtime) -> Iterator[None]:
         yield
     finally:
         os.close(directory)
+
+
+def screen_description(
+    conn: sqlite3.Connection,
+    draft: Message,
+    recipients: Sequence[str],
+    config: Config,
+    runtime: Runtime,
+) -> None:
+    if config.security.enabled:
+        policy = Screening("description", frozenset({"flag", "reject"}))
+        _screened(conn, draft, Destination(recipients), config, runtime, policy)
 
 
 def bellhop(runtime: Runtime, config: Config) -> Caller:

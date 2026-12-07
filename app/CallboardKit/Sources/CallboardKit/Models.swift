@@ -35,10 +35,16 @@ public struct ConversationSummary: Decodable, Sendable, Equatable, Identifiable 
     public let messages: Int
     public let firstSeq: Int64?
     public let last: LastMessage?
+    public let description: String?
     private let archived: Bool?
+    private let aliases: [String]?
 
     public var isArchived: Bool {
         archived ?? false
+    }
+
+    public var formerIds: [String] {
+        aliases ?? []
     }
 }
 

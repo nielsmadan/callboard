@@ -7,7 +7,7 @@ from datetime import datetime, timedelta
 from callboard.bellhop_client import Caller
 from callboard.cli.context import active_caller, bellhop, settings
 from callboard.cli.presentation import diagnostic, emit
-from callboard.conversations import set_archived
+from callboard.conversations import canonical_id, set_archived
 from callboard.errors import CallboardError
 from callboard.identity import (
     identity_source,
@@ -259,9 +259,10 @@ def _set_archived(args: argparse.Namespace, runtime: Runtime, *, archived: bool)
     verb = "archive" if archived else "restore"
     if not args.as_handle:
         raise CallboardError(f"{verb} needs --as HUMAN", code="usage")
-    conversation_id = parse_conversation_id(args.conversation_id)
+    shown = parse_conversation_id(args.conversation_id)
     with closing(open_store(store_path(runtime.env))) as conn:
         require_human(conn, args.as_handle, verb)
+        conversation_id = canonical_id(conn, shown)
         set_archived(conn, conversation_id, archived=archived)
     payload = ok_payload({"conversation_id": conversation_id, "archived": archived})
     emit(payload, [f"{verb}d {conversation_id}"], json_mode=args.json)

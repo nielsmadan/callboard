@@ -2,7 +2,7 @@ import argparse
 import sqlite3
 import time
 from collections.abc import Sequence
-from contextlib import nullcontext
+from contextlib import closing, nullcontext
 from dataclasses import asdict, replace
 
 from callboard.bellhop_client import Caller, resumed
@@ -15,11 +15,15 @@ from callboard.cli.context import (
     body_of,
     group_attachment_guard,
     ring,
+    screen_description,
     settings,
 )
 from callboard.cli.presentation import diagnostic, emit
 from callboard.cli.rendering import (
     delivery_json,
+    effective_attention,
+    group_info_json,
+    group_info_lines,
     listed_group_json,
     listed_group_lines,
     receipt_json,
@@ -27,10 +31,21 @@ from callboard.cli.rendering import (
 from callboard.config import Federation
 from callboard.conversations import (
     active_members,
+    aliases_of,
+    attention_settings,
+    clean_description,
+    delete_group,
+    group_id,
+    group_info,
     list_groups,
     members,
+    rename_group,
+    require_free_name,
+    require_group_member,
     require_member,
     require_participants,
+    set_description,
+    visible_group_name,
 )
 from callboard.errors import CallboardError
 from callboard.federation import queue_direct
@@ -45,7 +60,7 @@ from callboard.groups import (
     send_to_group,
     start_group,
 )
-from callboard.identity import validate_handle, validate_target
+from callboard.identity import require_human, validate_handle, validate_target
 from callboard.jsonout import ok_payload
 from callboard.mail import MailEnvelope, addressees, reply_mail, require_mail_thread, send_mail
 from callboard.messages import check_parent, send_direct
@@ -56,12 +71,15 @@ from callboard.models import (
     NewGroup,
     Notification,
     Receipt,
+    Ringing,
     Runtime,
 )
+from callboard.paths import store_path
 from callboard.receipts import receipts as receipts_of
 from callboard.receipts import ring_level
 from callboard.refs import dm_id, ref_of, split_qualified_name
-from callboard.store import check_machine, read_transaction
+from callboard.store import check_machine, open_store, read_transaction
+from callboard.text import one_line
 from callboard.transport import ExchangeError, exchange
 
 
@@ -182,8 +200,8 @@ def dm(args: argparse.Namespace, runtime: Runtime) -> int:
         draft = _draft(dm_id(caller.handle, recipient), caller.handle, body, args.reply_to, runtime)
         check_parent(conn, draft.parent_id, draft.conversation_id, caller=caller.handle)
         admitted = admit(conn, draft, Destination((recipient,)), args.attach, config, runtime)
-        ping: Notification = "none" if args.no_ping else ring_level(now=args.now)
         if remote is not None and federation is not None:
+            ping: Notification = "none" if args.no_ping else ring_level(now=args.now)
             stored = queue_direct(
                 conn,
                 federation.machine,
@@ -198,7 +216,7 @@ def dm(args: argparse.Namespace, runtime: Runtime) -> int:
                 draft,
                 recipient,
                 admitted.files,
-                level=ping,
+                ringing=Ringing(now=args.now, silenced=args.no_ping),
                 flag=admitted.flag,
             )
         warnings, receipts = _after_commit(
@@ -226,6 +244,10 @@ def _group_recipients(conn: sqlite3.Connection, draft: Message, *, attached: boo
         ]
 
 
+def _current_name(conn: sqlite3.Connection, name: str, caller: str) -> str:
+    return name if "/" in name else visible_group_name(conn, name, caller)
+
+
 def _group_send(args: argparse.Namespace, runtime: Runtime) -> int:
     name = validate_target(args.name, "group")
     if args.attach and "/" in name:
@@ -235,6 +257,7 @@ def _group_send(args: argparse.Namespace, runtime: Runtime) -> int:
     bell = bellhop(runtime, config)
     with as_caller(args, runtime, bell) as (conn, caller):
         paused = time.monotonic()
+        name = _current_name(conn, name, caller.handle)
         draft = _draft(f"group:{name}", caller.handle, body, args.reply_to, runtime)
         with group_attachment_guard(runtime) if args.attach else nullcontext():
             recipients = _group_recipients(conn, draft, attached=bool(args.attach))
@@ -261,12 +284,24 @@ def _group_create(args: argparse.Namespace, runtime: Runtime) -> int:
     handles = [validate_target(handle, "--members") for handle in args.members]
     if not handles and not (args.open or args.remote_open):
         raise CallboardError("group create needs --members or --open", code="usage")
+    description = clean_description(args.description)
+    if description is not None and (args.remote_open or any("/" in item for item in handles)):
+        raise CallboardError(
+            "--description works only on groups never shared with paired machines", code="usage"
+        )
     config = settings(runtime)
     with (
         as_caller(args, runtime, bellhop(runtime, config)) as (conn, caller),
         group_attachment_guard(runtime),
     ):
-        wanted = NewGroup(name, args.project, args.open, args.remote_open)
+        if description is not None:
+            everyone = sorted({caller.handle, *handles})
+            with read_transaction(conn):
+                require_participants(conn, everyone)
+                require_free_name(conn, name)
+            attempt = _draft(f"group:{name}", caller.handle, description, None, runtime)
+            screen_description(conn, attempt, everyone, config, runtime)
+        wanted = NewGroup(name, args.project, args.open, args.remote_open, description)
         created, everyone = start_group(
             conn, wanted, caller, handles, runtime.clock(), config.federation
         )
@@ -274,6 +309,7 @@ def _group_create(args: argparse.Namespace, runtime: Runtime) -> int:
         "conversation": created.id,
         "name": created.name,
         "project": created.project,
+        "description": created.description,
         "open": args.open,
         "members": everyone,
     }
@@ -317,8 +353,9 @@ def _group_change(args: argparse.Namespace, runtime: Runtime) -> int:
     name = validate_target(args.name, "group")
     action: Change = args.action
     config = settings(runtime)
-    alias = f"group:{name}"
     with as_caller(args, runtime, bellhop(runtime, config)) as (conn, caller):
+        name = _current_name(conn, name, caller.handle)
+        alias = f"group:{name}"
         target = caller.handle if action == "join" else validate_target(args.handle)
         join = None
         if action == "join" and "/" in name and caller.handle not in members(conn, alias):
@@ -370,17 +407,131 @@ def _group_list(args: argparse.Namespace, runtime: Runtime) -> int:
         groups = list_groups(
             conn, caller.handle, project=args.project, include_archived=args.include_archived
         )
-    payload = ok_payload({"groups": [listed_group_json(item, caller.handle) for item in groups]})
+        explicit = {found.id: level for found, level in attention_settings(conn, caller.handle)}
+    payload = ok_payload(
+        {
+            "groups": [
+                listed_group_json(
+                    item,
+                    caller.handle,
+                    effective_attention(item.conversation, explicit) if item.joined else None,
+                )
+                for item in groups
+            ]
+        }
+    )
     emit(payload, listed_group_lines(groups, caller.handle), json_mode=args.json)
+    return 0
+
+
+def _local_group(name: str) -> str:
+    return f"group:{validate_target(name, 'group')}"
+
+
+def _group_info(args: argparse.Namespace, runtime: Runtime) -> int:
+    shown = _local_group(args.name)
+    with as_caller(args, runtime, bellhop(runtime, settings(runtime))) as (conn, caller):
+        info = group_info(conn, shown, caller.handle)
+    emit(ok_payload({"group": group_info_json(info)}), group_info_lines(info), json_mode=args.json)
+    return 0
+
+
+def _group_remove(args: argparse.Namespace, runtime: Runtime) -> int:
+    if args.force:
+        return _group_delete(args, runtime, _local_group(args.name))
+    if args.handle is None:
+        raise CallboardError(
+            "group remove needs HANDLE, or --force to delete the group", code="usage"
+        )
+    return _group_change(args, runtime)
+
+
+def _group_delete(args: argparse.Namespace, runtime: Runtime, shown: str) -> int:
+    if args.handle is not None:
+        raise CallboardError("--force deletes the whole group; it takes no HANDLE", code="usage")
+    if not args.as_handle:
+        raise CallboardError("--force needs --as HUMAN", code="usage")
+    with closing(open_store(store_path(runtime.env))) as conn:
+        require_human(conn, args.as_handle, "group remove --force")
+        current = group_id(conn, shown.removeprefix("group:"))
+        count = delete_group(conn, shown)
+    payload = ok_payload({"conversation": current, "group_deleted": True, "messages": count})
+    noun = "message" if count == 1 else "messages"
+    emit(payload, [f"deleted {current} and its {count} {noun}"], json_mode=args.json)
+    return 0
+
+
+def _group_leave(args: argparse.Namespace, runtime: Runtime) -> int:
+    name = validate_target(args.name, "group")
+    config = settings(runtime)
+    with as_caller(args, runtime, bellhop(runtime, config)) as (conn, caller):
+        name = _current_name(conn, name, caller.handle)
+        requested = MembershipRequest(name, caller, "remove", caller.handle, runtime.clock(), None)
+        with nullcontext() if "/" in name else group_attachment_guard(runtime):
+            result = change_group(conn, requested, config.federation)
+    alias = f"group:{name}"
+    fields: dict[str, object] = {"conversation": alias, "handle": caller.handle}
+    if result.id is not None:
+        lines = [f"queued leave for {caller.handle} at {alias}"]
+        fields.update(queued=True, id=result.id)
+    else:
+        gone = [f"{alias} had no members left and is gone; its name is free"]
+        lines = [f"left {alias}", *(gone if result.retired else [])]
+        fields["group_deleted"] = result.retired
+    emit(ok_payload(fields), lines, json_mode=args.json)
+    return 0
+
+
+def _group_rename(args: argparse.Namespace, runtime: Runtime) -> int:
+    shown = _local_group(args.name)
+    new_name = validate_handle(args.new_name, "group")
+    with as_caller(args, runtime, bellhop(runtime, settings(runtime))) as (conn, caller):
+        previous = group_id(conn, shown.removeprefix("group:"))
+        renamed = rename_group(conn, shown, new_name, caller.handle)
+        aliases = aliases_of(conn, [renamed])[renamed]
+    payload = ok_payload({"conversation": renamed, "previous": previous, "aliases": list(aliases)})
+    line = (
+        f"{renamed} already has that name"
+        if renamed == previous
+        else f"renamed {previous} to {renamed}; {previous} still resolves"
+    )
+    emit(payload, [line], json_mode=args.json)
+    return 0
+
+
+def _group_describe(args: argparse.Namespace, runtime: Runtime) -> int:
+    shown = _local_group(args.name)
+    description = clean_description(args.text)
+    config = settings(runtime)
+    with as_caller(args, runtime, bellhop(runtime, config)) as (conn, caller):
+        with read_transaction(conn):
+            current = group_id(conn, shown.removeprefix("group:"))
+            require_group_member(conn, current, caller.handle, shown)
+            recipients = members(conn, current)
+        if description is not None:
+            attempt = _draft(current, caller.handle, description, None, runtime)
+            screen_description(conn, attempt, recipients, config, runtime)
+        current = set_description(conn, shown, caller.handle, description)
+    payload = ok_payload({"conversation": current, "description": description})
+    line = (
+        f"cleared the description of {current}"
+        if description is None
+        else f"described {current}: {one_line(description)}"
+    )
+    emit(payload, [line], json_mode=args.json)
     return 0
 
 
 GROUP_ACTIONS = {
     "add": _group_change,
     "create": _group_create,
+    "describe": _group_describe,
+    "info": _group_info,
     "join": _group_change,
+    "leave": _group_leave,
     "list": _group_list,
-    "remove": _group_change,
+    "remove": _group_remove,
+    "rename": _group_rename,
     "send": _group_send,
 }
 

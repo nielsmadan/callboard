@@ -2,12 +2,14 @@ import sqlite3
 import stat
 from collections.abc import Iterator
 from contextlib import closing
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
 
+from callboard.conversations import aliases_of, canonical_id, conversation, ensure_dm
 from callboard.errors import CallboardError
-from callboard.messages import message, read_message, send_direct
+from callboard.messages import insert_delivery, message, read_message
 from callboard.models import Message, Participant, RosterEntry
 from callboard.receipts import receipts
 from callboard.store import (
@@ -18,6 +20,7 @@ from callboard.store import (
     connect,
     enable_wal,
     export_local_roster,
+    has_aliases,
     has_screening_audit,
     join_participant,
     local_roster_revision,
@@ -42,6 +45,7 @@ from helpers import CLOCK, NEXT_WEEK
 
 TABLES = [
     "attachments",
+    "conversation_aliases",
     "conversations",
     "federation_capacity",
     "federation_deliveries",
@@ -278,7 +282,11 @@ def test_delivery_migration_preserves_existing_chat_and_directory(tmp_path: Path
         _seed_roster(conn, prior)
         for handle in ("alex", "sam"):
             join_participant(conn, handle, "human", None, prior)
-        sent = send_direct(conn, draft, "sam", level="none")
+        with write(conn):
+            conversation_id = ensure_dm(conn, "alex", "sam", prior)
+            sent = insert_delivery(
+                conn, replace(draft, conversation_id=conversation_id), (), {"sam": "none"}, None
+            )
 
     with closing(open_store(path)) as conn:
         assert read_message(conn, sent.id, "sam", later, peek=False)[1] == sent
@@ -870,3 +878,82 @@ def test_the_archive_flag_is_only_zero_or_one(tmp_path: Path) -> None:
         _legacy_rows(conn)
         with pytest.raises(sqlite3.IntegrityError, match="CHECK"):
             conn.execute("UPDATE conversations SET archived = 2")
+
+
+V16_ROWS = (
+    "SELECT * FROM participants ORDER BY handle",
+    "SELECT * FROM conversations ORDER BY id",
+    "SELECT * FROM members ORDER BY conversation_id, handle",
+    "SELECT * FROM messages ORDER BY seq",
+    "SELECT * FROM receipts ORDER BY message_id, recipient",
+    "SELECT * FROM mentions ORDER BY message_id, handle",
+)
+
+
+def _dump(conn: sqlite3.Connection) -> list[list[tuple[object, ...]]]:
+    return [[tuple(row) for row in conn.execute(sql)] for sql in V16_ROWS]
+
+
+def _populated_v16(path: Path) -> list[list[tuple[object, ...]]]:
+    with closing(connect(path)) as conn:
+        migrate(conn, MIGRATIONS[:16])
+        _legacy_rows(conn)
+        conn.execute(
+            "INSERT INTO members (conversation_id, handle, role, joined_at)"
+            " VALUES ('group:ops', 'enki', 'member', ?)",
+            (CLOCK,),
+        )
+        conn.execute(
+            "INSERT INTO receipts (message_id, recipient, ping) VALUES ('cb_000000000001', 'enki',"
+            " 'idle')"
+        )
+        conn.execute("INSERT INTO mentions (message_id, handle) VALUES ('cb_000000000001', 'enki')")
+        return _dump(conn)
+
+
+def test_a_version_16_store_gains_descriptions_attention_and_aliases(tmp_path: Path) -> None:
+    path = tmp_path / "callboard.sqlite"
+    before = _populated_v16(path)
+    with closing(open_store(path)) as conn:
+        after = _dump(conn)
+        migrate(conn)
+        assert schema_version(conn) == 17
+        assert has_aliases(conn)
+        added = conn.execute(
+            "SELECT c.description, m.attention FROM conversations c"
+            " JOIN members m ON m.conversation_id = c.id"
+        ).fetchall()
+        assert [tuple(row) for row in added] == [(None, None)]
+        indexes = {
+            row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'index'")
+        }
+    assert {"messages_parent", "conversation_aliases_target"} <= indexes
+    assert [
+        [row[: len(old[0])] for row in new] for old, new in zip(before, after, strict=True)
+    ] == (before)
+
+
+def test_a_version_16_store_read_only_resolves_ids_to_themselves(tmp_path: Path) -> None:
+    path = tmp_path / "callboard.sqlite"
+    _populated_v16(path)
+    conn = open_readonly(path)
+    assert conn is not None
+    with closing(conn):
+        assert not has_aliases(conn)
+        assert [canonical_id(conn, ref) for ref in ("group:ops", "group:gone")] == [
+            "group:ops",
+            "group:gone",
+        ]
+        assert aliases_of(conn, ["group:ops"]) == {"group:ops": ()}
+        found = conversation(conn, "group:ops")
+    assert found is not None
+    assert (found.id, found.description) == ("group:ops", None)
+
+
+def test_attention_is_only_a_known_level(tmp_path: Path) -> None:
+    path = tmp_path / "callboard.sqlite"
+    _populated_v16(path)
+    with closing(open_store(path)) as conn:
+        conn.execute("UPDATE members SET attention = 'mute'")
+        with pytest.raises(sqlite3.IntegrityError, match="CHECK"):
+            conn.execute("UPDATE members SET attention = 'loud'")

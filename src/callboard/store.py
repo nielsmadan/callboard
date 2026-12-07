@@ -172,6 +172,24 @@ def has_screening_audit(conn: sqlite3.Connection) -> bool:
     )
 
 
+def has_aliases(conn: sqlite3.Connection) -> bool:
+    return (
+        conn.execute(
+            "SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'conversation_aliases'"
+        ).fetchone()
+        is not None
+    )
+
+
+def has_description(conn: sqlite3.Connection) -> bool:
+    return (
+        conn.execute(
+            "SELECT 1 FROM pragma_table_info('conversations') WHERE name = 'description'"
+        ).fetchone()
+        is not None
+    )
+
+
 def has_archive(conn: sqlite3.Connection) -> bool:
     return (
         conn.execute(
@@ -564,6 +582,20 @@ SCHEMA_V16: tuple[str, ...] = (
     ),
 )
 
+SCHEMA_V17: tuple[str, ...] = (
+    "ALTER TABLE conversations ADD COLUMN description TEXT",
+    (
+        "ALTER TABLE members ADD COLUMN attention TEXT"
+        " CHECK (attention IN ('all', 'mentions', 'mute'))"
+    ),
+    """CREATE TABLE conversation_aliases (
+  alias TEXT PRIMARY KEY,
+  conversation_id TEXT NOT NULL REFERENCES conversations (id)
+)""",
+    "CREATE INDEX conversation_aliases_target ON conversation_aliases (conversation_id)",
+    "CREATE INDEX messages_parent ON messages (parent_id)",
+)
+
 
 MIGRATIONS: tuple[tuple[str, ...], ...] = (
     SCHEMA_V1,
@@ -582,6 +614,7 @@ MIGRATIONS: tuple[tuple[str, ...], ...] = (
     SCHEMA_V14,
     SCHEMA_V15,
     SCHEMA_V16,
+    SCHEMA_V17,
 )
 
 

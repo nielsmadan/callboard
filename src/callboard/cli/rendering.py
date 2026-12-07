@@ -6,10 +6,12 @@ from callboard.models import (
     SCREENING_SUBJECT_WARNING,
     SCREENING_WARNING,
     Attachment,
+    Attention,
     AuditEvent,
     Conversation,
     ConversationSummary,
     Delivery,
+    GroupInfo,
     InboxEntry,
     ListedGroup,
     Message,
@@ -19,11 +21,13 @@ from callboard.models import (
     SearchHit,
     Sequenced,
     Snapshot,
+    attention_level,
 )
 from callboard.refs import ref_of
 from callboard.text import one_line, shortened, visible
 
 PREVIEW_LIMIT = 140
+LISTED_DESCRIPTION_LIMIT = 60
 MATCH_CONTEXT = 30
 
 
@@ -256,11 +260,13 @@ def summary_json(summary: ConversationSummary) -> dict[str, object]:
         "kind": found.kind,
         "name": found.name,
         **_subject_fields(found),
+        "description": found.description,
         "project": found.project,
         "archived": found.archived,
         "created_by": found.created_by,
         "created_at": found.created_at,
         "members": list(summary.members),
+        "aliases": list(summary.aliases),
         "messages": summary.messages,
         "first_seq": summary.first_seq,
         "last": None if summary.last is None else last_json(summary.last),
@@ -376,20 +382,54 @@ def audit_line(event: AuditEvent) -> str:
     )
 
 
-def listed_json(found: Conversation, caller: str) -> dict[str, object]:
-    return {**conversation_json(found, caller), "archived": found.archived}
-
-
-def listed_group_json(listed: ListedGroup, caller: str) -> dict[str, object]:
+def listed_json(found: Conversation, caller: str, attention: Attention | None) -> dict[str, object]:
     return {
-        **listed_json(listed.conversation, caller),
+        **conversation_json(found, caller),
+        "description": found.description,
+        "archived": found.archived,
+        "attention": attention,
+    }
+
+
+def listed_group_json(
+    listed: ListedGroup, caller: str, attention: Attention | None
+) -> dict[str, object]:
+    return {
+        **listed_json(listed.conversation, caller, attention),
         "open": listed.open,
         "joined": listed.joined,
     }
 
 
+def effective_attention(found: Conversation, explicit: Mapping[str, Attention]) -> Attention:
+    return attention_level(found.kind, explicit.get(found.id))
+
+
+def attention_json(found: Conversation, caller: str, level: Attention) -> dict[str, object]:
+    return {"ref": ref_of(found.id, caller), "conversation_id": found.id, "level": level}
+
+
+def attention_line(found: Conversation, caller: str, level: Attention, *, default: bool) -> str:
+    return f"attention for {ref_of(found.id, caller)}: {level}{' (default)' if default else ''}"
+
+
+def attention_settings_lines(
+    settings: Sequence[tuple[Conversation, Attention]], caller: str
+) -> list[str]:
+    width = max((len(ref_of(found.id, caller)) for found, _ in settings), default=0)
+    return [f"{ref_of(found.id, caller):<{width}}  {level}" for found, level in settings] or [
+        "no attention settings; every conversation uses its default"
+    ]
+
+
 def _listed_label(found: Conversation, caller: str) -> str:
     return _archived_label(ref_of(found.id, caller), found)
+
+
+def _listed_description(found: Conversation) -> str:
+    if found.description is None:
+        return ""
+    return f"  {shortened(found.description, LISTED_DESCRIPTION_LIMIT)}"
 
 
 def listed_group_lines(groups: Sequence[ListedGroup], caller: str) -> list[str]:
@@ -403,8 +443,45 @@ def listed_group_lines(groups: Sequence[ListedGroup], caller: str) -> list[str]:
                 item.conversation.project or "-",
             )
         )
+        + _listed_description(item.conversation)
         for item in groups
     ] or ["no groups"]
+
+
+def group_info_json(info: GroupInfo) -> dict[str, object]:
+    found = info.conversation
+    return {
+        "conversation": found.id,
+        "name": found.name,
+        "description": found.description,
+        "project": found.project,
+        "open": info.open,
+        "joined": info.joined,
+        "created_by": found.created_by,
+        "created_at": found.created_at,
+        "archived": found.archived,
+        "members": None if info.members is None else list(info.members),
+        "aliases": list(info.aliases),
+        "messages": info.messages,
+        "attention": info.attention,
+    }
+
+
+def group_info_lines(info: GroupInfo) -> list[str]:
+    found = info.conversation
+    description = "-" if found.description is None else one_line(found.description)
+    members = "join to see" if info.members is None else ", ".join(info.members)
+    return [
+        f"name: {found.name}",
+        f"description: {description}",
+        f"project: {found.project or '-'}",
+        _archived_label("open" if info.open else "closed", found),
+        f"created by {found.created_by} at {found.created_at}",
+        f"members: {members}",
+        *([f"former names: {', '.join(info.aliases)}"] if info.aliases else []),
+        f"messages: {info.messages}",
+        *([f"attention: {info.attention}"] if info.attention is not None else []),
+    ]
 
 
 def _shown_subject(found: Conversation) -> str:
@@ -417,6 +494,7 @@ def listed_lines(conversations: Sequence[Conversation], caller: str) -> list[str
     width = max((len(_listed_label(found, caller)) for found in conversations), default=0)
     return [
         f"{_listed_label(found, caller).ljust(width)}  {found.kind}  {_shown_subject(found)}".rstrip()
+        + _listed_description(found)
         for found in conversations
     ] or ["no conversations"]
 
@@ -427,19 +505,19 @@ def _match_start(text: str, needle: str) -> int:
     return folded[at][0] if at >= 0 else 0
 
 
-def _match_preview(message: Message, needle: str) -> str:
+def _match_preview(message: Message, needle: str | None) -> str:
     if message.flagged:
         return SCREENING_WARNING
     flat = one_line(message.body)
     if len(flat) <= PREVIEW_LIMIT:
         return flat
-    match = _match_start(flat, needle.casefold())
+    match = 0 if needle is None else _match_start(flat, needle.casefold())
     start = max(0, min(match - MATCH_CONTEXT, len(flat) - (PREVIEW_LIMIT - 1)))
     lead = "…" if start else ""
     return lead + shortened(flat[start:], PREVIEW_LIMIT - len(lead))
 
 
-def search_json(hit: SearchHit, caller: str, *, needle: str) -> dict[str, object]:
+def search_json(hit: SearchHit, caller: str, *, needle: str | None) -> dict[str, object]:
     found = hit.conversation
     message = hit.message.message
     return {
@@ -454,7 +532,7 @@ def search_json(hit: SearchHit, caller: str, *, needle: str) -> dict[str, object
     }
 
 
-def _search_line(hit: SearchHit, caller: str, *, needle: str) -> str:
+def _search_line(hit: SearchHit, caller: str, *, needle: str | None) -> str:
     found = hit.conversation
     message = hit.message.message
     label = _listed_label(found, caller)
@@ -463,5 +541,5 @@ def _search_line(hit: SearchHit, caller: str, *, needle: str) -> str:
     return f"{message.id}  {message.created_at}  {where}  {message.sender}: {_match_preview(message, needle)}"
 
 
-def search_lines(hits: Sequence[SearchHit], caller: str, *, needle: str) -> list[str]:
+def search_lines(hits: Sequence[SearchHit], caller: str, *, needle: str | None) -> list[str]:
     return [_search_line(hit, caller, needle=needle) for hit in hits] or ["no matches"]

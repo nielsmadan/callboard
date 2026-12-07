@@ -40,15 +40,24 @@ public struct ViewMark: Codable, Sendable, Equatable {
         guard let store else { return 0 }
         return Self.newCount(
             for: conversation,
-            mark: saved.marks[store]?[conversation.id],
+            mark: Self.mark(for: conversation, in: saved.marks[store] ?? [:]),
             hasBaseline: saved.baselines.contains(store)
         )
     }
 
     public func markViewed(_ conversation: ConversationSummary) {
         guard let store else { return }
-        saved.marks[store, default: [:]][conversation.id] = Self.mark(of: conversation)
+        var marks = saved.marks[store] ?? [:]
+        conversation.formerIds.forEach { marks[$0] = nil }
+        marks[conversation.id] = Self.mark(of: conversation)
+        saved.marks[store] = marks
         persist()
+    }
+
+    private static func mark(for conversation: ConversationSummary, in marks: [String: ViewMark]) -> ViewMark? {
+        let candidates = ([conversation.id] + conversation.formerIds).compactMap { marks[$0] }
+        let matching = candidates.filter { $0.firstSeq == conversation.firstSeq }
+        return matching.max { $0.messages < $1.messages } ?? candidates.first
     }
 
     static func newCount(for conversation: ConversationSummary, mark: ViewMark?, hasBaseline: Bool) -> Int {

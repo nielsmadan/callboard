@@ -66,4 +66,22 @@ cb_150aa32e4334  2026-11-13T23:39:48Z  enki: Release plan for 0.2
 cb_23a151907e75  2026-11-13T23:39:49Z  nanna (reply to cb_150aa32e4334): Friday works for me
 ```
 
-Not supported: folders, forwarding, deleting and search.
+## Attention
+
+A thread you are in can be muted, or limited to messages that mention you, with
+`callboard attention mail:<id> mute` (the levels are `all`, `mentions` and `mute`); mail rings at
+`all` by default. A mention in mail is an `@handle` in the body.
+
+```
+$ callboard attention mail:b2e4ed9edaa3 mute
+attention for mail:b2e4ed9edaa3: mute
+```
+
+The thread stays in your `inbox` and `history`; only the ring is dropped. `mentions` keeps
+the mail's normal ring for messages that mention you, and `mute` drops every ring. See [Attention](chat.md#attention). Attention
+applies to a thread that exists, so it cannot be set ahead of a mail.
+
+`mail:<id>` threads can be searched with `callboard search`, read with `thread` and paged with the
+`history` filters ([Chat](chat.md#catching-up)).
+
+Not supported: folders, forwarding and deleting.

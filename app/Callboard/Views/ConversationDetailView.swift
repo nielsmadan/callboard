@@ -22,6 +22,14 @@ struct ConversationDetailView: View {
         VStack(alignment: .leading, spacing: 2) {
             Text(verbatim: ListArrangement.title(of: conversation))
                 .font(.title3.bold())
+                .accessibilityAddTraits(.isHeader)
+            if let description = conversation.description {
+                Text(verbatim: description)
+                    .font(.callout.weight(.thin))
+                    .lineLimit(2)
+                    .textSelection(.enabled)
+                    .help(description)
+            }
             Text(verbatim: subtitle)
                 .font(.callout)
                 .foregroundStyle(.secondary)

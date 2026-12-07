@@ -343,3 +343,25 @@ def test_search_traces_only_the_operation_and_result(traced: Callboard) -> None:
         "code",
         "ms",
     }
+
+
+def test_group_descriptions_stay_out_of_the_trace(traced: Callboard) -> None:
+    seed(("enki", "enki"), ("nanna", None))
+    marker = "syntheticdescriptionmarker"
+    outcomes = [
+        traced("--as", "enki", "group", "create", "ops", "--open", "--description", marker),
+        traced("--as", "enki", "group", "describe", "ops", f"{marker} again"),
+        traced("--as", "nanna", "group", "describe", "ops", marker),
+        traced("--as", "enki", "group", "describe", "ops", marker, "--bogus"),
+    ]
+    assert [result.code for result in outcomes] == [0, 0, 3, 2]
+    assert marker not in trace_path(os.environ).read_text()
+    assert marker in traced("--as", "enki", "group", "info", "ops").out
+    commands = [event for event in events(traced, "command") if "group" in event["argv"]]
+    assert [(event["argv"], event["exit"]) for event in commands] == [
+        (["group", "create"], 0),
+        (["group", "describe"], 0),
+        (["group", "describe"], 3),
+        (["group", "describe"], 2),
+        (["--as", "enki", "group", "info", "ops"], 0),
+    ]

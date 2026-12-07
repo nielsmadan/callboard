@@ -1,11 +1,12 @@
 import argparse
 import os
+import shlex
 import shutil
 import sqlite3
 from collections.abc import Mapping, Sequence
-from dataclasses import replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Literal
+from typing import Literal, NamedTuple
 
 from callboard.attachments import attachment as attachment_of
 from callboard.attachments import attachments_of
@@ -15,6 +16,10 @@ from callboard.cli.invitations import invitation_receipts, read_invitation
 from callboard.cli.presentation import diagnostic, emit
 from callboard.cli.rendering import (
     attachment_json,
+    attention_json,
+    attention_line,
+    attention_settings_lines,
+    effective_attention,
     inbox_json,
     inbox_lines,
     listed_json,
@@ -28,25 +33,46 @@ from callboard.cli.rendering import (
     search_lines,
     submission_line,
 )
-from callboard.conversations import list_conversations
+from callboard.conversations import (
+    attention_of,
+    attention_settings,
+    canonical_id,
+    conversation,
+    list_conversations,
+    require_member,
+    require_participants,
+    set_attention,
+    set_dm_attention,
+)
 from callboard.errors import CallboardError
 from callboard.jsonout import ok_payload
 from callboard.messages import history as history_of
-from callboard.messages import read_conversation, read_message, require_message, search_messages
+from callboard.messages import (
+    read_conversation,
+    read_message,
+    require_message,
+    search_messages,
+    seq_of,
+)
+from callboard.messages import thread as thread_of
 from callboard.models import (
+    DEFAULT_ATTENTION,
     SCREENING_SUBJECT_WARNING,
     SCREENING_WARNING,
     Attachment,
+    Attention,
     Conversation,
     Message,
+    MessageFilter,
     Runtime,
     SearchQuery,
+    attention_level,
 )
 from callboard.paths import attachments_dir
 from callboard.ping import refresh
 from callboard.receipts import inbox as inbox_of
 from callboard.receipts import receipts as receipts_of
-from callboard.refs import INVITATION_ID, ConversationRef, parse_ref, ref_of
+from callboard.refs import INVITATION_ID, MESSAGE_ID, ConversationRef, dm_id, parse_ref, ref_of
 from callboard.store import read_transaction
 from callboard.text import one_line
 
@@ -79,32 +105,118 @@ def conversations(args: argparse.Namespace, runtime: Runtime) -> int:
     bell = bellhop(runtime, settings(runtime))
     with as_caller(args, runtime, bell) as (conn, caller), read_transaction(conn):
         found = list_conversations(conn, caller.handle, include_archived=args.include_archived)
+        explicit = {item.id: level for item, level in attention_settings(conn, caller.handle)}
     me = caller.handle
-    payload = ok_payload({"conversations": [listed_json(item, me) for item in found]})
+    payload = ok_payload(
+        {
+            "conversations": [
+                listed_json(item, me, effective_attention(item, explicit)) for item in found
+            ]
+        }
+    )
     emit(payload, listed_lines(found, me), json_mode=args.json)
     return 0
 
 
 def _check_search(args: argparse.Namespace) -> None:
-    if not args.query.strip():
+    if args.query is not None and not args.query.strip():
         raise CallboardError("empty search; pass the text to find", code="usage")
-    if args.since is not None and args.before is not None and args.since >= args.before:
+
+
+def _bound(
+    conn: sqlite3.Connection, flag: str, message_id: str, caller: str, within: str | None
+) -> int:
+    found = seq_of(conn, message_id)
+    if found is None:
+        raise CallboardError(f"{flag}: no message {message_id}", code="message_not_found")
+    seq, conversation_id = found
+    require_message(conn, message_id, caller)
+    if within is not None and conversation_id != within:
         raise CallboardError(
-            f"--since {args.since} must be earlier than --before {args.before}", code="usage"
+            f"{flag}: {message_id} is in another conversation ({conversation_id})", code="usage"
         )
+    return seq
 
 
-def _scope(text: str, caller: str) -> str:
+def _filters(
+    conn: sqlite3.Connection, args: argparse.Namespace, caller: str, within: str | None
+) -> MessageFilter:
+    before: str | None = args.before
+    by_message = before is not None and MESSAGE_ID.fullmatch(before) is not None
+    if args.since is not None and before is not None and not by_message and args.since >= before:
+        raise CallboardError(
+            f"--since {args.since} must be earlier than --before {before}", code="usage"
+        )
+    return MessageFilter(
+        since=args.since,
+        before_day=None if by_message else before,
+        before_seq=(
+            _bound(conn, "--before", before, caller, within)
+            if before is not None and by_message
+            else None
+        ),
+        after_seq=(
+            None if args.after is None else _bound(conn, "--after", args.after, caller, within)
+        ),
+        sender=args.sender,
+        mentions=args.mentions,
+        replies_to=args.replies_to,
+    )
+
+
+def _more_hint(args: argparse.Namespace, oldest: str, newest: str) -> str:
+    paging_forward = args.after is not None
+    query: str | None = getattr(args, "query", None)
+    flags: list[str] = []
+    for flag, value in (
+        ("--in", getattr(args, "scope", None)),
+        ("--since", args.since),
+        ("--from", args.sender),
+        ("--mentions", args.mentions),
+        ("--replies-to", args.replies_to),
+    ):
+        if value is not None:
+            flags.extend((flag, value))
+    flags.extend(
+        flag
+        for flag in ("--has-attachment", "--include-archived")
+        if getattr(args, flag[2:].replace("-", "_"), False)
+    )
+    flags.extend(("--limit", str(args.limit)))
+    if paging_forward:
+        if args.before is not None:
+            flags.extend(("--before", args.before))
+        flags.extend(("--after", newest))
+    else:
+        flags.extend(("--before", oldest))
+    head = [args.command, *([args.ref] if args.command == "history" else [])]
+    if query is None:
+        tail: list[str] = []
+    elif query.startswith("-"):
+        tail = ["--", query]
+    else:
+        head.append(query)
+        tail = []
+    label = "newer" if paging_forward else "older"
+    caller = [] if args.as_handle is None else ["--as", args.as_handle]
+    return f"{label} messages: {shlex.join(['callboard', *caller, *head, *flags, *tail])}"
+
+
+def _conversation_ref(text: str, caller: str, prefix: str = "") -> ConversationRef:
     try:
         ref = parse_ref(text, caller)
     except CallboardError:
         ref = None
     if not isinstance(ref, ConversationRef):
         raise CallboardError(
-            f"--in: '{text}' is not a conversation; use @handle, group:<name> or mail:<id>",
+            f"{prefix}'{text}' is not a conversation; use @handle, group:<name> or mail:<id>",
             code="usage",
         )
-    return ref.conversation_id
+    return ref
+
+
+def _scope(conn: sqlite3.Connection, text: str, caller: str) -> str:
+    return canonical_id(conn, _conversation_ref(text, caller, "--in: ").conversation_id)
 
 
 def search(args: argparse.Namespace, runtime: Runtime) -> int:
@@ -113,31 +225,43 @@ def search(args: argparse.Namespace, runtime: Runtime) -> int:
     with as_caller(args, runtime, bell) as (conn, caller), read_transaction(conn):
         query = SearchQuery(
             text=args.query,
-            conversation_id=None if args.scope is None else _scope(args.scope, caller.handle),
-            sender=args.sender,
-            since=args.since,
-            before=args.before,
+            filters=_filters(conn, args, caller.handle, None),
+            conversation_id=(
+                None if args.scope is None else _scope(conn, args.scope, caller.handle)
+            ),
             has_attachment=args.has_attachment,
             include_archived=args.include_archived,
             limit=args.limit,
         )
-        hits = search_messages(conn, caller.handle, query)
+        hits, more = search_messages(conn, caller.handle, query)
     me = caller.handle
-    payload = ok_payload({"matches": [search_json(hit, me, needle=args.query) for hit in hits]})
-    emit(payload, search_lines(hits, me, needle=args.query), json_mode=args.json)
+    ids = [hit.message.message.id for hit in hits]
+    footer = [_more_hint(args, ids[-1], ids[0])] if more else []
+    payload = ok_payload(
+        {"matches": [search_json(hit, me, needle=args.query) for hit in hits], "more": more}
+    )
+    emit(payload, [*search_lines(hits, me, needle=args.query), *footer], json_mode=args.json)
     return 0
+
+
+@dataclass(frozen=True)
+class Listing:
+    items: Sequence[Message]
+    files: Mapping[str, Sequence[Attachment]]
+    fields: Mapping[str, object] = field(default_factory=dict)
+    footer: Sequence[str] = ()
 
 
 def _show_messages(
     args: argparse.Namespace,
     conversation: Conversation,
     caller: str,
-    items: Sequence[Message],
-    files: Mapping[str, Sequence[Attachment]],
+    listing: Listing,
     directory: Path,
 ) -> int:
     label = ref_of(conversation.id, caller)
-    fields: dict[str, object] = {"ref": label}
+    items, files = listing.items, listing.files
+    fields: dict[str, object] = {"ref": label, **listing.fields}
     if args.command == "read":
         fields["peek"] = args.peek
     warnings: list[str] = []
@@ -151,6 +275,7 @@ def _show_messages(
     fields["messages"] = messages_json(items, files, directory)
     empty = "no unread messages" if args.command == "read" else "no messages"
     lines.extend(messages_lines(items, files, directory) or [f"{empty} in {label}"])
+    lines.extend(listing.footer)
     emit(ok_payload(fields, warnings), lines, json_mode=args.json)
     return 0
 
@@ -173,7 +298,7 @@ def read(args: argparse.Namespace, runtime: Runtime) -> int:
             items = [found]
         files = attachments_of(conn, [item.id for item in items])
     return _show_messages(
-        args, conversation, caller.handle, items, files, attachments_dir(runtime.env)
+        args, conversation, caller.handle, Listing(items, files), attachments_dir(runtime.env)
     )
 
 
@@ -182,17 +307,30 @@ def history(args: argparse.Namespace, runtime: Runtime) -> int:
     with as_caller(args, runtime, bell) as (conn, caller), read_transaction(conn):
         ref = parse_ref(args.ref, caller.handle)
         if isinstance(ref, ConversationRef):
-            conversation_id, anchor = ref.conversation_id, None
+            shown = ref.conversation_id
+            conversation_id, anchor = canonical_id(conn, shown), None
+            if conversation_id != shown:
+                require_member(conn, conversation_id, caller.handle, shown)
         else:
             thread, found = require_message(conn, ref.message_id, caller.handle)
             conversation_id, anchor = thread.id, found.id
-        conversation, items = history_of(
-            conn, conversation_id, args.limit, caller.handle, anchor=anchor
+        filters = _filters(conn, args, caller.handle, conversation_id)
+        conversation, items, more = history_of(
+            conn, conversation_id, args.limit, caller.handle, filters, anchor=anchor
         )
         files = attachments_of(conn, [item.id for item in items])
-    return _show_messages(
-        args, conversation, caller.handle, items, files, attachments_dir(runtime.env)
-    )
+    footer = [_more_hint(args, items[0].id, items[-1].id)] if more else []
+    listing = Listing(items, files, {"more": more}, footer)
+    return _show_messages(args, conversation, caller.handle, listing, attachments_dir(runtime.env))
+
+
+def thread(args: argparse.Namespace, runtime: Runtime) -> int:
+    bell = bellhop(runtime, settings(runtime))
+    with as_caller(args, runtime, bell) as (conn, caller), read_transaction(conn):
+        conversation, root, items = thread_of(conn, args.message_id, caller.handle)
+        files = attachments_of(conn, [item.id for item in items])
+    listing = Listing(items, files, {"root": root})
+    return _show_messages(args, conversation, caller.handle, listing, attachments_dir(runtime.env))
 
 
 def receipts(args: argparse.Namespace, runtime: Runtime) -> int:
@@ -267,4 +405,73 @@ def attachment(args: argparse.Namespace, runtime: Runtime) -> int:
             f"--out: cannot write {args.out}: {error.strerror}", code="usage"
         ) from error
     _got(args, item, runtime, args.out)
+    return 0
+
+
+def _attention_ref(text: str, caller: str) -> tuple[str, str | None]:
+    shown = _conversation_ref(text, caller).conversation_id
+    if shown == dm_id(caller, caller):
+        raise CallboardError("there is no direct chat with yourself", code="usage")
+    partner = ref_of(shown, caller).removeprefix("@") if shown.startswith("dm:") else None
+    return shown, partner
+
+
+class AttentionView(NamedTuple):
+    conversation: Conversation
+    level: Attention
+    is_default: bool
+
+
+def _set_attention(
+    conn: sqlite3.Connection,
+    shown: str,
+    partner: str | None,
+    caller: str,
+    level: Attention,
+    now: str,
+) -> AttentionView:
+    if partner is None:
+        found = set_attention(conn, shown, caller, level)
+    else:
+        found = set_dm_attention(conn, caller, partner, level, now)
+    return AttentionView(found, level, level == DEFAULT_ATTENTION[found.kind])
+
+
+def _show_attention(
+    conn: sqlite3.Connection, shown: str, partner: str | None, caller: str, now: str
+) -> AttentionView:
+    with read_transaction(conn):
+        if partner is not None:
+            require_participants(conn, [partner])
+        if partner is not None and conversation(conn, shown) is None:
+            unstarted = Conversation(shown, "dm", None, None, None, caller, now)
+            return AttentionView(unstarted, attention_level("dm", None), True)
+        found = require_member(conn, canonical_id(conn, shown), caller, shown)
+        level = attention_of(conn, found.id, [caller])[caller]
+    return AttentionView(found, attention_level(found.kind, level), level is None)
+
+
+def attention(args: argparse.Namespace, runtime: Runtime) -> int:
+    bell = bellhop(runtime, settings(runtime))
+    with as_caller(args, runtime, bell) as (conn, caller):
+        me = caller.handle
+        if args.ref is None:
+            with read_transaction(conn):
+                found = attention_settings(conn, me)
+            payload = ok_payload(
+                {"settings": [attention_json(item, me, level) for item, level in found]}
+            )
+            emit(payload, attention_settings_lines(found, me), json_mode=args.json)
+            return 0
+        shown, partner = _attention_ref(args.ref, me)
+        view = (
+            _show_attention(conn, shown, partner, me, runtime.clock())
+            if args.level is None
+            else _set_attention(conn, shown, partner, me, args.level, runtime.clock())
+        )
+    payload = ok_payload(
+        {**attention_json(view.conversation, me, view.level), "default": view.is_default}
+    )
+    line = attention_line(view.conversation, me, view.level, default=view.is_default)
+    emit(payload, [line], json_mode=args.json)
     return 0

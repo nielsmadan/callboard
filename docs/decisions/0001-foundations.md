@@ -25,6 +25,9 @@ Product:
 
   A recipient with no route gets no ping, and the sender is never rung. Every ping passes
   `--or-hold` and the idempotency key `<message-id>:<recipient>`.
+- Amended 2026-12-07 by [0007](0007-lifecycle-attention-filters.md): each recipient's attention
+  level (`all`, `mentions` or `mute`) can keep or drop the ring above. The defaults reproduce this
+  table, and a sender's `--now` rings through every level.
 - A short ping (body of 500 characters or less, no attachments, level `idle` or `now`) carries the
   full text and counts as read once bellhop confirms it (immediately, or when a refresh within
   15 minutes of sending sees the confirmation). Anything else, including every `hold`

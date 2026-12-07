@@ -7,7 +7,7 @@ import pytest
 
 from callboard.cli.dispatch import run
 from callboard.models import Runtime
-from helpers import Callboard, rows, seed
+from helpers import Callboard, FakeBellhop, rows, seed
 
 pytestmark = pytest.mark.usefixtures("ringing")
 
@@ -169,3 +169,131 @@ def test_as_works_after_the_command_too(cb: Callboard) -> None:
     assert cb("group", "send", "ops", "@nanna", "--as", "niels").code == 0
     assert rows("SELECT sender FROM messages ORDER BY seq") == [("enki",), ("niels",)]
     assert cb("inbox", "--json", "--as", "nanna").json()["conversations"][0]["ref"] == "group:ops"
+
+
+def test_a_muted_dm_records_no_ping_and_stays_unread(cb: Callboard, ringing: FakeBellhop) -> None:
+    assert cb("--as", "enki", "dm", "nanna", "first").code == 0
+    assert cb("--as", "nanna", "attention", "@enki", "mute") == (
+        0,
+        "attention for @enki: mute\n",
+        "",
+    )
+    calls = len(ringing.calls())
+    assert cb("--as", "enki", "dm", "nanna", "second").code == 0
+    assert _receipts()[-1] == ("cb_000000000002", "nanna", "none", None)
+    assert len(ringing.calls()) == calls
+    assert cb("--as", "nanna", "inbox").out == "@enki  2 unread\n"
+
+
+def test_dm_now_rings_through_mute(cb: Callboard) -> None:
+    assert cb("--as", "nanna", "attention", "@enki", "mute").code == 0
+    assert cb("--as", "enki", "dm", "nanna", "wake up", "--now").code == 0
+    assert _receipts() == [("cb_000000000001", "nanna", "now", "pending")]
+
+
+@pytest.mark.parametrize(
+    ("text", "flags", "ping", "state"),
+    [
+        ("plain", [], "none", None),
+        ("plain", ["--now"], "now", "pending"),
+        ("@nanna look", [], "idle", "pending"),
+    ],
+)
+def test_dm_under_mentions_rings_only_a_mention_or_now(
+    cb: Callboard, text: str, flags: list[str], ping: str, state: str | None
+) -> None:
+    assert cb("--as", "nanna", "attention", "@enki", "mentions").code == 0
+    assert cb("--as", "enki", "dm", "nanna", text, *flags).code == 0
+    assert _receipts() == [("cb_000000000001", "nanna", ping, state)]
+
+
+def test_no_ping_under_all_stays_silent(cb: Callboard) -> None:
+    assert cb("--as", "nanna", "attention", "@enki", "all").code == 0
+    assert cb("--as", "enki", "dm", "nanna", "@nanna quiet", "--no-ping").code == 0
+    assert _receipts() == [("cb_000000000001", "nanna", "none", None)]
+
+
+def test_attention_on_a_new_handle_creates_the_dm(cb: Callboard) -> None:
+    result = cb("--as", "enki", "attention", "@nanna", "mute", "--json")
+    assert result.json() == {
+        "schema_version": 1,
+        "status": "ok",
+        "warnings": [],
+        "ref": "@nanna",
+        "conversation_id": "dm:enki:nanna",
+        "level": "mute",
+        "default": False,
+    }
+    assert rows("SELECT id, kind, created_by FROM conversations") == [
+        ("dm:enki:nanna", "dm", "enki")
+    ]
+    assert rows("SELECT handle, attention FROM members ORDER BY handle") == [
+        ("enki", "mute"),
+        ("nanna", None),
+    ]
+
+
+def test_attention_shows_the_default_level_of_a_dm(cb: Callboard) -> None:
+    assert cb("--as", "enki", "dm", "nanna", "hi").code == 0
+    assert cb("--as", "nanna", "attention", "@enki") == (
+        0,
+        "attention for @enki: all (default)\n",
+        "",
+    )
+
+
+@pytest.mark.parametrize(
+    ("argv", "expected"),
+    [
+        (
+            ["attention", "@enki", "mute"],
+            (2, "", "callboard: there is no direct chat with yourself\n"),
+        ),
+        (["attention", "@ghost", "mute"], (3, "", "callboard: no participant 'ghost'\n")),
+        (["attention", "@ghost"], (3, "", "callboard: no participant 'ghost'\n")),
+        (
+            ["attention", "cb_000000000001", "mute"],
+            (
+                2,
+                "",
+                (
+                    "callboard: 'cb_000000000001' is not a conversation;"
+                    " use @handle, group:<name> or mail:<id>\n"
+                ),
+            ),
+        ),
+        (
+            ["attention", "nanna", "mute"],
+            (
+                2,
+                "",
+                (
+                    "callboard: 'nanna' is not a conversation;"
+                    " use @handle, group:<name> or mail:<id>\n"
+                ),
+            ),
+        ),
+    ],
+)
+def test_attention_refuses_what_is_not_your_conversation(
+    cb: Callboard, argv: list[str], expected: tuple[int, str, str]
+) -> None:
+    assert cb("--as", "enki", *argv) == expected
+    assert rows("SELECT count(*) FROM conversations") == [(0,)]
+
+
+def test_attention_shows_the_default_for_a_dm_not_yet_started(cb: Callboard) -> None:
+    assert cb("--as", "enki", "attention", "@nanna") == (
+        0,
+        "attention for @nanna: all (default)\n",
+        "",
+    )
+    assert rows("SELECT count(*) FROM conversations") == [(0,)]
+
+
+def test_attention_takes_only_a_known_level(cb: Callboard) -> None:
+    result = cb("--as", "enki", "attention", "@nanna", "loud")
+    assert (result.code, result.err) == (
+        2,
+        "callboard: argument LEVEL: invalid choice: 'loud' (choose from all, mentions, mute)\n",
+    )

@@ -226,6 +226,7 @@ public struct ThreadState: Equatable, Sendable {
         tracker.begin(store: snapshot.store, snapshot: snapshot.conversations)
         state = .live
         refreshCounts()
+        followRename()
         guard let selectedId else { return }
         guard let summary = selectedInTab else {
             clearSelection()
@@ -365,6 +366,13 @@ public struct ThreadState: Equatable, Sendable {
             guard isCurrent(conversationId, token: token) else { return }
             thread.error = error.localizedDescription
         }
+    }
+
+    private func followRename() {
+        guard let selectedId, !conversations.contains(where: { $0.id == selectedId }),
+              let renamed = conversations.first(where: { $0.formerIds.contains(selectedId) })
+        else { return }
+        self.selectedId = renamed.id
     }
 
     private func isCurrent(_ conversationId: String, token: Int) -> Bool {

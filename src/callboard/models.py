@@ -4,6 +4,7 @@ from typing import Literal, Protocol
 
 ADMIN_BODY_LIMIT = 65_536
 ADMIN_STATUS_LIMIT = 200
+MAX_SEQ = 2**63 - 1
 SCREENING_WARNING = "warning: message flagged by screening"
 SCREENING_SUBJECT_WARNING = "warning: mail subject flagged by screening"
 
@@ -14,6 +15,18 @@ type Ping = Literal["none", "hold", "idle", "now"]
 type Notification = Literal["none", "idle", "now"]
 type PingState = Literal["pending", "sending", "sent", "confirmed", "read", "failed"]
 type DeliveryState = Literal["queued", "received", "failed"]
+type Attention = Literal["all", "mentions", "mute"]
+
+DEFAULT_ATTENTION: Mapping[ConversationKind, Attention] = {
+    "dm": "all",
+    "group": "mentions",
+    "mail": "all",
+    "topic": "all",
+}
+
+
+def attention_level(kind: ConversationKind, level: Attention | None) -> Attention:
+    return level or DEFAULT_ATTENTION[kind]
 
 
 class Emit(Protocol):
@@ -96,6 +109,7 @@ class Conversation:
     created_at: str
     subject_flagged: bool = False
     archived: bool = False
+    description: str | None = None
 
 
 @dataclass(frozen=True)
@@ -111,12 +125,24 @@ class NewGroup:
     project: str | None
     joinable: bool
     remote_open: bool = False
+    description: str | None = None
 
 
 @dataclass(frozen=True)
 class Delivery:
     state: DeliveryState
     error: str | None
+
+
+@dataclass(frozen=True)
+class GroupInfo:
+    conversation: Conversation
+    open: bool
+    joined: bool
+    members: tuple[str, ...] | None
+    aliases: tuple[str, ...]
+    messages: int
+    attention: Attention | None
 
 
 @dataclass(frozen=True)
@@ -130,6 +156,12 @@ class Message:
     flagged: bool = False
     group_position: int | None = None
     submission: Delivery | None = None
+
+
+@dataclass(frozen=True)
+class Ringing:
+    now: bool
+    silenced: bool
 
 
 @dataclass(frozen=True)
@@ -202,12 +234,25 @@ class Sequenced:
 
 
 @dataclass(frozen=True)
+class MessageFilter:
+    since: str | None = None
+    before_day: str | None = None
+    before_seq: int | None = None
+    after_seq: int | None = None
+    sender: str | None = None
+    mentions: str | None = None
+    replies_to: str | None = None
+
+    @property
+    def ascending(self) -> bool:
+        return self.after_seq is not None
+
+
+@dataclass(frozen=True)
 class SearchQuery:
-    text: str
+    text: str | None
+    filters: MessageFilter
     conversation_id: str | None
-    sender: str | None
-    since: str | None
-    before: str | None
     has_attachment: bool
     include_archived: bool
     limit: int
@@ -226,6 +271,7 @@ class ConversationSummary:
     messages: int
     first_seq: int | None
     last: Sequenced | None
+    aliases: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -237,6 +283,7 @@ class Snapshot:
 
 @dataclass(frozen=True)
 class Page:
+    conversation_id: str
     summary: ConversationSummary | None
     messages: tuple[Sequenced, ...]
     files: Mapping[str, Sequence[Attachment]]

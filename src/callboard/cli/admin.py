@@ -111,6 +111,7 @@ def history(args: argparse.Namespace, runtime: Runtime) -> int:
     if found is None:
         raise _missing_conversation(args.conversation_id)
     directory = attachments_dir(runtime.env)
+    current = found.conversation_id
     fields: dict[str, object] = {
         "store": str(path),
         "messages": admin_messages_json(found.messages, found.files, directory),
@@ -118,11 +119,11 @@ def history(args: argparse.Namespace, runtime: Runtime) -> int:
     }
     if found.summary is not None:
         fields["conversation"] = summary_json(found.summary)
-    empty = f"no messages in {args.conversation_id}"
+    empty = f"no messages in {current}"
     if args.before is not None:
         empty += f" before {args.before}"
     lines = admin_messages_lines(found.messages, found.files, directory) or [empty]
-    emit(ok_payload(fields), [*lines, *_older(args.conversation_id, found)], json_mode=args.json)
+    emit(ok_payload(fields), [*lines, *_older(current, found)], json_mode=args.json)
     return 0
 
 

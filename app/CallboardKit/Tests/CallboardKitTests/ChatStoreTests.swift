@@ -398,6 +398,40 @@ struct ChatStoreTests {
         await harness.stop()
     }
 
+    @Test func theSelectionFollowsARename() async throws {
+        let standup = "group:standup"
+        let renamed = Make.conversation(standup, name: "standup", seqs: [1, 2, 4], aliases: [ops])
+        let harness = Harness(reader: FakeReader(pages: [
+            ops: opsPage([1, 2]),
+            standup: Make.page(renamed, [1, 2, 4].map { Make.message($0, in: standup) })
+        ]))
+        let feed = try await harness.start()
+        #expect(await harness.send(opening, on: feed) { harness.store.state == .live })
+        harness.store.isViewing = true
+        await harness.store.select(ops)
+        #expect(await harness.send(Make.snapshot([renamed, Make.conversation(dm, seqs: [3])]), on: feed) {
+            harness.store.thread.messages.map(\.seq) == [1, 2, 4]
+        })
+        #expect(harness.store.selectedId == standup)
+        #expect(await harness.reader.requests.last == HistoryRequest(conversationId: standup, before: nil, limit: 50))
+        #expect(harness.tracker.marked.last == standup)
+        #expect(harness.store.newCount(for: standup) == 0)
+        await harness.stop()
+    }
+
+    @Test func aDeletedSelectionClearsWhileOtherGroupsCarryFormerIds() async throws {
+        let harness = Harness(reader: FakeReader(pages: [ops: opsPage([1, 2])]))
+        let feed = try await harness.start()
+        #expect(await harness.send(opening, on: feed) { harness.store.state == .live })
+        await harness.store.select(ops)
+        let other = Make.conversation("group:other", name: "other", seqs: [5], aliases: ["group:old"])
+        #expect(await harness.send(Make.snapshot([other, Make.conversation(dm, seqs: [3])]), on: feed) {
+            harness.store.selectedId == nil
+        })
+        #expect(harness.store.thread.messages.isEmpty)
+        await harness.stop()
+    }
+
     @Test func snapshotReloadsTheSelectedThread() async throws {
         let calls = Mutex(0)
         let harness = Harness(reader: FakeReader { [ops] _ in

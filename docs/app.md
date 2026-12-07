@@ -29,7 +29,8 @@ The app runs the `callboard` executable and nothing else.
   object per line. The first line is a `snapshot` of the conversations. The `messages` lines
   carry new messages and their updated conversation summaries, or no messages and the summary of
   a conversation that was archived or restored. The `message_status` lines
-  update delivery and submission for messages in an open thread. A new snapshot replaces
+  update delivery and submission for messages in an open thread. A rename, a description change or
+  a deleted group arrives as a new snapshot. A new snapshot replaces
   what the app knew. An event kind it does not know is skipped, and a line over 64 MB counts as
   unreadable output.
 - **The lifeline.** The app keeps the child's standard input open. Closing it is the stop signal:
@@ -81,6 +82,19 @@ track different events.
   counts of archived chats are kept and shown on their rows in the Archive tab. While the feed is
   reconnecting or has stopped, the item shows a warning icon and its tooltip says why.
   Right-clicking the item opens a menu with Open Callboard, Settings and Quit.
+
+## Descriptions, renames and deletes
+
+- A group's description shows under its name in the conversation's header, up to two lines that
+  can be selected, and in full as a tooltip. A group without one shows nothing.
+- When a group is renamed, the feed lists it under its new id with the old ids as `aliases`. The
+  app moves its view marks to the new id, so the new count stays as it was, and if the group is
+  open the selection follows it. The open conversation's scroll position resets, since its view is
+  rebuilt.
+- A group deleted with `callboard group remove NAME --force --as HUMAN`
+  ([Admin](user/admin.md#deleting-a-group)) disappears from the list with the next snapshot, and
+  is closed if it was open.
+- Renaming, describing and deleting stay in the CLI; the app only shows them.
 
 ## Chats and Archive
 
