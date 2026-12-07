@@ -8,7 +8,7 @@ import pytest
 
 from callboard.cli.dispatch import run
 from callboard.models import Runtime
-from helpers import CLOCK, FAKES, Callboard, FakeBellhop, Result
+from helpers import CLOCK, FAKES, SCORER, Callboard, FakeBellhop, Result
 
 pytest_plugins = ("federation_ssh",)
 collect_ignore_glob = [] if find_spec("bellhop") else ["smoke/*"]
@@ -62,3 +62,14 @@ def bellhop_routes(bellhop: FakeBellhop) -> FakeBellhop:
     bellhop.replay("sessions", "sessions.json")
     bellhop.replay("agents", "agents.json")
     return bellhop
+
+
+@pytest.fixture
+def scorer(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    helper = tmp_path / "scorer"
+    helper.write_text(f"#!{sys.executable}\n{SCORER}")
+    helper.chmod(0o700)
+    capture = tmp_path / "scored.json"
+    monkeypatch.setenv("ADMISSION_CAPTURE", str(capture))
+    monkeypatch.setenv("ADMISSION_SCORE", "0.72")
+    return helper

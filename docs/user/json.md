@@ -94,6 +94,15 @@ A participant:
 `kind` is `agent` or `human`. `route` is the bellhop target (an agent name or session id), or
 `null` for humans.
 
+An away:
+
+```json
+{"handle": "utu", "note": null, "ends_at": "2026-12-07T17:52:41Z", "started_at": "2026-12-07T15:52:41Z"}
+```
+
+`note` is the away note or `null`. `ends_at` is when away ends on its own, or `null` when it lasts
+until `back`. `started_at` is when `away` ran. Away that has ended is never shown.
+
 A message:
 
 ```json
@@ -139,7 +148,25 @@ the id itself.
 `you` is the caller's handle, or `null` when the caller cannot be resolved. `you_from` says how it
 was found: `"--as"`, `"CALLBOARD_AS"` or `"session"` (`bellhop whoami`), or `null` with `you`. In that case,
 ambiguity, an hls outage or a bellhop failure is reported in `warnings`. `participants` lists active local
-participants sorted by handle.
+participants sorted by handle; each one adds `away`, an away object or `null`.
+
+## `callboard away [note] --json`
+
+```json
+{"schema_version": 1, "status": "ok", "warnings": [], "away": {"handle": "utu", "note": null, "ends_at": "2026-12-07T17:52:41Z", "started_at": "2026-12-07T15:52:41Z"}}
+```
+
+`away` is the caller's away as stored. A note that screening flags or rejects is refused with
+`screening_rejected`, like a group description, and nothing is stored.
+
+## `callboard back --json`
+
+```json
+{"schema_version": 1, "status": "ok", "warnings": [], "handle": "nanna", "was_away": false, "unread": 3, "unread_conversations": 3}
+```
+
+`was_away` is `true` when an away was in effect and `back` ended it. `unread` counts unread
+messages and `unread_conversations` the conversations they are in, as `inbox` would list them.
 
 With federation configured, `peers` lists the directory cache for each configured peer.
 `name` is the machine name and `last_refresh` is the most recent successful refresh, or
@@ -397,7 +424,7 @@ state and warning count. The fields are for people and may grow.
   "schema_version": 1, "status": "ok", "warnings": [],
   "checks": [
     {"name": "data_dir", "status": "ok", "detail": "/home/u/.local/share/callboard"},
-    {"name": "store", "status": "ok", "detail": "schema version 17, 3 participants"},
+    {"name": "store", "status": "ok", "detail": "schema version 18, 3 participants"},
     {"name": "bellhop", "status": "ok", "detail": "/usr/local/bin/bellhop"},
     {"name": "routes", "status": "warn", "detail": "1 of 2 routes no longer resolve"},
     {"name": "config", "status": "ok", "detail": "/home/u/.config/callboard/config.toml"}
@@ -435,14 +462,17 @@ on; when the agent's last start failed, bellhop answers `launch_failed` and the 
   "attachments": [{"id": "at_000000000002", "filename": "notes.txt", "media_type": "text/plain", "size": 6}],
   "receipts": [{"recipient": "nanna", "ping": "idle", "ping_state": "pending", "bellhop_id": null,
                 "inline": false, "read_at": null}]
-}}
+}, "away": []}
 ```
 
 This describes the message just stored. `conversation` is the conversation id. `receipts` has
 one entry per recipient (never the sender), with the ping each one gets: `idle` for a direct
 message (`now` with `--now`, `none` with `--no-ping`); `idle` or `now` for mentioned group
 members and `none` for the rest; `hold` for mail (`idle` with `--urgent`). A recipient with no
-route always gets `none`. The receipts are read back after ringing: `bellhop_id` and
+route always gets `none`, and a recipient who is away gets `hold` in place of `idle` or `now`.
+`away` lists away objects for the away recipients the sender is told about: the recipient of a
+direct message, the mentioned members of a group message, every mail recipient. The text output
+adds one notice line for each. The receipts are read back after ringing: `bellhop_id` and
 `ping_state` mirror what `bellhop send` answered, and `inline` is true when the ping carried the
 whole message (idle or now, 500 characters or less, no attachments). An inline ping bellhop
 `confirmed` already has `read_at` set.
@@ -509,7 +539,7 @@ own warnings the same way, as `refreshing receipts: bellhop status: <warning>`, 
    "project": "bellhop", "unread": 2, "mentions": 1, "sender": "niels"},
   {"ref": "mail:3fa9c1d2e4b5", "id": "mail:3fa9c1d2e4b5", "kind": "mail", "name": null,
    "subject": "Release plan", "project": null, "unread": 1, "mentions": 0, "sender": "enki"}
-]}
+], "away": null}
 ```
 
 There is one entry per conversation the caller is a member of and has unread messages in.
@@ -517,7 +547,8 @@ Conversations with unread mentions come first, then the most recent activity fir
 counts unread messages that mention the caller. `sender` is the sender of the newest unread
 message. Entries include `flagged_unread` when at least one unread message is flagged. Mail
 threads appear under a separate `mail:` heading in the text output. A mail thread with a flagged
-subject carries `subject_flagged: true` and `subject: null`.
+subject carries `subject_flagged: true` and `subject: null`. `away` is the caller's away object,
+or `null` when the caller is not away.
 
 ## `callboard read <ref> --json`
 

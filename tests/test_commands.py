@@ -86,6 +86,22 @@ def test_join_again_from_another_session_rebinds_and_says_so(
     assert _rows() == [("enki", "agent", UNNAMED_SESSION, "2026-11-14T09:00:00Z")]
 
 
+def test_a_new_session_joining_an_away_handle_ends_away_and_says_so(
+    bellhop: FakeBellhop, capsys: pytest.CaptureFixture[str]
+) -> None:
+    bellhop.replay("whoami", "whoami.json")
+    assert _callboard("join", "enki") == 0
+    assert _callboard("--as", "enki", "away", "restarting") == 0
+    bellhop.replay("whoami", "whoami-no-agent.json")
+    capsys.readouterr()
+    assert _callboard("join", "enki", "--json") == 0
+    assert json.loads(capsys.readouterr().out)["warnings"] == [
+        f"rebound 'enki' from route enki to route {UNNAMED_SESSION}",
+        "'enki' is no longer away",
+    ]
+    assert rows("SELECT count(*) FROM away") == [(0,)]
+
+
 def test_join_again_from_the_same_session_is_quiet(
     bellhop: FakeBellhop, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -240,7 +256,7 @@ def test_who_keeps_local_routes_and_lists_only_configured_peer_snapshots(
     payload = result.json()
     assert payload["you"] == "enki"
     assert payload["participants"] == [
-        {"handle": "enki", "kind": "agent", "route": "enki", "created_at": CLOCK}
+        {"handle": "enki", "kind": "agent", "route": "enki", "created_at": CLOCK, "away": None}
     ]
     assert rows("SELECT last_active_at FROM participants WHERE handle = 'enki'") == [(NEXT_WEEK,)]
     office = {

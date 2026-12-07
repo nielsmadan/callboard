@@ -1,7 +1,7 @@
 # ruff: noqa: S608 — query fragments are fixed; all values are bound.
 import json
 import sqlite3
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from typing import Literal
 
 from callboard.conversations import conversation_of
@@ -41,6 +41,13 @@ def attended[P: Ping](
     if effective == "all" or (effective == "mentions" and mentioned):
         return requested
     return "none"
+
+
+def hold_away(pings: Mapping[str, Ping], away: Collection[str]) -> dict[str, Ping]:
+    return {
+        handle: "hold" if handle in away and ping != "none" else ping
+        for handle, ping in pings.items()
+    }
 
 
 def ping_for(level: Ping, route: str | None) -> Ping:

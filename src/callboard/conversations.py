@@ -167,14 +167,17 @@ def ensure_dm(conn: sqlite3.Connection, sender: str, recipient: str, now: str) -
     return conversation_id
 
 
-def clean_description(description: str | None) -> str | None:
-    text = (description or "").strip()
-    if len(text) > DESCRIPTION_LIMIT:
+def clean_text(raw: str | None, noun: str, limit: int) -> str | None:
+    text = (raw or "").strip()
+    if len(text) > limit:
         raise CallboardError(
-            f"description is {len(text)} characters; the limit is {DESCRIPTION_LIMIT}",
-            code="usage",
+            f"{noun} is {len(text)} characters; the limit is {limit}", code="usage"
         )
     return text or None
+
+
+def clean_description(description: str | None) -> str | None:
+    return clean_text(description, "description", DESCRIPTION_LIMIT)
 
 
 def _reserved(conn: sqlite3.Connection, conversation_id: str) -> str | None:

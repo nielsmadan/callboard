@@ -13,13 +13,16 @@ from callboard.cli.context import (
     as_caller,
     bellhop,
     body_of,
+    draft_of,
     group_attachment_guard,
     ring,
-    screen_description,
+    screen_text,
     settings,
 )
 from callboard.cli.presentation import diagnostic, emit
 from callboard.cli.rendering import (
+    away_json,
+    away_notice,
     delivery_json,
     effective_attention,
     group_info_json,
@@ -67,6 +70,7 @@ from callboard.messages import check_parent, send_direct
 from callboard.models import (
     SCREENING_WARNING,
     Attachment,
+    Delivered,
     Message,
     NewGroup,
     Notification,
@@ -81,14 +85,6 @@ from callboard.refs import dm_id, ref_of, split_qualified_name
 from callboard.store import check_machine, open_store, read_transaction
 from callboard.text import one_line
 from callboard.transport import ExchangeError, exchange
-
-
-def _draft(
-    conversation_id: str, sender: str, body: str, parent_id: str | None, runtime: Runtime
-) -> Message:
-    return Message(
-        f"cb_{runtime.token()}", conversation_id, sender, body, parent_id, runtime.clock()
-    )
 
 
 def _sent_json(
@@ -161,21 +157,26 @@ def _after_commit(
 
 def _report(
     args: argparse.Namespace,
-    stored: Message,
+    delivered: Delivered,
     admitted: Admitted,
     receipts: Sequence[Receipt],
     warnings: Sequence[str],
     line: str,
 ) -> int:
+    stored = delivered.message
     if stored.flagged:
         warnings = [SCREENING_WARNING, *warnings]
     for warning in warnings:
         diagnostic(warning)
-    fields: dict[str, object] = {"message": _sent_json(stored, admitted.files, receipts)}
+    fields: dict[str, object] = {
+        "message": _sent_json(stored, admitted.files, receipts),
+        "away": [away_json(away) for away in delivered.notify_away],
+    }
     if args.json and admitted.screening.model is not None:
         fields["screening"] = asdict(admitted.screening)
     payload = ok_payload(fields, warnings)
-    emit(payload, [line], json_mode=args.json)
+    notices = [away_notice(away, mailed=delivered.via_mail) for away in delivered.notify_away]
+    emit(payload, [line, *notices], json_mode=args.json)
     return 0
 
 
@@ -197,21 +198,25 @@ def dm(args: argparse.Namespace, runtime: Runtime) -> int:
         if recipient == caller.handle:
             raise CallboardError("cannot send a direct message to yourself", code="usage")
         require_participants(conn, [recipient])
-        draft = _draft(dm_id(caller.handle, recipient), caller.handle, body, args.reply_to, runtime)
+        draft = draft_of(
+            dm_id(caller.handle, recipient), caller.handle, body, args.reply_to, runtime
+        )
         check_parent(conn, draft.parent_id, draft.conversation_id, caller=caller.handle)
         admitted = admit(conn, draft, Destination((recipient,)), args.attach, config, runtime)
         if remote is not None and federation is not None:
             ping: Notification = "none" if args.no_ping else ring_level(now=args.now)
-            stored = queue_direct(
-                conn,
-                federation.machine,
-                draft,
-                recipient,
-                ping=ping,
-                flag=admitted.flag,
+            delivered = Delivered(
+                queue_direct(
+                    conn,
+                    federation.machine,
+                    draft,
+                    recipient,
+                    ping=ping,
+                    flag=admitted.flag,
+                )
             )
         else:
-            stored = send_direct(
+            delivered = send_direct(
                 conn,
                 draft,
                 recipient,
@@ -220,10 +225,10 @@ def dm(args: argparse.Namespace, runtime: Runtime) -> int:
                 flag=admitted.flag,
             )
         warnings, receipts = _after_commit(
-            conn, stored, admitted.files, resumed(bell, paused), runtime
+            conn, delivered.message, admitted.files, resumed(bell, paused), runtime
         )
-    line = f"{'sent' if remote is None else 'queued'} {stored.id} to @{recipient}"
-    return _report(args, stored, admitted, receipts, warnings, line)
+    line = f"{'sent' if remote is None else 'queued'} {delivered.message.id} to @{recipient}"
+    return _report(args, delivered, admitted, receipts, warnings, line)
 
 
 def _group_recipients(conn: sqlite3.Connection, draft: Message, *, attached: bool) -> list[str]:
@@ -258,11 +263,11 @@ def _group_send(args: argparse.Namespace, runtime: Runtime) -> int:
     with as_caller(args, runtime, bell) as (conn, caller):
         paused = time.monotonic()
         name = _current_name(conn, name, caller.handle)
-        draft = _draft(f"group:{name}", caller.handle, body, args.reply_to, runtime)
+        draft = draft_of(f"group:{name}", caller.handle, body, args.reply_to, runtime)
         with group_attachment_guard(runtime) if args.attach else nullcontext():
             recipients = _group_recipients(conn, draft, attached=bool(args.attach))
             admitted = admit(conn, draft, Destination(recipients), args.attach, config, runtime)
-            stored, tagged = send_to_group(
+            delivered = send_to_group(
                 conn,
                 draft,
                 admitted.files,
@@ -270,13 +275,14 @@ def _group_send(args: argparse.Namespace, runtime: Runtime) -> int:
                 now=args.now,
                 flag=admitted.flag,
             )
+        stored, tagged = delivered.message, delivered.tagged
         warnings, receipts = _after_commit(
             conn, stored, admitted.files, resumed(bell, paused), runtime
         )
     mentions = f" (mentions {', '.join(f'@{handle}' for handle in tagged)})" if tagged else ""
     verb = "queued" if stored.submission is not None else "sent"
     line = f"{verb} {stored.id} to {ref_of(stored.conversation_id, caller.handle)}{mentions}"
-    return _report(args, stored, admitted, receipts, warnings, line)
+    return _report(args, delivered, admitted, receipts, warnings, line)
 
 
 def _group_create(args: argparse.Namespace, runtime: Runtime) -> int:
@@ -299,8 +305,8 @@ def _group_create(args: argparse.Namespace, runtime: Runtime) -> int:
             with read_transaction(conn):
                 require_participants(conn, everyone)
                 require_free_name(conn, name)
-            attempt = _draft(f"group:{name}", caller.handle, description, None, runtime)
-            screen_description(conn, attempt, everyone, config, runtime)
+            attempt = draft_of(f"group:{name}", caller.handle, description, None, runtime)
+            screen_text(conn, attempt, everyone, config, runtime, "description")
         wanted = NewGroup(name, args.project, args.open, args.remote_open, description)
         created, everyone = start_group(
             conn, wanted, caller, handles, runtime.clock(), config.federation
@@ -509,8 +515,8 @@ def _group_describe(args: argparse.Namespace, runtime: Runtime) -> int:
             require_group_member(conn, current, caller.handle, shown)
             recipients = members(conn, current)
         if description is not None:
-            attempt = _draft(current, caller.handle, description, None, runtime)
-            screen_description(conn, attempt, recipients, config, runtime)
+            attempt = draft_of(current, caller.handle, description, None, runtime)
+            screen_text(conn, attempt, recipients, config, runtime, "description")
         current = set_description(conn, shown, caller.handle, description)
     payload = ok_payload({"conversation": current, "description": description})
     line = (
@@ -551,7 +557,7 @@ def _mail_send(args: argparse.Namespace, runtime: Runtime) -> int:
     bell = bellhop(runtime, config)
     with as_caller(args, runtime, bell) as (conn, caller):
         paused = time.monotonic()
-        draft = _draft("", caller.handle, body, None, runtime)
+        draft = draft_of("", caller.handle, body, None, runtime)
         draft = replace(draft, conversation_id=f"mail:{runtime.token()}")
         roles = addressees(caller.handle, to, cc)
         recipients = sorted(roles)
@@ -559,7 +565,7 @@ def _mail_send(args: argparse.Namespace, runtime: Runtime) -> int:
         admitted = admit(
             conn, draft, Destination(recipients, subject), args.attach, config, runtime
         )
-        stored = send_mail(
+        delivered = send_mail(
             conn,
             draft,
             MailEnvelope(subject, roles),
@@ -568,10 +574,10 @@ def _mail_send(args: argparse.Namespace, runtime: Runtime) -> int:
             flag=admitted.flag,
         )
         warnings, receipts = _after_commit(
-            conn, stored, admitted.files, resumed(bell, paused), runtime
+            conn, delivered.message, admitted.files, resumed(bell, paused), runtime
         )
-    line = f"sent {stored.id} to {stored.conversation_id}"
-    return _report(args, stored, admitted, receipts, warnings, line)
+    line = f"sent {delivered.message.id} to {delivered.message.conversation_id}"
+    return _report(args, delivered, admitted, receipts, warnings, line)
 
 
 def _mail_reply(args: argparse.Namespace, runtime: Runtime) -> int:
@@ -582,16 +588,16 @@ def _mail_reply(args: argparse.Namespace, runtime: Runtime) -> int:
         paused = time.monotonic()
         with read_transaction(conn):
             thread, recipients = require_mail_thread(conn, args.message_id, caller.handle)
-        draft = _draft(thread.id, caller.handle, body, args.message_id, runtime)
+        draft = draft_of(thread.id, caller.handle, body, args.message_id, runtime)
         admitted = admit(
             conn, draft, Destination(recipients, thread.subject), args.attach, config, runtime
         )
-        stored = reply_mail(conn, draft, admitted.files, urgent=args.urgent, flag=admitted.flag)
+        delivered = reply_mail(conn, draft, admitted.files, urgent=args.urgent, flag=admitted.flag)
         warnings, receipts = _after_commit(
-            conn, stored, admitted.files, resumed(bell, paused), runtime
+            conn, delivered.message, admitted.files, resumed(bell, paused), runtime
         )
-    line = f"sent {stored.id} to {stored.conversation_id}"
-    return _report(args, stored, admitted, receipts, warnings, line)
+    line = f"sent {delivered.message.id} to {delivered.message.conversation_id}"
+    return _report(args, delivered, admitted, receipts, warnings, line)
 
 
 MAIL_ACTIONS = {"reply": _mail_reply, "send": _mail_send}

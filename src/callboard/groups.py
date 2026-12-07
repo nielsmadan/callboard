@@ -86,6 +86,7 @@ from callboard.models import (
     Attachment,
     AuditOutcome,
     Conversation,
+    Delivered,
     Delivery,
     Message,
     NewGroup,
@@ -94,9 +95,15 @@ from callboard.models import (
     ParticipantKind,
     RosterEntry,
 )
-from callboard.receipts import attended, insert_receipts, ring_level
+from callboard.receipts import attended, hold_away, insert_receipts, ring_level
 from callboard.refs import NAME_LIMIT, split_qualified_name
-from callboard.store import add_peer_participant, durable_write, participant, pin_machine
+from callboard.store import (
+    add_peer_participant,
+    away_of,
+    durable_write,
+    participant,
+    pin_machine,
+)
 from callboard.transport import ExchangeError, FailureKind, encode_request
 
 MIXED_ATTACHMENTS = "federated groups do not support attachments"
@@ -396,7 +403,7 @@ def send_to_group(
     *,
     now: bool,
     flag: AuditOutcome | None = None,
-) -> tuple[Message, tuple[str, ...]]:
+) -> Delivered:
     wire_id = uuid.uuid4().hex
     try:
         with durable_write(conn):
@@ -425,11 +432,13 @@ def send_to_group(
                 ping=ring_level(now=now),
             )
             if group.key.home == config.machine:
-                return _publish(
+                stored, tagged = _publish(
                     conn, group, post, draft, post.fingerprint(group.key, with_parent=True), flag
                 )
+                away = away_of(conn, tagged, draft.created_at)
+                return Delivered(stored, tagged, tuple(away.values()))
             group_peer(config, group.key.home)
-            return _queue_post(conn, group, post, draft, status.revision, flag), ()
+            return Delivered(_queue_post(conn, group, post, draft, status.revision, flag))
     except ExchangeError as error:
         raise CallboardError(
             "group message exceeds the federation byte limit", code="usage"
@@ -964,7 +973,8 @@ def _replica_receipt(
             "UPDATE message_origins SET relay_peer = ? WHERE message_id = ?",
             (event.group.home, message_id),
         )
-    insert_receipts(conn, stored, {recipient: ping}, attached=False, inline_allowed=False)
+    held = hold_away({recipient: ping}, away_of(conn, [recipient], stored.created_at))
+    insert_receipts(conn, stored, held, attached=False, inline_allowed=False)
     if stored.flagged:
         conn.execute(
             "UPDATE screening_audit SET recipients = (SELECT json_group_array(recipient)"

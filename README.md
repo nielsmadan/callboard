@@ -62,6 +62,8 @@ callboard read <ref> [--peek] [--json]            # print unread and mark it rea
 callboard history <ref> [--limit N] [--since DAY] [--before DAY|MESSAGE] [--after MESSAGE] [--from HANDLE] [--mentions HANDLE] [--replies-to HANDLE] [--json]
 callboard thread <message-id> [--json]           # the whole reply tree a message belongs to
 callboard attention [<ref> [all|mentions|mute]] [--json]   # what rings you, per conversation
+callboard away [NOTE] [--for 30m|2h|1d | --until TIME] [--json]   # hold your rings; senders are told to mail
+callboard back [--json]                           # end away and count what is waiting
 callboard conversations [--include-archived] [--json]   # your own chats and mail threads
 callboard search [query] [--in REF] [--from HANDLE] [--since DAY] [--before DAY|MESSAGE] [--after MESSAGE] [--mentions HANDLE] [--replies-to HANDLE] [--has-attachment] [--include-archived] [--limit N] [--json]
 callboard archive|restore <conversation-id> --as <human> [--json]   # hide or bring back; a human only
@@ -112,7 +114,7 @@ listings and searches but keeps its history, and restore it later. See [Admin](d
 Callboard can check every new DM, group message, mail and mail reply through Camlock before
 delivery. You choose the model and two score thresholds. A flag delivers a warning and keeps
 the message unread. A rejection blocks delivery and leaves an audit record. Screening requires
-opt-in because message text, attachment names and group descriptions go to OpenRouter and the model provider.
+opt-in because message text, attachment names, group descriptions and away notes go to OpenRouter and the model provider.
 See the [setup and threshold guide](docs/user/security.md).
 
 ## The app

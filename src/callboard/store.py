@@ -13,12 +13,14 @@ from typing import Protocol
 from callboard.errors import CallboardError
 from callboard.models import (
     AuditOutcome,
+    Away,
     Invitation,
     JoinOutcome,
     Message,
     Participant,
     ParticipantKind,
     RosterEntry,
+    rebinds,
 )
 from callboard.paths import checked_directory, open_checked_file
 from callboard.refs import NAME
@@ -596,6 +598,15 @@ SCHEMA_V17: tuple[str, ...] = (
     "CREATE INDEX messages_parent ON messages (parent_id)",
 )
 
+SCHEMA_V18: tuple[str, ...] = (
+    """CREATE TABLE away (
+  handle TEXT PRIMARY KEY REFERENCES participants (handle),
+  note TEXT,
+  ends_at TEXT,
+  started_at TEXT NOT NULL
+)""",
+)
+
 
 MIGRATIONS: tuple[tuple[str, ...], ...] = (
     SCHEMA_V1,
@@ -615,6 +626,7 @@ MIGRATIONS: tuple[tuple[str, ...], ...] = (
     SCHEMA_V15,
     SCHEMA_V16,
     SCHEMA_V17,
+    SCHEMA_V18,
 )
 
 
@@ -1405,5 +1417,69 @@ def join_participant(
                 "UPDATE invitations SET recipient = ? WHERE session_id = ? AND recipient IS NULL",
                 (handle, session.session_id),
             )
+        returning = previous is not None and previous.pruned_at is not None
+        ended = (
+            _end_away(conn, handle, now) if returning or rebinds(previous, kind, route) else None
+        )
     created_at = previous.created_at if previous else now
-    return JoinOutcome(Participant(handle, kind, route, created_at), previous, displaced)
+    return JoinOutcome(
+        Participant(handle, kind, route, created_at), previous, displaced, ended is not None
+    )
+
+
+HOLD_AWAY_RINGS = (
+    "UPDATE receipts SET ping = 'hold', inline = 0"
+    " WHERE ping IN ('idle', 'now') AND ping_state = 'pending' AND bellhop_id IS NULL"
+    " AND recipient IN (SELECT value FROM json_each(:handles))"
+)
+HOLD_SCOPE = " AND message_id IN (SELECT value FROM json_each(:ids))"
+
+
+def away_now(conn: sqlite3.Connection, now: str) -> dict[str, Away]:
+    rows = conn.execute(
+        "SELECT * FROM away WHERE ends_at IS NULL OR ends_at > ? ORDER BY handle", (now,)
+    )
+    return {
+        row["handle"]: Away(row["handle"], row["note"], row["ends_at"], row["started_at"])
+        for row in rows
+    }
+
+
+def away_of(conn: sqlite3.Connection, handles: Sequence[str], now: str) -> dict[str, Away]:
+    wanted = set(handles)
+    return {handle: away for handle, away in away_now(conn, now).items() if handle in wanted}
+
+
+def set_away(conn: sqlite3.Connection, away: Away) -> None:
+    with write(conn):
+        live = json.dumps(list(away_now(conn, away.started_at)))
+        conn.execute(
+            "DELETE FROM away WHERE handle NOT IN (SELECT value FROM json_each(?))", (live,)
+        )
+        conn.execute(
+            "INSERT INTO away (handle, note, ends_at, started_at) VALUES (?, ?, ?, ?)"
+            " ON CONFLICT (handle) DO UPDATE SET note = excluded.note,"
+            " ends_at = excluded.ends_at, started_at = excluded.started_at",
+            (away.handle, away.note, away.ends_at, away.started_at),
+        )
+
+
+def _end_away(conn: sqlite3.Connection, handle: str, now: str) -> Away | None:
+    found = away_of(conn, [handle], now).get(handle)
+    conn.execute("DELETE FROM away WHERE handle = ?", (handle,))
+    return found
+
+
+def end_away(conn: sqlite3.Connection, handle: str, now: str) -> Away | None:
+    with write(conn):
+        return _end_away(conn, handle, now)
+
+
+def hold_away_rings(conn: sqlite3.Connection, message_ids: Sequence[str] | None, now: str) -> None:
+    conn.execute(
+        HOLD_AWAY_RINGS + ("" if message_ids is None else HOLD_SCOPE),
+        {
+            "handles": json.dumps(list(away_now(conn, now))),
+            "ids": json.dumps(list(message_ids or [])),
+        },
+    )

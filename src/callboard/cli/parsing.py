@@ -1,13 +1,13 @@
 import argparse
 import re
 from collections.abc import Callable, Sequence
-from datetime import date
+from datetime import UTC, date, datetime, timedelta
 from itertools import pairwise
 from pathlib import Path
 from typing import Any, NoReturn
 
 from callboard.errors import CallboardError
-from callboard.models import MAX_SEQ
+from callboard.models import MAX_AWAY, MAX_SEQ
 from callboard.refs import MESSAGE_ID
 
 
@@ -22,7 +22,7 @@ class _Parser(argparse.ArgumentParser):
 AS_HELP = "act as this handle"
 ATTENTION_LEVELS = ("all", "mentions", "mute")
 SECURITY_CONSENT = (
-    "send message subjects, bodies, attachment filenames and group descriptions"
+    "send message subjects, bodies, attachment filenames, group descriptions and away notes"
     " to the screening provider"
 )
 DESCRIBE_DASH_HINT = (
@@ -31,6 +31,7 @@ DESCRIBE_DASH_HINT = (
 DESCRIPTION_DASH_HINT = "; a TEXT that starts with '-' is written --description=-x"
 SEARCH_DASH_HINT = "; a QUERY that starts with '-' goes after --, as in: callboard search -- -x"
 DASH_HINT = "; a TEXT that starts with '-' goes after --, as in: callboard dm nanna -- -x"
+AWAY_DASH_HINT = "; a NOTE that starts with '-' goes after --, as in: callboard away -- -x"
 
 
 def _as_flag() -> "_Parser":
@@ -64,6 +65,25 @@ def build_parser() -> argparse.ArgumentParser:
     join.add_argument("--json", action="store_true", help="print one JSON object")
     who = commands.add_parser("who", parents=[_as_flag()], help="list participants")
     who.add_argument("--json", action="store_true", help="print one JSON object")
+    away = commands.add_parser(
+        "away", parents=[_as_flag()], help="hold your rings and tell senders you are away"
+    )
+    away.add_argument("note", nargs="?", metavar="NOTE", help="what senders are told")
+    until = away.add_mutually_exclusive_group()
+    until.add_argument(
+        "--for", dest="duration", type=_duration, metavar="DURATION", help="such as 30m, 2h or 1d"
+    )
+    until.add_argument(
+        "--until",
+        type=_moment,
+        metavar="TIME",
+        help="an ISO 8601 time with a timezone, such as 2026-12-07T16:00Z",
+    )
+    away.add_argument("--json", action="store_true", help="print one JSON object")
+    back = commands.add_parser(
+        "back", parents=[_as_flag()], help="end away and show what is waiting"
+    )
+    back.add_argument("--json", action="store_true", help="print one JSON object")
     prune = commands.add_parser(
         "prune", parents=[_rejected_as()], help="deactivate inactive agent handles"
     )
@@ -179,6 +199,33 @@ def _day(text: str) -> str:
     except ValueError:
         pass
     raise argparse.ArgumentTypeError(f"must be a UTC date as YYYY-MM-DD, got '{text}'")
+
+
+DURATION = re.compile(r"([1-9][0-9]{0,5})([mhd])")
+DURATION_UNITS = {"m": "minutes", "h": "hours", "d": "days"}
+
+
+def _duration(text: str) -> timedelta:
+    match = DURATION.fullmatch(text)
+    span = timedelta(**{DURATION_UNITS[match.group(2)]: int(match.group(1))}) if match else None
+    if span is None or span > MAX_AWAY:
+        raise argparse.ArgumentTypeError(
+            f"must be minutes, hours or days up to a year, such as 30m, 2h or 1d, got '{text}'"
+        )
+    return span
+
+
+def _moment(text: str) -> datetime:
+    try:
+        parsed = datetime.fromisoformat(text)
+        moment = parsed.astimezone(UTC) if parsed.tzinfo else None
+    except (ValueError, OverflowError):
+        moment = None
+    if moment is None:
+        raise argparse.ArgumentTypeError(
+            f"must be an ISO 8601 time with a timezone, such as 2026-12-07T16:00Z, got '{text}'"
+        )
+    return moment
 
 
 def _day_or_message(text: str) -> str:
@@ -567,7 +614,13 @@ CREATE_FLAGS = frozenset(
     {"--as", "--members", "--open", "--project", "--description", "--json", "-h", "--help"}
 )
 TEXT_COMMANDS = (("dm",), ("invite",), ("group", "send"), ("mail", "send"), ("mail", "reply"))
-PRIVATE_COMMANDS = (*TEXT_COMMANDS, ("search",), ("group", "create"), ("group", "describe"))
+PRIVATE_COMMANDS = (
+    *TEXT_COMMANDS,
+    ("search",),
+    ("group", "create"),
+    ("group", "describe"),
+    ("away",),
+)
 
 
 def _words(argv: Sequence[str]) -> list[str]:
@@ -596,10 +649,17 @@ def _dash_query(argv: Sequence[str], message: str) -> bool:
     )
 
 
-def _dash_text(argv: Sequence[str], message: str) -> bool:
+def _single_dash(message: str) -> bool:
     unknown = message.removeprefix("unrecognized arguments: ")
-    single = unknown != message and unknown.startswith("-") and not unknown.startswith("--")
-    return single and text_operation(argv) is not None
+    return unknown != message and unknown.startswith("-") and not unknown.startswith("--")
+
+
+def _dash_text(argv: Sequence[str], message: str) -> bool:
+    return _single_dash(message) and text_operation(argv) is not None
+
+
+def _dash_note(argv: Sequence[str], message: str) -> bool:
+    return _single_dash(message) and private_operation(argv) == ("away",)
 
 
 def _dash_description(argv: Sequence[str], message: str) -> str | None:
@@ -646,6 +706,8 @@ def parse(argv: Sequence[str]) -> argparse.Namespace:
         hint = _dash_description(argv, str(error)) if error.code == "usage" else None
         if hint is not None:
             raise CallboardError(f"{error}{hint}", code="usage") from error
+        if error.code == "usage" and _dash_note(argv, str(error)):
+            raise CallboardError(f"{error}{AWAY_DASH_HINT}", code="usage") from error
         if error.code != "usage" or not _dash_text(argv, str(error)):
             raise
         raise CallboardError(f"{error}{DASH_HINT}", code="usage") from error

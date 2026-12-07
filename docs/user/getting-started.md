@@ -160,8 +160,8 @@ ping_command = ["bellhop"]        # argv for every bellhop call; default: bellho
 
 The optional `[security]` table enables message screening. Running
 `callboard security setup --mode llm --model <provider/model> --consent` agrees to send message
-subjects, bodies, attachment filenames and group descriptions to the screening provider. Pings for flagged messages
-carry a warning. `callboard read <message-id>` opens the original text and marks it read.
+subjects, bodies, attachment filenames, group descriptions and away notes to the screening
+provider. Pings for flagged messages carry a warning. `callboard read <message-id>` opens the original text and marks it read.
 `callboard admin audit` lists flags, rejections and checker errors.
 [Screening setup and thresholds](security.md) · [Audit records](admin.md#reviewing-screening-events)
 

@@ -8,6 +8,7 @@ from callboard.models import (
     Attachment,
     Attention,
     AuditEvent,
+    Away,
     Conversation,
     ConversationSummary,
     Delivery,
@@ -27,8 +28,45 @@ from callboard.refs import ref_of
 from callboard.text import one_line, shortened, visible
 
 PREVIEW_LIMIT = 140
-LISTED_DESCRIPTION_LIMIT = 60
+LISTED_TEXT_LIMIT = 60
 MATCH_CONTEXT = 30
+
+
+def away_json(away: Away | None) -> dict[str, object] | None:
+    if away is None:
+        return None
+    return {
+        "handle": away.handle,
+        "note": away.note,
+        "ends_at": away.ends_at,
+        "started_at": away.started_at,
+    }
+
+
+def away_status(away: Away, note_limit: int | None = None) -> str:
+    until = f" until {away.ends_at}" if away.ends_at else ""
+    if not away.note:
+        return f"away{until}"
+    note = one_line(away.note) if note_limit is None else shortened(away.note, note_limit)
+    return f"away{until}: {note}"
+
+
+def away_reminder(away: Away) -> str:
+    return f"you are {away_status(away)}; when you are back, run: callboard back"
+
+
+def away_notice(away: Away, *, mailed: bool) -> str:
+    handle = f"@{away.handle}"
+    advice = f"{handle} reads your mail" if mailed else f"send mail if needed: {handle} reads it"
+    return f"{handle} is {away_status(away)}; {advice} on return"
+
+
+def unread_summary(entries: Sequence[InboxEntry]) -> str:
+    unread = sum(entry.unread for entry in entries)
+    if not unread:
+        return "nothing unread"
+    noun = "conversation" if len(entries) == 1 else "conversations"
+    return f"{unread} unread in {len(entries)} {noun}; run: callboard inbox"
 
 
 def attachment_json(item: Attachment, directory: Path) -> dict[str, object]:
@@ -429,7 +467,7 @@ def _listed_label(found: Conversation, caller: str) -> str:
 def _listed_description(found: Conversation) -> str:
     if found.description is None:
         return ""
-    return f"  {shortened(found.description, LISTED_DESCRIPTION_LIMIT)}"
+    return f"  {shortened(found.description, LISTED_TEXT_LIMIT)}"
 
 
 def listed_group_lines(groups: Sequence[ListedGroup], caller: str) -> list[str]:

@@ -42,10 +42,14 @@ For builders:
   shared archive, member-scoped discovery and search, and the live archive feed.
 - [0007 — Group lifecycle, attention and history filters](decisions/0007-lifecycle-attention-filters.md):
   general history and search filters, per-recipient attention, renames with aliases, forced
-  delete and group descriptions, and the schema v7 upgrade. In the code, a group name or
+  delete and group descriptions, and the schema v17 upgrade. In the code, a group name or
   conversation id passes through `conversations.canonical_id`, which follows a renamed group's
   former names in `conversation_aliases`; `receipts.attended` decides each recipient's ring from
   the attention level stored on their member row.
+- [0008 — Away](decisions/0008-away.md): an auto-reply that holds a session's rings and tells
+  every sender to use mail, and the schema v18 upgrade. In the code, every receipt is held at
+  insert (`messages.insert_delivery`) and again at ring time (`store.hold_away_rings`), and
+  `store.away_now` is the one query that decides who is away.
 - [Loadout snippets](handoff/loadout-snippets.md): installing the skill and allowing the commands
   through loadout; proposed, not applied.
 - [Live smoke](tests/smoke.md): the end-to-end run against real agents, and its record.

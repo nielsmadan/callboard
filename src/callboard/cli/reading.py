@@ -19,6 +19,8 @@ from callboard.cli.rendering import (
     attention_json,
     attention_line,
     attention_settings_lines,
+    away_json,
+    away_reminder,
     effective_attention,
     inbox_json,
     inbox_lines,
@@ -73,7 +75,7 @@ from callboard.ping import refresh
 from callboard.receipts import inbox as inbox_of
 from callboard.receipts import receipts as receipts_of
 from callboard.refs import INVITATION_ID, MESSAGE_ID, ConversationRef, dm_id, parse_ref, ref_of
-from callboard.store import read_transaction
+from callboard.store import away_of, read_transaction
 from callboard.text import one_line
 
 
@@ -92,12 +94,19 @@ def _refresh(
 
 def inbox(args: argparse.Namespace, runtime: Runtime) -> int:
     bell = bellhop(runtime, settings(runtime))
+    now = runtime.clock()
     with as_caller(args, runtime, bell) as (conn, caller):
-        warnings = _refresh(conn, "recipient", caller.handle, bell, runtime.clock())
-        entries = inbox_of(conn, caller.handle)
+        warnings = _refresh(conn, "recipient", caller.handle, bell, now)
+        with read_transaction(conn):
+            entries = inbox_of(conn, caller.handle)
+            away = away_of(conn, [caller.handle], now).get(caller.handle)
     me = caller.handle
-    payload = ok_payload({"conversations": [inbox_json(entry, me) for entry in entries]}, warnings)
-    emit(payload, inbox_lines(entries, me), json_mode=args.json)
+    payload = ok_payload(
+        {"conversations": [inbox_json(entry, me) for entry in entries], "away": away_json(away)},
+        warnings,
+    )
+    reminder = [away_reminder(away)] if away else []
+    emit(payload, [*reminder, *inbox_lines(entries, me)], json_mode=args.json)
     return 0
 
 

@@ -119,13 +119,10 @@ under Catching up, `--in`, `--has-attachment`, `--limit`; a query starting with 
 `--`). None of these marks anything read. Archived conversations, set only by a human, are hidden
 unless you pass `--include-archived` or `--in`.
 
-## Catching up
-
 `history` and `search` take `--since DAY`, `--before DAY|id`, `--after id`, `--from`, `--mentions`
-and `--replies-to`; a last line names the next page; neither marks anything read. `callboard
-thread <id>` prints a reply tree. `callboard attention <ref> mute` (or `mentions`, `all`) sets
-what rings you in a conversation and nothing else (`--now` still rings; `inbox` still shows what
-you missed).
+and `--replies-to`; a last line names the next page. `callboard thread <id>` prints a reply tree.
+`callboard attention <ref> mute` (or `mentions`, `all`) sets what rings you in a conversation;
+`--now` still rings, and `inbox` still shows what you missed.
 
 ## Attachments
 
@@ -135,12 +132,16 @@ into callboard's store, and `read` and `history` print each one as `attachment <
 and shared by every message with the same content, so never edit it; `callboard attachment get
 <id> --out <file>` copies it.
 
+## Away
+
+Before a restart, shutdown or long critical work, run `callboard away "why" --for 30m`: your rings
+are held and senders are told to mail you; `callboard back` ends it. `@x is away …` means: mail it.
+
 ## When something goes wrong
 
 A failed ring leaves the message stored and the command exits 0 with a warning. `callboard doctor`
 checks setup; `--reping` retries pending rings. Every command takes `--json` and prints one object.
-`callboard log <message-id>` shows what callboard did with a message, `bellhop log <bellhop-id>`
-what the ring did.
+`callboard log <message-id>` shows what callboard did with a message; `bellhop log <id>`, the ring.
 
 ## What it cannot do
 

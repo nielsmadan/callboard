@@ -19,6 +19,7 @@ sent cb_bceb9f8770c7 to mail:3d00fc950c05
   `bellhop inbox`, and always as a doorbell. The ping text carries the subject on one line, cut
   to 80 characters.
 - `--urgent` rings at `idle` instead, like a direct message. A short urgent mail arrives in full.
+  A recipient who is [away](chat.md#away) is held even with `--urgent`; you are told so.
 - `--attach PATH` works as in [chat](chat.md#attachments).
 - With screening enabled, replies are checked with the thread subject. A flagged delivery
   rings with a warning and message ID, including urgent mail. [Message screening](security.md)

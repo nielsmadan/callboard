@@ -148,7 +148,7 @@ SIBLING_IMPORTS_ALLOWED: Mapping[str, Mapping[str, frozenset[str]]] = {
         "presentation": frozenset(),
         "rendering": frozenset(),
         "context": frozenset(),
-        "commands": frozenset({"context", "presentation"}),
+        "commands": frozenset({"context", "presentation", "rendering"}),
         "doctor": frozenset({"presentation"}),
         "federation": frozenset({"context", "federation_setup", "presentation"}),
         "federation_setup": frozenset(),

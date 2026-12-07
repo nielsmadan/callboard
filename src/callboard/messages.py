@@ -22,6 +22,7 @@ from callboard.models import (
     Attachment,
     AuditOutcome,
     Conversation,
+    Delivered,
     Delivery,
     Message,
     MessageFilter,
@@ -31,8 +32,15 @@ from callboard.models import (
     SearchQuery,
     Sequenced,
 )
-from callboard.receipts import attended, insert_receipts, mark_read, ping_for, ring_level
-from callboard.store import durable_write, insert_audit, participant, write
+from callboard.receipts import (
+    attended,
+    hold_away,
+    insert_receipts,
+    mark_read,
+    ping_for,
+    ring_level,
+)
+from callboard.store import away_of, durable_write, insert_audit, participant, write
 
 
 def message_of(row: sqlite3.Row) -> Message:
@@ -175,14 +183,15 @@ def insert_delivery(
 ) -> Message:
     stored = replace(draft, flagged=True) if flag is not None else draft
     insert_message(conn, stored, attachments)
-    insert_receipts(conn, stored, pings, attached=bool(attachments), inline_allowed=inline_allowed)
+    held = hold_away(pings, away_of(conn, list(pings), stored.created_at))
+    insert_receipts(conn, stored, held, attached=bool(attachments), inline_allowed=inline_allowed)
     if flag is not None:
         conn.execute(
             "UPDATE conversations SET subject_flagged = 1"
             " WHERE id = ? AND kind = 'mail' AND subject_flagged = 0",
             (stored.conversation_id,),
         )
-        insert_audit(conn, stored, pings, flag)
+        insert_audit(conn, stored, held, flag)
     return stored
 
 
@@ -194,7 +203,7 @@ def send_direct(
     *,
     ringing: Ringing,
     flag: AuditOutcome | None = None,
-) -> Message:
+) -> Delivered:
     with write(conn):
         require_participants(conn, [recipient])
         conversation_id = ensure_dm(conn, draft.sender, recipient, draft.created_at)
@@ -206,13 +215,15 @@ def send_direct(
             mentioned=recipient in mentioned(draft.body, [recipient], draft.sender),
             silenced=ringing.silenced,
         )
-        return insert_delivery(
+        stored = insert_delivery(
             conn,
             replace(draft, conversation_id=conversation_id),
             attachments,
             {recipient: ping_for(level, route_of_handle(conn, recipient))},
             flag,
         )
+        away = away_of(conn, [recipient], draft.created_at)
+    return Delivered(stored, notify_away=tuple(away.values()))
 
 
 def route_of_handle(conn: sqlite3.Connection, handle: str) -> str | None:
@@ -227,7 +238,7 @@ def send_group(
     *,
     now: bool,
     flag: AuditOutcome | None = None,
-) -> tuple[Message, tuple[str, ...]]:
+) -> Delivered:
     found = require_member(conn, draft.conversation_id, draft.sender)
     check_parent(conn, draft.parent_id, draft.conversation_id, caller=draft.sender)
     handles = active_members(conn, draft.conversation_id)
@@ -254,7 +265,8 @@ def send_group(
         flag,
     )
     insert_mentions(conn, stored.id, tagged)
-    return stored, tagged
+    away = away_of(conn, tagged, draft.created_at)
+    return Delivered(stored, tagged, tuple(away.values()))
 
 
 def insert_mentions(conn: sqlite3.Connection, message_id: str, handles: Sequence[str]) -> None:

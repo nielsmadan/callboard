@@ -307,8 +307,8 @@ def test_setup_discloses_data_and_requires_consent(
     assert result.code == 2
     assert result.json()["error"] == {
         "code": "usage",
-        "message": "pass --consent to agree to send message subjects, bodies, attachment filenames"
-        " and group descriptions to the screening provider",
+        "message": "pass --consent to agree to send message subjects, bodies, attachment filenames,"
+        " group descriptions and away notes to the screening provider",
     }
     assert not config_path(os.environ).exists()
     assert not (tmp_path / "captured.json").exists()

@@ -9,12 +9,12 @@ from callboard.cli.parsing import json_requested
 from callboard.cli.presentation import report_error, silence_stdout
 from callboard.codes import FAILURE_EXIT
 from callboard.errors import CallboardError
-from callboard.models import Runtime
+from callboard.models import STAMP, Runtime
 from callboard.trace import tracer
 
 
 def utc_now() -> str:
-    return datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return datetime.now(UTC).strftime(STAMP)
 
 
 def random_token() -> str:

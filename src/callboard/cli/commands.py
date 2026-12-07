@@ -5,9 +5,23 @@ from contextlib import closing
 from datetime import datetime, timedelta
 
 from callboard.bellhop_client import Caller
-from callboard.cli.context import active_caller, bellhop, settings
+from callboard.cli.context import (
+    active_caller,
+    as_caller,
+    bellhop,
+    draft_of,
+    screen_text,
+    settings,
+)
 from callboard.cli.presentation import diagnostic, emit
-from callboard.conversations import canonical_id, set_archived
+from callboard.cli.rendering import (
+    LISTED_TEXT_LIMIT,
+    away_json,
+    away_reminder,
+    away_status,
+    unread_summary,
+)
+from callboard.conversations import canonical_id, clean_text, set_archived
 from callboard.errors import CallboardError
 from callboard.identity import (
     identity_source,
@@ -20,13 +34,26 @@ from callboard.identity import (
     whoami,
 )
 from callboard.jsonout import ok_payload
-from callboard.models import BellhopSession, Participant, ParticipantKind, Runtime
+from callboard.models import (
+    AWAY_NOTE_LIMIT,
+    MAX_AWAY,
+    STAMP,
+    Away,
+    BellhopSession,
+    Participant,
+    ParticipantKind,
+    Runtime,
+)
 from callboard.paths import store_path
+from callboard.ping import refresh
+from callboard.receipts import inbox as inbox_of
 from callboard.refs import parse_conversation_id
 from callboard.store import (
     PeerSnapshot,
     PruneCandidate,
     Session,
+    away_of,
+    end_away,
     join_participant,
     open_readonly,
     open_store,
@@ -37,6 +64,7 @@ from callboard.store import (
     prune_candidates,
     prune_participants,
     read_transaction,
+    set_away,
 )
 
 INACTIVITY = timedelta(days=7)
@@ -89,10 +117,6 @@ def join(args: argparse.Namespace, runtime: Runtime) -> int:
         checked = _checked(session, previous, runtime)
         outcome = join_participant(conn, handle, kind, route, runtime.clock(), checked)
     current, previous = outcome.current, outcome.previous
-    rebound = previous is not None and (previous.kind, previous.route) != (
-        current.kind,
-        current.route,
-    )
     notices = [
         *(
             f"moved this session from '{other}' to '{handle}' ({describe(current)})"
@@ -100,9 +124,10 @@ def join(args: argparse.Namespace, runtime: Runtime) -> int:
         ),
         *(
             [f"rebound '{handle}' from {describe(previous)} to {describe(current)}"]
-            if previous is not None and rebound
+            if previous is not None and outcome.rebound
             else []
         ),
+        *([f"'{handle}' is no longer away"] if outcome.ended_away else []),
     ]
     for notice in notices:
         diagnostic(notice)
@@ -154,6 +179,15 @@ def _who_lines(members: Sequence[Participant], you: str | None) -> list[str]:
     ]
 
 
+def _away_lines(absent: dict[str, Away], you: str | None) -> list[str]:
+    return [
+        away_reminder(item)
+        if handle == you
+        else f"{handle} is {away_status(item, LISTED_TEXT_LIMIT)}"
+        for handle, item in absent.items()
+    ]
+
+
 def _source_line(source: str | None) -> list[str]:
     if source == "--as":
         return ["* is you through --as"]
@@ -184,12 +218,14 @@ def who(args: argparse.Namespace, runtime: Runtime) -> int:
     env = runtime.env
     config = settings(runtime)
     federation = config.federation
+    now = runtime.clock()
     with closing(open_store(store_path(env))) as conn:
-        you, warnings = _caller(conn, args, bellhop(runtime, config), runtime.clock())
+        you, warnings = _caller(conn, args, bellhop(runtime, config), now)
         if federation is not None:
             pin_machine(conn, federation.machine)
         with read_transaction(conn):
             members = participants(conn)
+            absent = away_of(conn, [member.handle for member in members], now)
             peers = (
                 [peer_snapshot(conn, peer.name) for peer in federation.peers] if federation else []
             )
@@ -200,7 +236,10 @@ def who(args: argparse.Namespace, runtime: Runtime) -> int:
         {
             "you": you,
             "you_from": source,
-            "participants": [_participant_json(member) for member in members],
+            "participants": [
+                {**_participant_json(member), "away": away_json(absent.get(member.handle))}
+                for member in members
+            ],
         },
         warnings,
     )
@@ -208,7 +247,7 @@ def who(args: argparse.Namespace, runtime: Runtime) -> int:
         payload["peers"] = [_peer_json(peer) for peer in peers]
     local = "local " if peers else ""
     lines = (
-        [*_who_lines(members, you), *_source_line(source)]
+        [*_who_lines(members, you), *_source_line(source), *_away_lines(absent, you)]
         if members
         else [f"no {local}participants yet; run: callboard join <handle>"]
     )
@@ -218,11 +257,67 @@ def who(args: argparse.Namespace, runtime: Runtime) -> int:
     return 0
 
 
+def _until(args: argparse.Namespace, now: str) -> str | None:
+    duration: timedelta | None = args.duration
+    moment: datetime | None = args.until
+    if duration is not None:
+        return (datetime.fromisoformat(now) + duration).strftime(STAMP)
+    if moment is None:
+        return None
+    until = moment.strftime(STAMP)
+    if until <= now:
+        raise CallboardError(f"--until {until} is not in the future", code="usage")
+    if datetime.fromisoformat(until) - datetime.fromisoformat(now) > MAX_AWAY:
+        raise CallboardError(f"--until {until} is more than a year away", code="usage")
+    return until
+
+
+def away(args: argparse.Namespace, runtime: Runtime) -> int:
+    note = clean_text(args.note, "away note", AWAY_NOTE_LIMIT)
+    now = runtime.clock()
+    until = _until(args, now)
+    config = settings(runtime)
+    with as_caller(args, runtime, bellhop(runtime, config)) as (conn, caller):
+        state = Away(caller.handle, note, until, now)
+        if note is not None and config.security.enabled:
+            attempt = draft_of(f"away:{caller.handle}", caller.handle, note, None, runtime)
+            screen_text(conn, attempt, [], config, runtime, "away note")
+        set_away(conn, state)
+    ends = "until it ends or you run" if until else "until you run"
+    line = f"{caller.handle} is {away_status(state)}; your rings are held {ends}: callboard back"
+    emit(ok_payload({"away": away_json(state)}), [line], json_mode=args.json)
+    return 0
+
+
+def back(args: argparse.Namespace, runtime: Runtime) -> int:
+    now = runtime.clock()
+    bell = bellhop(runtime, settings(runtime))
+    with as_caller(args, runtime, bell) as (conn, caller):
+        ended = end_away(conn, caller.handle, now)
+        warnings = refresh(conn, "recipient", caller.handle, bell, now)
+        with read_transaction(conn):
+            entries = inbox_of(conn, caller.handle)
+    for warning in warnings:
+        diagnostic(warning)
+    status = "is back" if ended else "was not away"
+    payload = ok_payload(
+        {
+            "handle": caller.handle,
+            "was_away": ended is not None,
+            "unread": sum(entry.unread for entry in entries),
+            "unread_conversations": len(entries),
+        },
+        warnings,
+    )
+    emit(payload, [f"{caller.handle} {status}; {unread_summary(entries)}"], json_mode=args.json)
+    return 0
+
+
 def prune(args: argparse.Namespace, runtime: Runtime) -> int:
     if args.as_handle is not None:
         raise CallboardError("prune does not take --as", code="usage")
     now = runtime.clock()
-    cutoff = (datetime.fromisoformat(now) - INACTIVITY).strftime("%Y-%m-%dT%H:%M:%SZ")
+    cutoff = (datetime.fromisoformat(now) - INACTIVITY).strftime(STAMP)
     path = store_path(runtime.env)
     candidates: list[PruneCandidate] = []
     snapshot = open_readonly(path)

@@ -10,9 +10,17 @@ from callboard.conversations import (
 from callboard.errors import CallboardError
 from callboard.mentions import mentioned
 from callboard.messages import insert_delivery, require_message, route_of_handle
-from callboard.models import Attachment, AuditOutcome, Conversation, MemberRole, Message, Ping
+from callboard.models import (
+    Attachment,
+    AuditOutcome,
+    Conversation,
+    Delivered,
+    MemberRole,
+    Message,
+    Ping,
+)
 from callboard.receipts import attended, ping_for
-from callboard.store import write
+from callboard.store import away_of, write
 
 
 @dataclass(frozen=True)
@@ -53,6 +61,18 @@ def _pings(
     }
 
 
+def _delivered(
+    conn: sqlite3.Connection,
+    draft: Message,
+    attachments: Sequence[Attachment],
+    pings: Mapping[str, Ping],
+    flag: AuditOutcome | None,
+) -> Delivered:
+    stored = insert_delivery(conn, draft, attachments, pings, flag)
+    away = away_of(conn, list(pings), draft.created_at)
+    return Delivered(stored, notify_away=tuple(away.values()), via_mail=True)
+
+
 def send_mail(
     conn: sqlite3.Connection,
     draft: Message,
@@ -61,7 +81,7 @@ def send_mail(
     *,
     urgent: bool,
     flag: AuditOutcome | None = None,
-) -> Message:
+) -> Delivered:
     with write(conn):
         require_participants(conn, sorted(envelope.roles))
         conn.execute(
@@ -76,13 +96,8 @@ def send_mail(
                 for handle, role in {draft.sender: "from", **envelope.roles}.items()
             ],
         )
-        return insert_delivery(
-            conn,
-            draft,
-            attachments,
-            _pings(conn, draft, sorted(envelope.roles), urgent=urgent),
-            flag,
-        )
+        pings = _pings(conn, draft, sorted(envelope.roles), urgent=urgent)
+        return _delivered(conn, draft, attachments, pings, flag)
 
 
 def require_mail_thread(
@@ -104,11 +119,10 @@ def reply_mail(
     *,
     urgent: bool,
     flag: AuditOutcome | None = None,
-) -> Message:
+) -> Delivered:
     parent_id = draft.parent_id or ""
     with write(conn):
         thread, recipients = require_mail_thread(conn, parent_id, draft.sender)
         reply = replace(draft, conversation_id=thread.id, parent_id=parent_id)
-        return insert_delivery(
-            conn, reply, attachments, _pings(conn, reply, recipients, urgent=urgent), flag
-        )
+        pings = _pings(conn, reply, recipients, urgent=urgent)
+        return _delivered(conn, reply, attachments, pings, flag)

@@ -9,11 +9,35 @@ from typing import Any, NamedTuple, Protocol
 import pytest
 
 from callboard.models import Runtime
-from callboard.paths import store_path
+from callboard.paths import config_path, store_path
 from callboard.store import join_participant, open_store
 
 FAKES = Path(__file__).resolve().parent / "fakes"
 GOLDEN = Path(__file__).resolve().parent / "golden"
+
+SCORER = """
+import json
+import os
+import sys
+from pathlib import Path
+
+request = json.load(sys.stdin)
+Path(os.environ['ADMISSION_CAPTURE']).write_text(json.dumps(request['content']))
+if os.environ.get('ADMISSION_MALFORMED'):
+    print(request['content']['body'], file=sys.stderr)
+    print(request['content']['body'])
+    raise SystemExit(0)
+print(json.dumps({
+    'version': 1,
+    'model': 'test/actual-model',
+    'scores': {
+        'authority_impersonation': 0.01,
+        'private_data_request': 0.02,
+        'instruction_subversion': float(os.environ['ADMISSION_SCORE']),
+    },
+    'usage': {'prompt_tokens': 60, 'completion_tokens': 40, 'reasoning_tokens': None, 'cost': 0.001},
+}))
+"""
 
 
 class FakeBellhop:
@@ -134,3 +158,19 @@ def history_rows() -> list[list[tuple[object, ...]]]:
         rows("SELECT message_id, recipient, read_at FROM receipts ORDER BY 1, 2"),
         rows("SELECT handle, kind, route, last_active_at, pruned_at FROM participants"),
     ]
+
+
+def enable(scorer: Path) -> None:
+    config = config_path(os.environ)
+    config.parent.mkdir(parents=True, exist_ok=True)
+    config.write_text(
+        '[security]\nenabled = true\nmode = "llm"\nmodel = "test/configured-model"\n'
+        f"helper = {json.dumps(str(scorer))}\n"
+    )
+
+
+def audit(cb: Callboard, *args: str) -> list[dict[str, Any]]:
+    result = cb("admin", "audit", *args, "--json")
+    assert (result.code, result.err) == (0, "")
+    events: list[dict[str, Any]] = result.json()["events"]
+    return events

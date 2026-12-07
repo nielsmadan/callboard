@@ -6,7 +6,7 @@ from importlib.metadata import PackageNotFoundError, version
 
 from callboard.cli.admin import admin
 from callboard.cli.chat import dm, group, mail
-from callboard.cli.commands import archive, join, prune, restore, who
+from callboard.cli.commands import archive, away, back, join, prune, restore, who
 from callboard.cli.doctor import doctor
 from callboard.cli.federation import federation
 from callboard.cli.invitations import invite
@@ -37,6 +37,8 @@ COMMANDS: Mapping[str, Command] = {
     "archive": archive,
     "attachment": attachment,
     "attention": attention,
+    "away": away,
+    "back": back,
     "conversations": conversations,
     "dm": dm,
     "doctor": doctor,

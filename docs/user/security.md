@@ -4,7 +4,10 @@ Screening is optional and starts disabled. When enabled, every DM, group send, m
 mail reply submits its body, effective mail subject and attachment basenames to OpenRouter
 and the provider serving the selected model. This includes messages sent with `--no-ping`.
 A group description set with `group create --description` or `group describe` is submitted the
-same way, and one that is flagged or rejected is not stored.
+same way, and one that is flagged or rejected is not stored. So is an away note set with
+`callboard away`: a flagged or rejected note is refused, and its audit event names the
+conversation `away:<handle>` with no recipients. Notes and descriptions are screened when they
+are set, so one set while screening was off is not screened later.
 Attachment contents stay on the machine. Text or secrets pasted into a body are submitted.
 Check the routing and retention settings on the OpenRouter account before enabling it.
 Each receiving machine applies its own screening configuration to incoming federated messages.

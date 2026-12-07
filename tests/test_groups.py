@@ -1835,3 +1835,35 @@ def test_attention_decides_the_ring_of_an_incoming_federated_direct_message(
         "SELECT m.body, r.ping FROM receipts AS r JOIN messages AS m ON m.id = r.message_id"
         " WHERE r.recipient = 'sam' ORDER BY m.seq"
     ) == [("quiet one", "none"), ("urgent one", "now")]
+
+
+def test_away_holds_rings_of_federated_posts_and_direct_messages(
+    nodes: tuple[Network, Machine, Machine, Machine],
+) -> None:
+    _, home, studio, _ = nodes
+    home.join("lee", "lee-route")
+    _create(home, "lee", "studio/sam")
+    home.ok("federation", "sync")
+    home.as_("lee", "away", "upgrading")
+    studio.as_("sam", "away", "restarting")
+    posted = studio.as_("sam", "group", "send", "laptop/ops", "@laptop/lee status")
+    assert posted["away"] == []
+    studio.ok("federation", "sync")
+    home.as_("lee", "dm", "studio/sam", "direct while away", "--now")
+    _send(home, "@studio/sam home post", "--now")
+    home.ok("federation", "sync")
+    assert home.rows(
+        "SELECT r.ping FROM receipts AS r JOIN messages AS m ON m.id = r.message_id"
+        " WHERE m.body = '@laptop/lee status' AND r.recipient = 'lee'"
+    ) == [("hold",)]
+    assert studio.rows(
+        "SELECT m.body, r.ping FROM receipts AS r JOIN messages AS m ON m.id = r.message_id"
+        " WHERE r.recipient = 'sam' ORDER BY m.body"
+    ) == [("@studio/sam home post", "hold"), ("direct while away", "hold")]
+    assert studio.ok("federation", "sync")["notifications"] == 2
+    rings = [
+        json.loads(line)["argv"][:4]
+        for line in Path(studio.runtime.env["FAKE_BELLHOP_LOG"]).read_text().splitlines()
+        if json.loads(line)["argv"][0] == "send"
+    ]
+    assert rings == [["send", "studio-route", "--urgency", "hold"]] * 2

@@ -365,3 +365,10 @@ def test_group_descriptions_stay_out_of_the_trace(traced: Callboard) -> None:
         (["group", "describe"], 2),
         (["--as", "enki", "group", "info", "ops"], 0),
     ]
+
+
+def test_an_away_note_is_traced_as_the_bare_command(traced: Callboard) -> None:
+    seed(("nanna", None))
+    assert traced("--as", "nanna", "away", "SyntheticAwayMarker", "--for", "1h").code == 0
+    assert [event["argv"] for event in events(traced, "command")] == [["away"]]
+    assert "SyntheticAwayMarker" not in trace_path(os.environ).read_text()

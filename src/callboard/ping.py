@@ -26,9 +26,15 @@ from callboard.bellhop_client import (
 )
 from callboard.config import Federation, Peer
 from callboard.errors import CallboardError
-from callboard.models import SCREENING_WARNING, BellhopMessage, Invitation, PingState
+from callboard.models import SCREENING_WARNING, STAMP, BellhopMessage, Invitation, PingState
 from callboard.refs import INVITATION_ID
-from callboard.store import invitation_with_current_receipt, pinned_machine, write
+from callboard.store import (
+    away_now,
+    hold_away_rings,
+    invitation_with_current_receipt,
+    pinned_machine,
+    write,
+)
 from callboard.text import one_line, shortened, visible
 
 MAX_PARALLEL = 8
@@ -237,6 +243,12 @@ def pending_rings(conn: sqlite3.Connection, message_ids: Sequence[str] | None) -
     ]
 
 
+def _remote_level(ping: str, *, allow_interrupt: bool) -> str:
+    if ping == "hold":
+        return "hold"
+    return "now" if ping == "now" and allow_interrupt else "idle"
+
+
 def _remote_ring(row: sqlite3.Row, peer: Peer) -> Ring:
     message_id = row["message_id"]
     where = label(row["kind"], row["name"], row["subject"])
@@ -248,7 +260,7 @@ def _remote_ring(row: sqlite3.Row, peer: Peer) -> Ring:
         message_id,
         row["recipient"],
         row["route"],
-        "now" if row["ping"] == "now" and peer.allow_interrupt else "idle",
+        _remote_level(row["ping"], allow_interrupt=peer.allow_interrupt),
         sender,
         f"callboard {message_id} remote {where} from {sender}{warning};"
         f" read: callboard read {message_id}",
@@ -399,12 +411,23 @@ def record(conn: sqlite3.Connection, rungs: Sequence[Rung], now: str) -> None:
         )
 
 
+def _hold_away(conn: sqlite3.Connection, message_ids: Sequence[str] | None, now: str) -> None:
+    if away_now(conn, now):
+        with write(conn):
+            hold_away_rings(conn, message_ids, now)
+
+
+def _due_rings(conn: sqlite3.Connection, message_ids: Sequence[str] | None, now: str) -> list[Ring]:
+    _hold_away(conn, message_ids, now)
+    return pending_rings(conn, message_ids)
+
+
 def ring_messages(
     conn: sqlite3.Connection, message_ids: Sequence[str] | None, caller: Caller, now: str
 ) -> tuple[int, list[str]]:
     return _ring_and_record(
         conn,
-        pending_rings(conn, message_ids),
+        _due_rings(conn, message_ids, now),
         lambda ring, cancel: ring_one(ring, caller, cancel),
         now,
     )
@@ -421,6 +444,7 @@ def ring_remote_messages(
     policies = {peer.name: peer for peer in federation.peers}
     if not policies or pinned_machine(conn) != federation.machine:
         return 0, []
+    _hold_away(conn, None, now)
     rows = conn.execute(
         REMOTE_PENDING + " AND o.relay_peer IN (SELECT value FROM json_each(?))"
         " ORDER BY r.remote_ring_deferrals, r.rowid LIMIT ?",
@@ -474,7 +498,7 @@ def _ring_and_record[T](
 
 
 def _cutoff(now: str) -> str:
-    return (datetime.fromisoformat(now) - REFRESH_WINDOW).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return (datetime.fromisoformat(now) - REFRESH_WINDOW).strftime(STAMP)
 
 
 REFRESHABLE = {

@@ -290,9 +290,12 @@ def test_batch_checks_historical_visibility_without_scanning_relay_history(tmp_p
         assert current.conversations == legacy.conversations
         assert [item.conversation.id for item in current.conversations] == ["group:admitted"]
 
-        conn.set_progress_handler(lambda: 1, 5000)
+        ticks = itertools.count()
+        conn.set_progress_handler(lambda: next(ticks) and 0, 100)
         result, _ = batch(conn, current.cursor)
+        conn.set_progress_handler(None, 0)
         assert (result.scanned, result.messages) == (2000, ())
+        assert next(ticks) < 50
 
 
 @pytest.mark.usefixtures("scenario")

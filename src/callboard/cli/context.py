@@ -5,6 +5,7 @@ import sqlite3
 from collections.abc import Iterator, Sequence
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
+from typing import Literal
 
 from callboard.attachments import checked_paths, copy_attachments
 from callboard.bellhop_client import Caller, caller_for
@@ -156,15 +157,24 @@ def group_attachment_guard(runtime: Runtime) -> Iterator[None]:
         os.close(directory)
 
 
-def screen_description(
+def draft_of(
+    conversation_id: str, sender: str, body: str, parent_id: str | None, runtime: Runtime
+) -> Message:
+    return Message(
+        f"cb_{runtime.token()}", conversation_id, sender, body, parent_id, runtime.clock()
+    )
+
+
+def screen_text(
     conn: sqlite3.Connection,
     draft: Message,
     recipients: Sequence[str],
     config: Config,
     runtime: Runtime,
+    noun: Literal["description", "away note"],
 ) -> None:
     if config.security.enabled:
-        policy = Screening("description", frozenset({"flag", "reject"}))
+        policy = Screening(noun, frozenset({"flag", "reject"}))
         _screened(conn, draft, Destination(recipients), config, runtime, policy)
 
 

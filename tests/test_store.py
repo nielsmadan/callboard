@@ -9,9 +9,9 @@ import pytest
 
 from callboard.conversations import aliases_of, canonical_id, conversation, ensure_dm
 from callboard.errors import CallboardError
-from callboard.messages import insert_delivery, message, read_message
+from callboard.messages import insert_message, message, read_message
 from callboard.models import Message, Participant, RosterEntry
-from callboard.receipts import receipts
+from callboard.receipts import insert_receipts, receipts
 from callboard.store import (
     BUSY_TIMEOUT_SECONDS,
     MIGRATIONS,
@@ -45,6 +45,7 @@ from helpers import CLOCK, NEXT_WEEK
 
 TABLES = [
     "attachments",
+    "away",
     "conversation_aliases",
     "conversations",
     "federation_capacity",
@@ -284,9 +285,9 @@ def test_delivery_migration_preserves_existing_chat_and_directory(tmp_path: Path
             join_participant(conn, handle, "human", None, prior)
         with write(conn):
             conversation_id = ensure_dm(conn, "alex", "sam", prior)
-            sent = insert_delivery(
-                conn, replace(draft, conversation_id=conversation_id), (), {"sam": "none"}, None
-            )
+            sent = replace(draft, conversation_id=conversation_id)
+            insert_message(conn, sent, ())
+            insert_receipts(conn, sent, {"sam": "none"}, attached=False)
 
     with closing(open_store(path)) as conn:
         assert read_message(conn, sent.id, "sam", later, peek=False)[1] == sent
@@ -917,7 +918,7 @@ def test_a_version_16_store_gains_descriptions_attention_and_aliases(tmp_path: P
     with closing(open_store(path)) as conn:
         after = _dump(conn)
         migrate(conn)
-        assert schema_version(conn) == 17
+        assert schema_version(conn) == len(MIGRATIONS)
         assert has_aliases(conn)
         added = conn.execute(
             "SELECT c.description, m.attention FROM conversations c"
@@ -931,6 +932,18 @@ def test_a_version_16_store_gains_descriptions_attention_and_aliases(tmp_path: P
     assert [
         [row[: len(old[0])] for row in new] for old, new in zip(before, after, strict=True)
     ] == (before)
+
+
+def test_a_version_17_store_gains_the_away_table_and_keeps_its_rows(tmp_path: Path) -> None:
+    path = tmp_path / "callboard.sqlite"
+    with closing(connect(path)) as conn:
+        migrate(conn, MIGRATIONS[:17])
+        _legacy_rows(conn)
+        before = _dump(conn)
+    with closing(open_store(path)) as conn:
+        assert schema_version(conn) == len(MIGRATIONS)
+        assert conn.execute("SELECT count(*) FROM away").fetchone()[0] == 0
+        assert _dump(conn) == before
 
 
 def test_a_version_16_store_read_only_resolves_ids_to_themselves(tmp_path: Path) -> None:

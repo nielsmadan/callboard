@@ -1,9 +1,13 @@
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
+from datetime import timedelta
 from typing import Literal, Protocol
 
 ADMIN_BODY_LIMIT = 65_536
 ADMIN_STATUS_LIMIT = 200
+AWAY_NOTE_LIMIT = 1_000
+MAX_AWAY = timedelta(days=365)
+STAMP = "%Y-%m-%dT%H:%M:%SZ"
 MAX_SEQ = 2**63 - 1
 SCREENING_WARNING = "warning: message flagged by screening"
 SCREENING_SUBJECT_WARNING = "warning: mail subject flagged by screening"
@@ -56,6 +60,10 @@ class Participant:
     pruned_at: str | None = None
 
 
+def rebinds(previous: Participant | None, kind: ParticipantKind, route: str | None) -> bool:
+    return previous is not None and (previous.kind, previous.route) != (kind, route)
+
+
 @dataclass(frozen=True)
 class RosterEntry:
     handle: str
@@ -67,6 +75,19 @@ class JoinOutcome:
     current: Participant
     previous: Participant | None
     displaced: tuple[str, ...]
+    ended_away: bool = False
+
+    @property
+    def rebound(self) -> bool:
+        return rebinds(self.previous, self.current.kind, self.current.route)
+
+
+@dataclass(frozen=True)
+class Away:
+    handle: str
+    note: str | None
+    ends_at: str | None
+    started_at: str
 
 
 @dataclass(frozen=True)
@@ -156,6 +177,14 @@ class Message:
     flagged: bool = False
     group_position: int | None = None
     submission: Delivery | None = None
+
+
+@dataclass(frozen=True)
+class Delivered:
+    message: Message
+    tagged: tuple[str, ...] = ()
+    notify_away: tuple[Away, ...] = ()
+    via_mail: bool = False
 
 
 @dataclass(frozen=True)

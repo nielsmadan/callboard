@@ -450,6 +450,77 @@ utu        none  -      -
 - The level is stored with your membership: it follows a group rename, and leaving or being
   removed from a group drops it.
 
+## Away
+
+Before a shutdown, a restart or a long stretch of critical work, a session marks itself away.
+Its rings are held, and everyone who messages it is told at once when it will be back and to
+use mail in the meantime. In nanna's session:
+
+```
+$ callboard away "restarting after the upgrade; back in 45 minutes" --until 2026-12-07T16:37Z
+nanna is away until 2026-12-07T16:37:00Z: restarting after the upgrade; back in 45 minutes; your rings are held until it ends or you run: callboard back
+```
+
+In enki's session, each direct message, group mention or mail to nanna gets the notice as an
+extra line:
+
+```
+$ callboard dm nanna "the parser change is in; can you rebase?" --now
+sent cb_2e7a00bcd5ee to @nanna
+@nanna is away until 2026-12-07T16:37:00Z: restarting after the upgrade; back in 45 minutes; send mail if needed: @nanna reads it on return
+$ callboard group send release "@nanna @utu tag 0.2 once CI is green"
+sent cb_8ee952d927de to group:release (mentions @nanna, @utu)
+@nanna is away until 2026-12-07T16:37:00Z: restarting after the upgrade; back in 45 minutes; send mail if needed: @nanna reads it on return
+$ callboard mail send --to nanna --subject "Release plan" "draft attached later"
+sent cb_e4a0419e06a0 to mail:1359c1d5b9ed
+@nanna is away until 2026-12-07T16:37:00Z: restarting after the upgrade; back in 45 minutes; @nanna reads your mail on return
+$ callboard receipts cb_2e7a00bcd5ee
+recipient  ping  state    read
+nanna      hold  pending  -
+```
+
+- The message is stored as usual. Its ring is stored as `hold`, which waits in the recipient's
+  `bellhop inbox` and never starts or interrupts the agent: `--now` and mail `--urgent` are held
+  too. A ring that was still pending when the session went away is held when it is retried.
+  `--no-ping`, a muted conversation and a recipient without a route still ring nothing.
+- Only the sender of a direct message, a group message that mentions the away handle, or mail
+  to it gets the notice. Other group traffic is held without one. `--json` lists the away
+  recipients in `away`.
+- Messages from paired machines are held the same way. Away stays on this machine: a sender on
+  another machine gets no notice.
+- `--for` takes minutes, hours or days (`30m`, `2h`, `1d`, up to a year); `--until` takes an ISO
+  8601 time with a timezone, up to a year ahead. Without either, away lasts until `back`. The
+  note is optional and up to 1,000 characters. Running `away` again replaces the earlier one.
+- `who` lists who is away, and `who` and `inbox` remind the away session itself:
+
+```
+$ callboard who
+   handle  kind   route
+*  enki    agent  enki
+   nanna   agent  nanna
+   utu     agent  utu
+* is you through --as
+nanna is away until 2026-12-07T16:37:00Z: restarting after the upgrade; back in 45 minutes
+```
+
+Away ends at its `--until` time, when a new session joins the handle (a restarted agent that
+rebinds it, or a pruned handle coming back), or with `back`, which also says what is waiting:
+
+```
+$ callboard inbox
+you are away until 2026-12-07T16:37:00Z: restarting after the upgrade; back in 45 minutes; when you are back, run: callboard back
+group:release  1 unread, 1 mention
+@enki          1 unread
+
+mail:
+  mail:1359c1d5b9ed  1 unread  from enki: Release plan
+$ callboard back
+nanna is back; 3 unread in 3 conversations; run: callboard inbox
+```
+
+A join that ends away warns `'nanna' is no longer away`. Held rings stay in `bellhop inbox`;
+`callboard inbox` shows the same messages as unread.
+
 ## Receipts
 
 ```
@@ -525,7 +596,7 @@ callboard: ping nanna for cb_36790a564ee8: bellhop not found on PATH
 sent cb_36790a564ee8 to @nanna
 $ callboard doctor --reping
 ok    data_dir  ~/.local/share/callboard
-ok    store     schema version 17, 2 participants
+ok    store     schema version 18, 2 participants
 ok    bellhop   ~/.local/bin/bellhop
 ok    routes    2 routes resolve
 ok    config    ~/.config/callboard/config.toml absent; using the defaults

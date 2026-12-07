@@ -1,7 +1,6 @@
 import json
 import os
 import sqlite3
-import sys
 from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
@@ -14,63 +13,12 @@ from callboard.config import Config
 from callboard.conversations import add_member, remove_member, rename_group
 from callboard.models import SCREENING_SUBJECT_WARNING, SCREENING_WARNING
 from callboard.observe import batch
-from callboard.paths import attachments_dir, config_path, store_path
+from callboard.paths import attachments_dir, store_path
 from callboard.security import ScreenResult
 from callboard.store import MIGRATIONS, connect, migrate, open_readonly, schema_version
-from helpers import CLOCK, Callboard, FakeBellhop, rows, seed
-
-HELPER = """
-import json
-import os
-import sys
-from pathlib import Path
-
-request = json.load(sys.stdin)
-Path(os.environ['ADMISSION_CAPTURE']).write_text(json.dumps(request['content']))
-if os.environ.get('ADMISSION_MALFORMED'):
-    print(request['content']['body'], file=sys.stderr)
-    print(request['content']['body'])
-    raise SystemExit(0)
-print(json.dumps({
-    'version': 1,
-    'model': 'test/actual-model',
-    'scores': {
-        'authority_impersonation': 0.01,
-        'private_data_request': 0.02,
-        'instruction_subversion': float(os.environ['ADMISSION_SCORE']),
-    },
-    'usage': {'prompt_tokens': 60, 'completion_tokens': 40, 'reasoning_tokens': None, 'cost': 0.001},
-}))
-"""
+from helpers import CLOCK, Callboard, FakeBellhop, audit, enable, rows, seed
 
 pytestmark = pytest.mark.usefixtures("ringing")
-
-
-@pytest.fixture
-def scorer(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
-    helper = tmp_path / "scorer"
-    helper.write_text(f"#!{sys.executable}\n{HELPER}")
-    helper.chmod(0o700)
-    capture = tmp_path / "scored.json"
-    monkeypatch.setenv("ADMISSION_CAPTURE", str(capture))
-    monkeypatch.setenv("ADMISSION_SCORE", "0.72")
-    return helper
-
-
-def enable(scorer: Path) -> None:
-    config = config_path(os.environ)
-    config.parent.mkdir(parents=True, exist_ok=True)
-    config.write_text(
-        '[security]\nenabled = true\nmode = "llm"\nmodel = "test/configured-model"\n'
-        f"helper = {json.dumps(str(scorer))}\n"
-    )
-
-
-def audit(cb: Callboard, *args: str) -> list[dict[str, Any]]:
-    result = cb("admin", "audit", *args, "--json")
-    assert (result.code, result.err) == (0, "")
-    events: list[dict[str, Any]] = result.json()["events"]
-    return events
 
 
 @dataclass(frozen=True)
