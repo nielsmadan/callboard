@@ -66,7 +66,7 @@ from callboard.groups import (
 from callboard.identity import require_human, validate_handle, validate_target
 from callboard.jsonout import ok_payload
 from callboard.mail import MailEnvelope, addressees, reply_mail, require_mail_thread, send_mail
-from callboard.messages import check_parent, send_direct
+from callboard.messages import check_parent, send_direct, visible_thread_of
 from callboard.models import (
     SCREENING_WARNING,
     Attachment,
@@ -81,7 +81,7 @@ from callboard.models import (
 from callboard.paths import store_path
 from callboard.receipts import receipts as receipts_of
 from callboard.receipts import ring_level
-from callboard.refs import dm_id, ref_of, split_qualified_name
+from callboard.refs import MESSAGE_ID, dm_id, ref_of, split_qualified_name
 from callboard.store import check_machine, open_store, read_transaction
 from callboard.text import one_line
 from callboard.transport import ExchangeError, exchange
@@ -112,6 +112,8 @@ def _sent_json(
         payload["group_position"] = stored.group_position
     if stored.submission is not None:
         payload["submission"] = delivery_json(stored.submission)
+    if stored.thread_id is not None:
+        payload["thread_id"] = stored.thread_id
     return payload
 
 
@@ -121,8 +123,13 @@ def _after_commit(
     files: Sequence[Attachment],
     bell: Caller,
     runtime: Runtime,
-) -> tuple[list[str], list[Receipt]]:
+    *,
+    viewer: str | None = None,
+) -> tuple[Message, list[str], list[Receipt]]:
+    shown = replace(stored, thread_id=None)
     try:
+        if viewer is not None:
+            shown = replace(stored, thread_id=visible_thread_of(conn, stored.id, viewer))
         warnings = ring(conn, stored.id, bell, runtime.clock())
         receipts = receipts_of(conn, stored.id)
         runtime.trace(
@@ -134,24 +141,24 @@ def _after_commit(
             receipts=[receipt_json(receipt) for receipt in receipts],
             warning_count=len(warnings) + stored.flagged or None,
         )
-        return warnings, receipts
+        return shown, warnings, receipts
     except (sqlite3.Error, OSError) as error:
         raise CallboardError(
             f"stored {stored.id}, then failed: {error}",
             code="store_unavailable",
-            extra={"message": _sent_json(stored, files, [])},
+            extra={"message": _sent_json(shown, files, [])},
         ) from error
     except Exception as error:
         raise CallboardError(
             f"stored {stored.id}, then failed: {type(error).__name__}: {error}",
             code="internal_error",
-            extra={"message": _sent_json(stored, files, [])},
+            extra={"message": _sent_json(shown, files, [])},
         ) from error
     except KeyboardInterrupt as error:
         raise CallboardError(
             f"stored {stored.id}, then interrupted",
             code="interrupted",
-            extra={"message": _sent_json(stored, files, [])},
+            extra={"message": _sent_json(shown, files, [])},
         ) from error
 
 
@@ -180,12 +187,35 @@ def _report(
     return 0
 
 
+def _may_be_empty(args: argparse.Namespace) -> bool:
+    return bool(args.attach) or args.thread is not None
+
+
+def _unheard(seen_thread: str | None, receipts: Sequence[Receipt]) -> list[str]:
+    if seen_thread is None or receipts:
+        return []
+    return [f"nobody follows thread {seen_thread}; @mention a handle to reach them"]
+
+
+def _with_subject(subject: str | None, body: str) -> str:
+    if subject is None:
+        return body
+    line = subject.strip()
+    if len(line.splitlines()) != 1:
+        raise CallboardError("--thread: the subject must be one non-empty line", code="usage")
+    if MESSAGE_ID.fullmatch(line):
+        raise CallboardError(
+            "--thread takes a subject; to reply in a thread use --reply-to MESSAGE", code="usage"
+        )
+    return f"{line}\n\n{body}" if body.strip() else line
+
+
 def dm(args: argparse.Namespace, runtime: Runtime) -> int:
     recipient = validate_target(args.to.removeprefix("@"))
     remote = split_qualified_name(recipient)
     if remote is not None and args.attach:
         raise CallboardError("federated direct messages do not support attachments", code="usage")
-    body = body_of(args.text, runtime, attached=bool(args.attach))
+    body = _with_subject(args.thread, body_of(args.text, runtime, attached=_may_be_empty(args)))
     config = settings(runtime)
     federation = config.federation
     if remote is not None and (
@@ -224,9 +254,17 @@ def dm(args: argparse.Namespace, runtime: Runtime) -> int:
                 ringing=Ringing(now=args.now, silenced=args.no_ping),
                 flag=admitted.flag,
             )
-        warnings, receipts = _after_commit(
-            conn, delivered.message, admitted.files, resumed(bell, paused), runtime
+        shown, warnings, receipts = _after_commit(
+            conn,
+            delivered.message,
+            admitted.files,
+            resumed(bell, paused),
+            runtime,
+            viewer=caller.handle,
         )
+        delivered = replace(delivered, message=shown)
+    if remote is None:
+        warnings = [*warnings, *_unheard(delivered.message.thread_id, receipts)]
     line = f"{'sent' if remote is None else 'queued'} {delivered.message.id} to @{recipient}"
     return _report(args, delivered, admitted, receipts, warnings, line)
 
@@ -257,7 +295,7 @@ def _group_send(args: argparse.Namespace, runtime: Runtime) -> int:
     name = validate_target(args.name, "group")
     if args.attach and "/" in name:
         raise CallboardError(MIXED_ATTACHMENTS, code="usage")
-    body = body_of(args.text, runtime, attached=bool(args.attach))
+    body = _with_subject(args.thread, body_of(args.text, runtime, attached=_may_be_empty(args)))
     config = settings(runtime)
     bell = bellhop(runtime, config)
     with as_caller(args, runtime, bell) as (conn, caller):
@@ -275,12 +313,20 @@ def _group_send(args: argparse.Namespace, runtime: Runtime) -> int:
                 now=args.now,
                 flag=admitted.flag,
             )
-        stored, tagged = delivered.message, delivered.tagged
-        warnings, receipts = _after_commit(
-            conn, stored, admitted.files, resumed(bell, paused), runtime
+        stored, warnings, receipts = _after_commit(
+            conn,
+            delivered.message,
+            admitted.files,
+            resumed(bell, paused),
+            runtime,
+            viewer=caller.handle,
         )
+        delivered = replace(delivered, message=stored)
+        tagged = delivered.tagged
     mentions = f" (mentions {', '.join(f'@{handle}' for handle in tagged)})" if tagged else ""
     verb = "queued" if stored.submission is not None else "sent"
+    if stored.submission is None:
+        warnings = [*warnings, *_unheard(stored.thread_id, receipts)]
     line = f"{verb} {stored.id} to {ref_of(stored.conversation_id, caller.handle)}{mentions}"
     return _report(args, delivered, admitted, receipts, warnings, line)
 
@@ -573,7 +619,7 @@ def _mail_send(args: argparse.Namespace, runtime: Runtime) -> int:
             urgent=args.urgent,
             flag=admitted.flag,
         )
-        warnings, receipts = _after_commit(
+        _, warnings, receipts = _after_commit(
             conn, delivered.message, admitted.files, resumed(bell, paused), runtime
         )
     line = f"sent {delivered.message.id} to {delivered.message.conversation_id}"
@@ -593,7 +639,7 @@ def _mail_reply(args: argparse.Namespace, runtime: Runtime) -> int:
             conn, draft, Destination(recipients, thread.subject), args.attach, config, runtime
         )
         delivered = reply_mail(conn, draft, admitted.files, urgent=args.urgent, flag=admitted.flag)
-        warnings, receipts = _after_commit(
+        _, warnings, receipts = _after_commit(
             conn, delivered.message, admitted.files, resumed(bell, paused), runtime
         )
     line = f"sent {delivered.message.id} to {delivered.message.conversation_id}"

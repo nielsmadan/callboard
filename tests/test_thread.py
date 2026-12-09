@@ -53,15 +53,30 @@ def test_a_thread_prints_like_history(cb: Callboard, tree: dict[str, str]) -> No
         tree["child"],
         tree["grandchild"],
         tree["sibling"],
+        "following",
     ]
     assert f"nanna (reply to {tree['root']}): child" in out
+    assert out.splitlines()[-1] == f"following thread {tree['root']}"
 
 
-def test_a_thread_marks_nothing_read(cb: Callboard, tree: dict[str, str]) -> None:
-    before = rows("SELECT message_id, recipient, read_at FROM receipts ORDER BY 1, 2")
-    assert any(read_at is None for _, _, read_at in before)
-    assert cb("--as", "nanna", "thread", tree["child"]).code == 0
-    assert rows("SELECT message_id, recipient, read_at FROM receipts ORDER BY 1, 2") == before
+def _unread(recipient: str) -> list[str]:
+    return [
+        message_id
+        for (message_id,) in rows(
+            "SELECT message_id FROM receipts WHERE recipient = ? AND read_at IS NULL ORDER BY 1",
+            recipient,
+        )
+    ]
+
+
+def test_a_thread_marks_its_messages_read_for_the_caller(
+    cb: Callboard, tree: dict[str, str]
+) -> None:
+    assert _unread("enki") == ["cb_000000000003", tree["child"], tree["grandchild"]]
+    assert cb("--as", "enki", "thread", tree["child"], "--peek").code == 0
+    assert _unread("enki") == ["cb_000000000003", tree["child"], tree["grandchild"]]
+    assert cb("--as", "enki", "thread", tree["child"]).code == 0
+    assert _unread("enki") == ["cb_000000000003"]
 
 
 def test_a_non_member_cannot_read_a_thread(cb: Callboard, tree: dict[str, str]) -> None:

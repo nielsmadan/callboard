@@ -802,10 +802,12 @@ def test_a_renamed_group_answers_to_its_former_name_everywhere(cb: Callboard) ->
     history = cb("--as", "nanna", "history", "group:ops", "--json").json()
     assert (history["ref"], [item["id"] for item in history["messages"]]) == (
         "group:daily",
-        ["cb_000000000001", "cb_000000000002"],
+        ["cb_000000000001"],
     )
     read = cb("--as", "nanna", "read", "group:standup", "--json").json()
-    assert (read["ref"], len(read["messages"])) == ("group:daily", 2)
+    assert (read["ref"], len(read["messages"]), len(read["threads"])) == ("group:daily", 1, 1)
+    thread = cb("--as", "nanna", "thread", "cb_000000000001", "--json").json()
+    assert [item["id"] for item in thread["messages"]] == ["cb_000000000001", "cb_000000000002"]
     assert cb("--as", "enki", "group", "add", "ops", "utu") == (0, "added utu to group:daily\n", "")
     assert cb("--as", "utu", "group", "join", "standup") == (
         0,

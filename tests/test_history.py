@@ -30,7 +30,7 @@ def test_limit_keeps_the_latest_messages_in_order(cb: Callboard) -> None:
     result = cb("--as", "nanna", "history", "group:ops", "--limit", "3", "--json")
     assert [item["body"] for item in result.json()["messages"]] == ["three", "four", "five"]
     everything = cb("--as", "nanna", "history", "group:ops", "--json")
-    assert len(everything.json()["messages"]) == 5
+    assert len(everything.json()["messages"]) == 4
 
 
 def test_recent_dm_history_seeks_the_latest_message_in_a_long_conversation() -> None:
@@ -83,7 +83,7 @@ def test_a_huge_limit_is_a_usage_error_in_the_json_envelope(cb: Callboard) -> No
                 "messages"
             ]
         )
-        == 2
+        == 1
     )
 
 
@@ -251,10 +251,10 @@ def test_filters_select_by_day_sender_mention_and_parent(cb: Callboard) -> None:
         assert result.code == 0, result.err
         return [item["id"] for item in result.json()["messages"]]
 
-    assert found("--since", "2026-11-03") == [reply, both]
+    assert found("--since", "2026-11-03") == [both]
     assert found("--before", "2026-11-02") == [old]
-    assert found("--before", both) == [old, tagged, reply]
-    assert found("--after", tagged) == [reply, both]
+    assert found("--before", both) == [old, tagged]
+    assert found("--after", tagged) == [both]
     assert found("--from", "utu") == [tagged, both]
     assert found("--mentions", "nanna") == [tagged, both]
     assert found("--from", "utu", "--mentions", "nanna", "--after", tagged) == [both]

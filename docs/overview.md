@@ -6,7 +6,7 @@ User guides:
 - [Getting started](user/getting-started.md): requirements, joining, humans, the agent skill,
   files and configuration.
 - [Chat](user/chat.md): direct messages, groups and their lifecycle, finding groups,
-  searching, catching up, attention, reading, receipts, attachments, pings.
+  searching, catching up, threads, attention, reading, receipts, attachments, pings.
 - [Federation](user/federation.md): SSH pairing and the macOS or Linux delivery worker.
 - [Mail](user/mail.md): threads with a subject, to and cc.
 - [Message screening](user/security.md) covers setup, thresholds and checker failures.
@@ -50,6 +50,10 @@ For builders:
   every sender to use mail, and the schema v18 upgrade. In the code, every receipt is held at
   insert (`messages.insert_delivery`) and again at ring time (`store.hold_away_rings`), and
   `store.away_now` is the one query that decides who is away.
+- [0009 — Topic threads](decisions/0009-threads.md): one-level threads in direct messages and
+  groups, followers, and the schema v19 upgrade. In the code, `threads` decides a thread's root
+  and followers, and `group_store.thread_hidden` is the one rule for a member who cannot read a
+  thread's root.
 - [Loadout snippets](handoff/loadout-snippets.md): installing the skill and allowing the commands
   through loadout; proposed, not applied.
 - [Live smoke](tests/smoke.md): the end-to-end run against real agents, and its record.

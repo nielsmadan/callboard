@@ -26,6 +26,7 @@ from callboard.bellhop_client import (
 )
 from callboard.config import Federation, Peer
 from callboard.errors import CallboardError
+from callboard.group_store import thread_hidden
 from callboard.models import SCREENING_WARNING, STAMP, BellhopMessage, Invitation, PingState
 from callboard.refs import INVITATION_ID
 from callboard.store import (
@@ -35,7 +36,14 @@ from callboard.store import (
     pinned_machine,
     write,
 )
-from callboard.text import one_line, shortened, visible
+from callboard.text import (
+    THREAD_SUBJECT_LIMIT,
+    one_line,
+    quoted,
+    shortened,
+    thread_subject,
+    visible,
+)
 
 MAX_PARALLEL = 8
 CONFIRM_SECONDS = 5.0
@@ -64,9 +72,14 @@ CURRENT_ADMISSION = """(NOT EXISTS (
     JOIN group_memberships AS gm ON gm.instance_id = gp.instance_id AND gm.handle = ga.handle
     WHERE gp.message_id = r.message_id AND gm.active AND gm.revision = ga.revision
   ))"""
+RING_THREAD = f"""m.thread_id,
+  {thread_hidden(thread="m.thread_id", handle="r.recipient")} AS thread_hidden"""
+LOCAL_ROOT_BODY = """CASE WHEN t.flagged = 0 AND NOT EXISTS (
+    SELECT 1 FROM message_origins AS ro WHERE ro.message_id = t.id AND ro.relay_peer IS NOT NULL
+  ) THEN t.body END AS root_body"""
 REMOTE_PENDING = f"""SELECT r.message_id, r.recipient, r.ping, p.route, m.sender,
   m.flagged, c.kind, c.name, CASE WHEN c.subject_flagged = 0 THEN c.subject END AS subject,
-  o.relay_peer, o.machine AS author_machine
+  o.relay_peer, o.machine AS author_machine, {RING_THREAD}, NULL AS root_body
 FROM receipts AS r
 CROSS JOIN message_origins AS o ON o.message_id = r.message_id
 CROSS JOIN participants AS p ON p.handle = r.recipient
@@ -106,9 +119,32 @@ def label(kind: str, name: str | None, subject: str | None) -> str:
     if kind == "mail":
         if subject is None:
             return "mail"
-        quoted = shortened(subject, SUBJECT_LIMIT).replace('"', '\\"')
-        return f'mail "{quoted}"'
+        return f"mail {quoted(subject, SUBJECT_LIMIT)}"
     return "dm"
+
+
+@dataclass(frozen=True)
+class Place:
+    label: str
+    read_command: str
+
+
+def placed(message_id: str, where: str, *, thread_id: str | None, subject: str | None) -> Place:
+    if thread_id is None:
+        return Place(where, f"callboard read {message_id}")
+    named = "thread" if subject is None else f"thread {quoted(subject, THREAD_SUBJECT_LIMIT)}"
+    return Place(f"{named} in {where}", f"callboard thread {thread_id}")
+
+
+def _ring_place(row: sqlite3.Row) -> Place:
+    hidden = bool(row["thread_hidden"])
+    body = None if hidden else row["root_body"]
+    return placed(
+        row["message_id"],
+        label(row["kind"], row["name"], row["subject"]),
+        thread_id=None if hidden else row["thread_id"],
+        subject=None if body is None else thread_subject(body),
+    )
 
 
 def _count(number: int, noun: str) -> str:
@@ -116,15 +152,15 @@ def _count(number: int, noun: str) -> str:
 
 
 def ping_text(
-    message_id: str, sender: str, where: str, body: str, attachments: int, *, inline: bool
+    message_id: str, sender: str, place: Place, body: str, attachments: int, *, inline: bool
 ) -> str:
     if inline:
-        return f"callboard {message_id} {where} from {sender}: {visible(body)}"
+        return f"callboard {message_id} {place.label} from {sender}: {visible(body)}"
     size = _count(len(body), "char")
     files = f", {_count(attachments, 'attachment')}" if attachments else ""
     return (
-        f"callboard {message_id} {where} from {sender} ({size}{files});"
-        f" read: callboard read {message_id}"
+        f"callboard {message_id} {place.label} from {sender} ({size}{files});"
+        f" read: {place.read_command}"
     )
 
 
@@ -168,10 +204,12 @@ def _pending_rows(conn: sqlite3.Connection, message_ids: Sequence[str] | None) -
     return conn.execute(
         f"""SELECT r.message_id, r.recipient, r.ping, r.inline, p.route, m.sender, m.body,
   m.flagged, c.kind, c.name, CASE WHEN c.subject_flagged = 0 THEN c.subject END AS subject,
+  {RING_THREAD}, {LOCAL_ROOT_BODY},
   (SELECT count(*) FROM attachments a WHERE a.message_id = m.id) AS attachments
 FROM receipts r
 JOIN messages m ON m.id = r.message_id
 JOIN conversations c ON c.id = m.conversation_id
+LEFT JOIN messages AS t ON t.id = m.thread_id
 JOIN participants p ON p.handle = r.recipient
 LEFT JOIN message_origins o ON o.message_id = m.id
 WHERE {PENDING_RING} AND o.relay_peer IS NULL
@@ -196,7 +234,7 @@ def _pending_messages(conn: sqlite3.Connection, message_ids: Sequence[str] | Non
             else ping_text(
                 row["message_id"],
                 row["sender"],
-                label(row["kind"], row["name"], row["subject"]),
+                _ring_place(row),
                 row["body"],
                 row["attachments"],
                 inline=bool(row["inline"]),
@@ -225,7 +263,14 @@ def _pending_invitations(conn: sqlite3.Connection, ids: list[str] | None = None)
             row["session_id"],
             "idle",
             row["sender"],
-            ping_text(row["id"], row["sender"], "invite", row["body"], 0, inline=False),
+            ping_text(
+                row["id"],
+                row["sender"],
+                placed(row["id"], "invite", thread_id=None, subject=None),
+                row["body"],
+                0,
+                inline=False,
+            ),
             session_only=True,
         )
         for row in rows
@@ -251,7 +296,7 @@ def _remote_level(ping: str, *, allow_interrupt: bool) -> str:
 
 def _remote_ring(row: sqlite3.Row, peer: Peer) -> Ring:
     message_id = row["message_id"]
-    where = label(row["kind"], row["name"], row["subject"])
+    place = _ring_place(row)
     sender = row["sender"]
     if "/" not in sender:
         sender = f"{row['author_machine']}/{sender}"
@@ -262,8 +307,10 @@ def _remote_ring(row: sqlite3.Row, peer: Peer) -> Ring:
         row["route"],
         _remote_level(row["ping"], allow_interrupt=peer.allow_interrupt),
         sender,
-        f"callboard {message_id} remote {where} from {sender}{warning};"
-        f" read: callboard read {message_id}",
+        (
+            f"callboard {message_id} remote {place.label} from {sender}{warning};"
+            f" read: {place.read_command}"
+        ),
         allow_wake=peer.allow_wake,
         remote=True,
     )

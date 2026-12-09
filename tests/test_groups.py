@@ -77,6 +77,10 @@ class Machine:
         history: list[dict[str, Any]] = self.as_(actor, "history", ref)["messages"]
         return history
 
+    def thread(self, actor: str, message_id: str) -> list[dict[str, Any]]:
+        thread: list[dict[str, Any]] = self.as_(actor, "thread", message_id, "--peek")["messages"]
+        return thread
+
     def join(self, handle: str, route: str | None = None) -> None:
         with closing(open_store(self.store)) as conn:
             join_participant(conn, handle, "agent" if route else "human", route, CLOCK)
@@ -445,14 +449,20 @@ def test_three_hosts_relay_replies_mentions_and_receipts_via_home(
     home.ok("federation", "sync")
     home.ok("federation", "sync")
     assert network.queued(studio, GROUP_SUBMIT) == []
-    origin, reply = shed.history("sam")
-    assert (reply["sender"], reply["body"], reply["parent_id"]) == (
+    (shed_root,) = shed.history("sam")
+    origin, reply = shed.thread("sam", shed_root["id"])
+    assert (reply["sender"], reply["body"], reply["parent_id"], reply["thread_id"]) == (
         "studio/sam",
         reply_body,
         origin["id"],
+        origin["id"],
     )
-    assert [item["id"] for item in studio.history("sam")] == [studio_first["id"], first_reply]
-    assert home.history("sam", LOCAL)[-1]["body"] == studio.history("sam")[-1]["body"] == reply_body
+    assert [item["id"] for item in studio.history("sam")] == [studio_first["id"]]
+    assert [item["id"] for item in studio.thread("sam", first_reply)] == [
+        studio_first["id"],
+        first_reply,
+    ]
+    assert home.thread("sam", first)[-1]["body"] == reply_body
     assert studio.as_("guest", "inbox")["conversations"][0]["mentions"] == 1
     assert (
         studio.as_("sam", "receipts", first_reply)["message"]["group_position"]
@@ -460,7 +470,7 @@ def test_three_hosts_relay_replies_mentions_and_receipts_via_home(
     )
     assert shed.as_("sam", "inbox")["conversations"][0]["mentions"] == 1
     shed.as_("sam", "read", reply["id"])
-    home.as_("sam", "read", LOCAL)
+    home.as_("sam", "thread", first)
     shed.ok("federation", "sync")
     home.ok("federation", "sync", "studio")
     receipt = {
@@ -839,7 +849,8 @@ def test_historical_audience_is_per_handle_and_undelivered_copies_are_canceled(
     home.ok("federation", "sync")
     (guest_message,) = studio.history("guest")
     assert (guest_message["body"], guest_message["parent_id"]) == ("guest can keep this", None)
-    before_copy, reply_copy = studio.history("sam")
+    (sam_root,) = studio.history("sam")
+    before_copy, reply_copy = studio.thread("sam", sam_root["id"])
     assert reply_copy["parent_id"] == before_copy["id"]
     _error(studio, "message_not_found", "--as", "guest", "read", before_copy["id"])
     _error(studio, "message_not_found", "--as", "guest", "receipts", before_copy["id"])
@@ -885,11 +896,20 @@ def test_historical_audience_is_per_handle_and_undelivered_copies_are_canceled(
     history = studio.history("guest")
     assert [item["body"] for item in history] == ["guest can keep this", "admitted again"]
     assert history[1]["parent_id"] == history[0]["id"]
+    assert [item.get("thread_id") for item in history] == [None, None]
+    guest_inbox = studio.as_("guest", "inbox")["conversations"]
+    assert [(item["ref"], item.get("thread"), item["unread"]) for item in guest_inbox] == [
+        (REMOTE, None, 2)
+    ]
+    assert studio.as_("guest", "read", REMOTE, "--peek")["threads"] == []
     assert [item["body"] for item in studio.history("sam")] == [
         "before guest, never disclose",
-        "guest can keep this",
         "queued when guest was removed",
         "posted in guest's absence",
+    ]
+    assert [item["body"] for item in studio.thread("sam", before_copy["id"])] == [
+        "before guest, never disclose",
+        "guest can keep this",
         "admitted again",
     ]
 
@@ -905,7 +925,7 @@ def test_disconnected_submissions_reconcile_idempotently_and_keep_home_positions
     child = _send(studio, "pending reply", "--reply-to", pending, group="laptop/ops")
     offline = studio.call("federation", "sync")
     assert (offline.code, offline.json()["peers"][0]["outbox"]["queued"]) == (1, 2)
-    assert [(item["id"], item["submission"]["state"]) for item in studio.history("sam")] == [
+    assert [(item["id"], item["submission"]["state"]) for item in studio.thread("sam", child)] == [
         (pending, "queued"),
         (child, "queued"),
     ]
@@ -932,16 +952,22 @@ def test_disconnected_submissions_reconcile_idempotently_and_keep_home_positions
         assert [(item["body"], item["group_position"]) for item in history] == [
             ("home orders this first", 4),
             ("offline post", 5),
+        ]
+        thread = node.thread("sam", history[1]["id"])
+        assert [(item["body"], item["group_position"]) for item in thread] == [
+            ("offline post", 5),
             ("pending reply", 6),
         ]
-        assert history[2]["parent_id"] == history[1]["id"]
+        assert thread[1]["parent_id"] == thread[0]["id"]
     local = studio.history("sam", REMOTE)
-    assert [(item["id"], item["group_position"]) for item in local[:2]] == [
+    assert [(item["id"], item["group_position"]) for item in local] == [
         (pending, 5),
-        (child, 6),
+        (local[1]["id"], 4),
     ]
-    assert (local[2]["body"], local[2]["group_position"]) == ("home orders this first", 4)
-    assert local[1]["parent_id"] == local[0]["id"]
+    assert local[1]["body"] == "home orders this first"
+    replies = studio.thread("sam", pending)
+    assert [(item["id"], item["group_position"]) for item in replies] == [(pending, 5), (child, 6)]
+    assert replies[1]["parent_id"] == replies[0]["id"]
     observed = studio.ok("admin", "history", REMOTE)["messages"]
     assert [(item["seq"], item["id"], item["submission"]["state"]) for item in observed[:2]] == [
         (1, pending, "received"),
@@ -1189,7 +1215,8 @@ def test_a_replica_waits_for_admission_and_parent_before_accepting_a_reply(
     )
     home.ok("federation", "sync")
     assert network.apply("laptop", "studio", parent)["operation"] == GROUP_EVENT
-    first, reply = studio.history("sam")
+    (root,) = studio.history("sam")
+    first, reply = studio.thread("sam", root["id"])
     assert reply["parent_id"] == first["id"]
 
 
@@ -1867,3 +1894,164 @@ def test_away_holds_rings_of_federated_posts_and_direct_messages(
         if json.loads(line)["argv"][0] == "send"
     ]
     assert rings == [["send", "studio-route", "--urgency", "hold"]] * 2
+
+
+def test_thread_replies_reach_only_followers_on_every_machine(
+    nodes: tuple[Network, Machine, Machine, Machine],
+) -> None:
+    _, home, studio, shed = nodes
+    home.join("lee", "lee-route")
+    _create(home, "lee", "studio/sam", "shed/sam")
+    home.ok("federation", "sync")
+    root = _send(home, "Tag 0.2", "--thread", "Tag 0.2")
+    home.ok("federation", "sync")
+    (studio_root,) = studio.history("sam")
+    _send(studio, "I can tag it", "--reply-to", studio_root["id"], group="laptop/ops")
+    studio.ok("federation", "sync")
+    home.ok("federation", "sync")
+
+    def unread(machine: Machine, handle: str) -> list[tuple[str, str]]:
+        return machine.rows(
+            "SELECT m.body, r.ping FROM receipts AS r JOIN messages AS m ON m.id = r.message_id"
+            " WHERE r.recipient = ? AND r.read_at IS NULL AND m.thread_id IS NOT NULL",
+            handle,
+        )
+
+    assert unread(home, "sam") == [("I can tag it", "idle")]
+    assert unread(home, "lee") == []
+    assert unread(shed, "sam") == []
+    (shed_root,) = shed.history("sam")
+    assert shed.as_("sam", "thread", shed_root["id"], "--follow")["following"] is True
+    _send(home, "thanks", "--reply-to", root)
+    home.ok("federation", "sync")
+    assert unread(shed, "sam") == [("thanks", "idle")]
+    assert unread(studio, "sam") == [("thanks", "idle")]
+    assert unread(home, "lee") == []
+
+
+def test_a_follower_on_the_home_machine_who_is_away_is_reported(
+    nodes: tuple[Network, Machine, Machine, Machine],
+) -> None:
+    _, home, _, _ = nodes
+    home.join("lee", "lee-route")
+    _create(home, "lee", "studio/sam")
+    root = _send(home, "Tag 0.2", "--thread", "Tag 0.2")
+    home.as_("sam", "away", "restarting", "--for", "30m")
+    reply = home.as_("lee", "group", "send", "ops", "done", "--reply-to", root)
+    assert [item["handle"] for item in reply["away"]] == ["sam"]
+
+
+def test_a_reply_whose_thread_is_hidden_reaches_a_replica_without_its_parent(
+    nodes: tuple[Network, Machine, Machine, Machine],
+) -> None:
+    _, home, _, shed = nodes
+    shed.join("guest")
+    home.ok("federation", "sync", "shed")
+    _create(home, "studio/sam")
+    before = _send(home, "before guest", "--thread", "Plan")
+    home.as_("sam", "group", "add", "ops", "shed/guest")
+    kept = _send(home, "guest sees this", "--reply-to", before)
+    _send(home, "and this", "--reply-to", kept)
+    home.ok("federation", "sync")
+    history = shed.history("guest")
+    assert [(item["body"], item["parent_id"], item.get("thread_id")) for item in history] == [
+        ("guest sees this", None, None),
+        ("and this", None, None),
+    ]
+
+
+def _rings(machine: Machine) -> list[tuple[str, str]]:
+    log = Path(machine.runtime.env["FAKE_BELLHOP_LOG"])
+    entries = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()]
+    return [(entry["argv"][1], entry["stdin"]) for entry in entries if entry["argv"][0] == "send"]
+
+
+def test_a_late_member_sees_a_hidden_threads_replies_as_main_stream_messages(
+    nodes: tuple[Network, Machine, Machine, Machine],
+) -> None:
+    _, home, _, _ = nodes
+    home.join("lee", "lee-route")
+    _create(home, "studio/sam")
+    before = _send(home, "before lee", "--thread", "Plan")
+    home.as_("sam", "group", "add", "ops", "lee")
+    kept = _send(home, "@lee lee sees this", "--reply-to", before)
+    assert _rings(home)[-1] == (
+        "lee-route",
+        f"callboard {kept} group ops from sam: @lee lee sees this",
+    )
+    refused = home.call("--as", "lee", "thread", kept, "--follow")
+    assert (refused.code, refused.json()["error"]["message"]) == (
+        2,
+        "--follow and --unfollow apply to a thread whose first message you can read",
+    )
+    shown = home.as_("lee", "thread", kept, "--peek")
+    assert shown["root"] == kept
+    assert "following" not in shown
+    reply = home.as_("lee", "group", "send", "ops", "answer", "--reply-to", kept)
+    assert reply["message"]["parent_id"] == kept
+    assert "thread_id" not in reply["message"]
+    history = home.history("lee", LOCAL)
+    assert [item["body"] for item in history] == ["@lee lee sees this", "answer"]
+
+
+def test_a_remote_root_gives_no_subject_to_local_or_remote_thread_rings(
+    nodes: tuple[Network, Machine, Machine, Machine],
+) -> None:
+    _, home, studio, _ = nodes
+    home.join("lee", "lee-route")
+    _create(home, "lee", "studio/sam")
+    home.ok("federation", "sync")
+    _send(studio, "details", "--thread", "Remote plan", group="laptop/ops")
+    studio.ok("federation", "sync")
+    home.ok("federation", "sync")
+    (root,) = home.history("lee", LOCAL)
+    home.as_("lee", "thread", root["id"], "--follow")
+    local = _send(home, "ok", "--reply-to", root["id"])
+    assert _rings(home)[-1] == ("lee-route", f"callboard {local} thread in group ops from sam: ok")
+    home.ok("federation", "sync")
+    studio.ok("federation", "sync")
+    (studio_root, studio_reply) = studio.thread("sam", studio.history("sam")[0]["id"])
+    assert _rings(studio)[-1] == (
+        "studio-route",
+        (
+            f"callboard {studio_reply['id']} remote thread in group laptop/ops from laptop/sam;"
+            f" read: callboard thread {studio_root['id']}"
+        ),
+    )
+
+
+def test_a_reply_whose_chain_skips_a_message_reaches_a_replica_without_its_parent(
+    nodes: tuple[Network, Machine, Machine, Machine],
+) -> None:
+    _, home, _, shed = nodes
+    _create(home, "shed/sam")
+    root = _send(home, "root", "--thread", "Plan")
+    home.ok("federation", "sync")
+    home.as_("sam", "group", "remove", "ops", "shed/sam")
+    missing = _send(home, "while sam was away", "--reply-to", root)
+    home.as_("sam", "group", "add", "ops", "shed/sam")
+    middle = _send(home, "middle", "--reply-to", missing)
+    _send(home, "last", "--reply-to", middle)
+    home.ok("federation", "sync")
+    rows = shed.rows("SELECT body, parent_id, thread_id FROM messages ORDER BY seq")
+    assert rows == [("Plan\n\nroot", None, None), ("middle", None, None), ("last", None, None)]
+
+
+def test_a_blind_members_own_reply_leaves_the_thread_it_cannot_see(
+    nodes: tuple[Network, Machine, Machine, Machine],
+) -> None:
+    _, home, _, shed = nodes
+    shed.join("guest")
+    home.ok("federation", "sync", "shed")
+    _create(home, "studio/sam")
+    before = _send(home, "before guest", "--thread", "Plan")
+    home.as_("sam", "group", "add", "ops", "shed/guest")
+    _send(home, "guest sees this", "--reply-to", before)
+    home.ok("federation", "sync")
+    (kept,) = shed.history("guest")
+    _send(shed, "my answer", "--reply-to", kept["id"], actor="guest", group="laptop/ops")
+    shed.ok("federation", "sync")
+    home.ok("federation", "sync")
+    rows = shed.rows("SELECT body, parent_id, thread_id FROM messages ORDER BY seq")
+    assert rows == [("guest sees this", None, None), ("my answer", None, None)]
+    assert [item["body"] for item in shed.history("guest")] == ["guest sees this", "my answer"]

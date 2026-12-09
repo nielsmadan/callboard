@@ -42,6 +42,9 @@ the store owns SQL; identity owns calls to `bellhop`. `observe` holds the read-o
 
 Only SQL runs inside a write transaction: never a subprocess, a push or a file copy.
 
+A member who cannot read a thread's root sees its replies as main-stream messages;
+`group_store.thread_hidden` is that rule, and every query that shows or rings a thread uses it.
+
 `trace` appends one JSON line per command (`cli/dispatch`) and per sent message (`cli/chat`) to
 `trace.jsonl` in the data directory; `Runtime.trace` carries the emitter (`quiet` in tests) and an
 emit never raises. `callboard log` reads it. What a ring did is in bellhop's trace.

@@ -22,10 +22,12 @@ from callboard.models import (
     SearchHit,
     Sequenced,
     Snapshot,
+    ThreadRef,
+    ThreadSummary,
     attention_level,
 )
 from callboard.refs import ref_of
-from callboard.text import one_line, shortened, visible
+from callboard.text import THREAD_SUBJECT_LIMIT, one_line, quoted, shortened, visible
 
 PREVIEW_LIMIT = 140
 LISTED_TEXT_LIMIT = 60
@@ -61,12 +63,17 @@ def away_notice(away: Away, *, mailed: bool) -> str:
     return f"{handle} is {away_status(away)}; {advice} on return"
 
 
+def conversation_count(entries: Sequence[InboxEntry]) -> int:
+    return len({entry.conversation.id for entry in entries})
+
+
 def unread_summary(entries: Sequence[InboxEntry]) -> str:
     unread = sum(entry.unread for entry in entries)
     if not unread:
         return "nothing unread"
-    noun = "conversation" if len(entries) == 1 else "conversations"
-    return f"{unread} unread in {len(entries)} {noun}; run: callboard inbox"
+    count = conversation_count(entries)
+    noun = "conversation" if count == 1 else "conversations"
+    return f"{unread} unread in {count} {noun}; run: callboard inbox"
 
 
 def attachment_json(item: Attachment, directory: Path) -> dict[str, object]:
@@ -83,7 +90,23 @@ def delivery_json(delivery: Delivery | None) -> dict[str, object] | None:
     return None if delivery is None else {"state": delivery.state, "error": delivery.error}
 
 
-def message_json(item: Message, files: Sequence[Attachment], directory: Path) -> dict[str, object]:
+def message_json(
+    item: Message,
+    files: Sequence[Attachment],
+    directory: Path,
+    summary: ThreadSummary | None = None,
+) -> dict[str, object]:
+    payload = _message_fields(item, files, directory)
+    if item.thread_id is not None:
+        payload["thread_id"] = item.thread_id
+    if summary is not None:
+        payload["replies"] = replies_json(summary)
+    return payload
+
+
+def _message_fields(
+    item: Message, files: Sequence[Attachment], directory: Path
+) -> dict[str, object]:
     payload: dict[str, object] = {
         "id": item.id,
         "conversation_id": item.conversation_id,
@@ -108,31 +131,63 @@ def attachment_line(item: Attachment, directory: Path) -> str:
     )
 
 
-def message_lines(item: Message, files: Sequence[Attachment], directory: Path) -> list[str]:
+def replies_json(summary: ThreadSummary) -> dict[str, object]:
+    return {
+        "count": summary.count,
+        "latest_at": summary.latest_at,
+        "latest_sender": summary.latest_sender,
+    }
+
+
+def _thread_tail(summary: ThreadSummary | None) -> str:
+    if summary is None:
+        return ""
+    noun = "reply" if summary.count == 1 else "replies"
+    return f" [thread: {summary.count} {noun}, latest {summary.latest_sender} {summary.latest_at}]"
+
+
+def message_lines(
+    item: Message,
+    files: Sequence[Attachment],
+    directory: Path,
+    summary: ThreadSummary | None = None,
+) -> list[str]:
     reply = f" (reply to {item.parent_id})" if item.parent_id else ""
     body = visible(item.body).split("\n")
     if item.flagged:
         body.insert(0, SCREENING_WARNING)
     first, *rest = body
     status = f" [{submission_line(item.submission)}]" if item.submission is not None else ""
+    tail = _thread_tail(summary)
     return [
-        f"{item.id}  {item.created_at}  {item.sender}{reply}{status}: {first}",
+        f"{item.id}  {item.created_at}  {item.sender}{reply}{status}{tail}: {first}",
         *(f"  {line}" for line in rest),
         *(attachment_line(file, directory) for file in files),
     ]
 
 
 def messages_json(
-    items: Sequence[Message], files: Mapping[str, Sequence[Attachment]], directory: Path
+    items: Sequence[Message],
+    files: Mapping[str, Sequence[Attachment]],
+    directory: Path,
+    threads: Mapping[str, ThreadSummary],
 ) -> list[dict[str, object]]:
-    return [message_json(item, files.get(item.id, ()), directory) for item in items]
+    return [
+        message_json(item, files.get(item.id, ()), directory, threads.get(item.id))
+        for item in items
+    ]
 
 
 def messages_lines(
-    items: Sequence[Message], files: Mapping[str, Sequence[Attachment]], directory: Path
+    items: Sequence[Message],
+    files: Mapping[str, Sequence[Attachment]],
+    directory: Path,
+    threads: Mapping[str, ThreadSummary],
 ) -> list[str]:
     return [
-        line for item in items for line in message_lines(item, files.get(item.id, ()), directory)
+        line
+        for item in items
+        for line in message_lines(item, files.get(item.id, ()), directory, threads.get(item.id))
     ]
 
 
@@ -154,15 +209,48 @@ def inbox_json(entry: InboxEntry, caller: str) -> dict[str, object]:
         "mentions": entry.mentions,
         "sender": entry.sender,
         **({"flagged_unread": entry.flagged_unread} if entry.flagged_unread else {}),
+        **({"thread": thread_ref_json(entry.thread)} if entry.thread is not None else {}),
     }
 
 
-def inbox_line(entry: InboxEntry, caller: str, width: int) -> str:
+def thread_ref_json(thread: ThreadRef) -> dict[str, object]:
+    flag = {"subject_flagged": True} if thread.subject_flagged else {}
+    return {"root": thread.root, "subject": thread.subject, **flag}
+
+
+def thread_unread_json(entry: InboxEntry, thread: ThreadRef) -> dict[str, object]:
+    return {
+        **thread_ref_json(thread),
+        "unread": entry.unread,
+        "mentions": entry.mentions,
+        **({"flagged_unread": entry.flagged_unread} if entry.flagged_unread else {}),
+    }
+
+
+def _thread_hint(thread: ThreadRef | None) -> str:
+    if thread is None:
+        return ""
+    subject = "" if thread.subject is None else f" {quoted(thread.subject, THREAD_SUBJECT_LIMIT)}"
+    return f" in thread {thread.root}{subject}"
+
+
+def _unread_counts(entry: InboxEntry) -> str:
     mentions = entry.mentions
     tail = f", {mentions} mention{'s' if mentions > 1 else ''}" if mentions else ""
+    return f"{entry.unread} unread{tail}"
+
+
+def thread_unread_line(entry: InboxEntry, thread: ThreadRef) -> str:
     return (
-        f"{ref_of(entry.conversation.id, caller):<{width}}  {entry.unread} unread"
-        f"{tail}{_flagged_unread(entry)}"
+        f"{_unread_counts(entry)}{_thread_hint(thread)}{_flagged_unread(entry)};"
+        f" run: callboard thread {thread.root}"
+    )
+
+
+def inbox_line(entry: InboxEntry, caller: str, width: int) -> str:
+    return (
+        f"{ref_of(entry.conversation.id, caller):<{width}}  {_unread_counts(entry)}"
+        f"{_thread_hint(entry.thread)}{_flagged_unread(entry)}"
     )
 
 
@@ -317,7 +405,7 @@ def admin_message_json(
     message = item.message
     return {
         "seq": item.seq,
-        **message_json(message, files, directory),
+        **_message_fields(message, files, directory),
         **_status_json(item.status),
         "body": message.body[:ADMIN_BODY_LIMIT],
         "body_truncated": len(message.body) > ADMIN_BODY_LIMIT,

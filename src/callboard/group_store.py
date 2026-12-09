@@ -1,3 +1,4 @@
+# ruff: noqa: S608 — query fragments are fixed; all values are bound.
 import sqlite3
 from dataclasses import dataclass
 
@@ -16,6 +17,40 @@ CALLER_CAN_READ_POST = """
     SELECT 1 FROM members WHERE conversation_id = m.conversation_id AND handle = :caller
 ) END)
 """
+
+
+def thread_hidden(*, thread: str, handle: str) -> str:
+    return f"""(EXISTS (
+  SELECT 1 FROM group_posts AS tp JOIN group_instances AS ti ON ti.id = tp.instance_id
+  WHERE tp.message_id = {thread} AND ti.shared
+) AND NOT EXISTS (
+  SELECT 1 FROM group_post_audience AS ta WHERE ta.message_id = {thread} AND ta.handle = {handle}
+))"""
+
+
+VISIBLE_THREAD = (
+    "(CASE WHEN m.thread_id IS NOT NULL AND NOT "
+    + thread_hidden(thread="m.thread_id", handle=":caller")
+    + " THEN m.thread_id END)"
+)
+_UNREACHABLE_ANCESTOR = """WITH RECURSIVE up(id, root) AS (
+  SELECT parent_id, thread_id FROM messages WHERE id = :message
+  UNION ALL
+  SELECT m.parent_id, up.root FROM messages AS m JOIN up ON m.id = up.id WHERE up.id != up.root
+)
+SELECT 1 FROM up WHERE up.id IS NOT NULL AND (
+  NOT EXISTS (
+    SELECT 1 FROM group_post_audience WHERE message_id = up.id AND handle = :handle
+  ) OR EXISTS (
+    SELECT 1 FROM federation_deliveries
+    WHERE message_id = up.id AND recipient = :handle AND state = 'failed'
+  )
+) LIMIT 1"""
+
+
+def reaches_thread(conn: sqlite3.Connection, message_id: str, handle: str) -> bool:
+    found = conn.execute(_UNREACHABLE_ANCESTOR, {"message": message_id, "handle": handle})
+    return found.fetchone() is None
 
 
 @dataclass(frozen=True)
@@ -101,6 +136,7 @@ def drop_local_posts(conn: sqlite3.Connection, group: GroupInstance) -> None:
         "DELETE FROM mentions WHERE message_id IN (SELECT message_id FROM group_posts WHERE instance_id = ?)",
         "DELETE FROM receipts WHERE message_id IN (SELECT message_id FROM group_posts WHERE instance_id = ?)",
         "DELETE FROM attachments WHERE message_id IN (SELECT message_id FROM group_posts WHERE instance_id = ?)",
+        "DELETE FROM thread_follows WHERE thread_id IN (SELECT message_id FROM group_posts WHERE instance_id = ?)",
         "DELETE FROM messages WHERE id IN (SELECT message_id FROM group_posts WHERE instance_id = ?)",
     ):
         conn.execute(statement, selected)

@@ -1,4 +1,5 @@
 # ruff: noqa: S608 — query fragments are fixed; all values are bound.
+import json
 import sqlite3
 from collections.abc import Mapping, Sequence
 from dataclasses import replace
@@ -15,7 +16,7 @@ from callboard.conversations import (
     require_participants,
 )
 from callboard.errors import CallboardError
-from callboard.group_store import CALLER_CAN_READ_POST, GROUP_POST_JOINS
+from callboard.group_store import CALLER_CAN_READ_POST, GROUP_POST_JOINS, VISIBLE_THREAD
 from callboard.mentions import mentioned
 from callboard.models import (
     MAX_SEQ,
@@ -31,6 +32,8 @@ from callboard.models import (
     SearchHit,
     SearchQuery,
     Sequenced,
+    ThreadSummary,
+    ThreadView,
 )
 from callboard.receipts import (
     attended,
@@ -41,6 +44,13 @@ from callboard.receipts import (
     ring_level,
 )
 from callboard.store import away_of, durable_write, insert_audit, participant, write
+from callboard.threads import followers, set_follow, thread_audience, thread_root
+
+
+def _thread_of(row: sqlite3.Row, columns: Sequence[str]) -> str | None:
+    name = "visible_thread" if "visible_thread" in columns else "thread_id"
+    value: str | None = row[name] if name in columns else None
+    return value
 
 
 def message_of(row: sqlite3.Row) -> Message:
@@ -56,6 +66,7 @@ def message_of(row: sqlite3.Row) -> Message:
         flagged="flagged" in columns and bool(row["flagged"]),
         group_position=row["group_position"] if "group_position" in columns else None,
         submission=None if state is None else Delivery(state, row["submission_error"]),
+        thread_id=_thread_of(row, columns),
     )
 
 
@@ -70,7 +81,9 @@ SELECT m.*, CASE WHEN i.shared THEN g.position END AS group_position,
   i.shared, g.submission, g.error AS submission_error,
   CASE WHEN i.shared IS NOT 1 OR EXISTS (
     SELECT 1 FROM group_post_audience WHERE message_id = m.parent_id AND handle = :caller
-  ) THEN m.parent_id END AS visible_parent
+  ) THEN m.parent_id END AS visible_parent,"""
+    + VISIBLE_THREAD
+    + """ AS visible_thread
 FROM messages AS m """
     + GROUP_POST_JOINS
 )
@@ -155,21 +168,25 @@ def check_parent(
 
 def insert_message(
     conn: sqlite3.Connection, draft: Message, attachments: Sequence[Attachment] = ()
-) -> None:
+) -> Message:
+    stored = replace(draft, thread_id=draft.thread_id or thread_root(conn, draft.parent_id))
     conn.execute(
-        "INSERT INTO messages (id, conversation_id, sender, body, parent_id, created_at, flagged)"
-        " VALUES (?, ?, ?, ?, ?, ?, ?)",
+        "INSERT INTO messages"
+        " (id, conversation_id, sender, body, parent_id, created_at, flagged, thread_id)"
+        " VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
         (
-            draft.id,
-            draft.conversation_id,
-            draft.sender,
-            draft.body,
-            draft.parent_id,
-            draft.created_at,
-            draft.flagged,
+            stored.id,
+            stored.conversation_id,
+            stored.sender,
+            stored.body,
+            stored.parent_id,
+            stored.created_at,
+            stored.flagged,
+            stored.thread_id,
         ),
     )
-    insert_attachments(conn, draft.id, attachments)
+    insert_attachments(conn, stored.id, attachments)
+    return stored
 
 
 def insert_delivery(
@@ -181,8 +198,9 @@ def insert_delivery(
     *,
     inline_allowed: bool = True,
 ) -> Message:
-    stored = replace(draft, flagged=True) if flag is not None else draft
-    insert_message(conn, stored, attachments)
+    stored = insert_message(
+        conn, replace(draft, flagged=True) if flag is not None else draft, attachments
+    )
     held = hold_away(pings, away_of(conn, list(pings), stored.created_at))
     insert_receipts(conn, stored, held, attached=bool(attachments), inline_allowed=inline_allowed)
     if flag is not None:
@@ -208,21 +226,25 @@ def send_direct(
         require_participants(conn, [recipient])
         conversation_id = ensure_dm(conn, draft.sender, recipient, draft.created_at)
         check_parent(conn, draft.parent_id, conversation_id, caller=draft.sender)
+        tagged = mentioned(draft.body, [recipient], draft.sender)
+        root = thread_root(conn, draft.parent_id)
+        audience = thread_audience(conn, root, [recipient], tagged=tagged, follow_by_default=True)
         level = attended(
             "dm",
             attention_of(conn, conversation_id, [recipient])[recipient],
             requested=ring_level(now=ringing.now),
-            mentioned=recipient in mentioned(draft.body, [recipient], draft.sender),
+            mentioned=bool(tagged) or recipient in audience.followers,
             silenced=ringing.silenced,
         )
+        receivers = sorted(audience.receivers)
         stored = insert_delivery(
             conn,
-            replace(draft, conversation_id=conversation_id),
+            replace(draft, conversation_id=conversation_id, thread_id=root),
             attachments,
-            {recipient: ping_for(level, route_of_handle(conn, recipient))},
+            {handle: ping_for(level, route_of_handle(conn, handle)) for handle in receivers},
             flag,
         )
-        away = away_of(conn, [recipient], draft.created_at)
+        away = away_of(conn, receivers, draft.created_at)
     return Delivered(stored, notify_away=tuple(away.values()))
 
 
@@ -243,11 +265,14 @@ def send_group(
     check_parent(conn, draft.parent_id, draft.conversation_id, caller=draft.sender)
     handles = active_members(conn, draft.conversation_id)
     tagged = mentioned(draft.body, handles, draft.sender)
-    recipients = [handle for handle in handles if handle != draft.sender]
+    root = thread_root(conn, draft.parent_id)
+    members = [handle for handle in handles if handle != draft.sender]
+    audience = thread_audience(conn, root, members, tagged=tagged, follow_by_default=False)
+    recipients = [handle for handle in members if handle in audience.receivers]
     levels = attention_of(conn, draft.conversation_id, recipients)
     stored = insert_delivery(
         conn,
-        draft,
+        replace(draft, thread_id=root),
         attachments,
         {
             handle: ping_for(
@@ -255,7 +280,7 @@ def send_group(
                     found.kind,
                     levels[handle],
                     requested=ring_level(now=now) if handle in tagged else "idle",
-                    mentioned=handle in tagged,
+                    mentioned=handle in tagged or handle in audience.followers,
                     silenced=False,
                 ),
                 route_of_handle(conn, handle),
@@ -265,7 +290,8 @@ def send_group(
         flag,
     )
     insert_mentions(conn, stored.id, tagged)
-    away = away_of(conn, tagged, draft.created_at)
+    rung = audience.rung(tagged)
+    away = away_of(conn, rung, draft.created_at)
     return Delivered(stored, tagged, tuple(away.values()))
 
 
@@ -332,6 +358,9 @@ _HISTORY = _ordered(
     + " WHERE m.conversation_id = :conversation AND "
     + CALLER_CAN_READ_POST
     + " AND (a.instance_id IS NULL OR g.instance_id = a.instance_id)"
+    + " AND (:replies_to IS NOT NULL OR :sender IS NOT NULL OR :mentions IS NOT NULL OR "
+    + VISIBLE_THREAD
+    + " IS NULL)"
 )
 
 
@@ -373,7 +402,7 @@ _UP = (
 ) SELECT u.id FROM up AS u
 WHERE u.parent_id IS NULL OR NOT EXISTS (SELECT 1 FROM up AS p WHERE p.id = u.parent_id)"""
 )
-_TREE = (
+_THREAD = (
     """WITH RECURSIVE tree(id) AS (
   SELECT id FROM messages WHERE id = :root
   UNION
@@ -382,17 +411,83 @@ _TREE = (
     + """ AND m.conversation_id = :conversation_id
 )"""
     + _MESSAGE_VIEW
-    + " JOIN tree ON tree.id = m.id ORDER BY m.seq"
+    + " WHERE (m.id IN (SELECT id FROM tree) OR m.thread_id = :root)"
+    + " AND m.conversation_id = :conversation_id AND "
+    + CALLER_CAN_READ_POST
+    + " ORDER BY m.seq"
+)
+_SUMMARIES = (
+    "SELECT m.thread_id AS root, count(*) AS count, max(m.seq) AS latest,"
+    " m.sender AS latest_sender, m.created_at AS latest_at FROM messages AS m"
+    + GROUP_POST_JOINS
+    + " WHERE m.thread_id IN (SELECT value FROM json_each(:roots)) AND "
+    + CALLER_CAN_READ_POST
+    + " GROUP BY m.thread_id"
 )
 
 
-def thread(
-    conn: sqlite3.Connection, message_id: str, caller: str
-) -> tuple[Conversation, str, list[Message]]:
-    conversation, found = require_message(conn, message_id, caller)
-    root = conn.execute(_UP, {"id": found.id, "caller": caller}).fetchone()["id"]
-    rows = conn.execute(_TREE, {"root": root, "conversation_id": conversation.id, "caller": caller})
-    return conversation, root, [message_of(row) for row in rows]
+def _shown_root(conn: sqlite3.Connection, found: Message, caller: str) -> str:
+    return found.thread_id or str(
+        conn.execute(_UP, {"id": found.id, "caller": caller}).fetchone()["id"]
+    )
+
+
+_THREADED_KINDS = ("dm", "group")
+
+
+def _sees_root(conn: sqlite3.Connection, found: Message, root: str) -> bool:
+    return root == thread_root(conn, found.id)
+
+
+def visible_thread_of(conn: sqlite3.Connection, message_id: str, caller: str) -> str | None:
+    row = conn.execute(
+        _MESSAGE_VIEW + " WHERE m.id = :id", {"id": message_id, "caller": caller}
+    ).fetchone()
+    return None if row is None else row["visible_thread"]
+
+
+def follow_thread(conn: sqlite3.Connection, message_id: str, caller: str, *, follows: bool) -> None:
+    with durable_write(conn):
+        where, found = require_message(conn, message_id, caller)
+        if where.kind not in _THREADED_KINDS:
+            raise CallboardError("mail threads have no followers", code="usage")
+        root = _shown_root(conn, found, caller)
+        if not _sees_root(conn, found, root):
+            raise CallboardError(
+                "--follow and --unfollow apply to a thread whose first message you can read",
+                code="usage",
+            )
+        set_follow(conn, root, caller, follows=follows)
+
+
+def read_thread(
+    conn: sqlite3.Connection, message_id: str, caller: str, now: str, *, peek: bool
+) -> ThreadView:
+    with write(conn) if peek else durable_write(conn):
+        where, found = require_message(conn, message_id, caller)
+        root = _shown_root(conn, found, caller)
+        params = {"root": root, "conversation_id": where.id, "caller": caller}
+        items = [message_of(row) for row in conn.execute(_THREAD, params)]
+        if not peek:
+            mark_read(conn, [item.id for item in items], caller, now)
+        following = (
+            caller in followers(conn, root, [caller], follow_by_default=where.kind == "dm")
+            if where.kind in _THREADED_KINDS and _sees_root(conn, found, root)
+            else None
+        )
+    return ThreadView(where, root, items, following)
+
+
+def thread_summaries(
+    conn: sqlite3.Connection, roots: Sequence[str], caller: str
+) -> dict[str, ThreadSummary]:
+    rows = conn.execute(_SUMMARIES, {"roots": json.dumps(list(roots)), "caller": caller})
+    return {
+        row["root"]: ThreadSummary(
+            count=row["count"], latest_at=row["latest_at"], latest_sender=row["latest_sender"]
+        )
+        for row in rows
+    }
 
 
 def read_conversation(
@@ -403,12 +498,13 @@ def read_conversation(
         found, shared = _history_access(conn, current, caller, conversation_id)
         view = _MESSAGE_VIEW if shared else "SELECT m.* FROM messages AS m"
         visible = " AND " + CALLER_CAN_READ_POST if shared else ""
+        main = VISIBLE_THREAD + " IS NULL" if shared else "m.thread_id IS NULL"
         order = _GROUP_ORDER if shared else "m.seq DESC"
         rows = conn.execute(
             view
             + " JOIN receipts AS r ON r.message_id = m.id"
             + " WHERE m.conversation_id = :conversation AND r.recipient = :caller"
-            " AND r.read_at IS NULL" + visible + " ORDER BY " + order,
+            " AND r.read_at IS NULL AND " + main + visible + " ORDER BY " + order,
             {"conversation": current, "caller": caller},
         )
         unread = [message_of(row) for row in reversed(rows.fetchall())]
@@ -421,10 +517,10 @@ def read_message(
     conn: sqlite3.Connection, message_id: str, caller: str, now: str, *, peek: bool
 ) -> tuple[Conversation, Message]:
     with write(conn) if peek else durable_write(conn):
-        thread, found = require_message(conn, message_id, caller)
+        where, found = require_message(conn, message_id, caller)
         if not peek:
             mark_read(conn, [found.id], caller, now)
-    return thread, found
+    return where, found
 
 
 _SEARCH = (

@@ -271,7 +271,7 @@ def _add_chat(commands: "argparse._SubParsersAction[_Parser]") -> None:
     ringing = dm.add_mutually_exclusive_group()
     ringing.add_argument("--now", action="store_true", help="ring as an interrupt")
     ringing.add_argument("--no-ping", action="store_true", help="store without ringing")
-    dm.add_argument("--reply-to", metavar="MESSAGE", help="reply to a message in this chat")
+    _add_threading(dm, "chat")
     dm.add_argument(
         "--attach", action="append", default=[], metavar="PATH", help="attach a file; repeatable"
     )
@@ -322,12 +322,22 @@ def _add_chat(commands: "argparse._SubParsersAction[_Parser]") -> None:
     send.add_argument("name")
     send.add_argument("text", nargs="?", metavar="TEXT", help="message text; stdin when omitted")
     send.add_argument("--now", action="store_true", help="ring mentioned members as an interrupt")
-    send.add_argument("--reply-to", metavar="MESSAGE", help="reply to a message in this group")
+    _add_threading(send, "group")
     send.add_argument(
         "--attach", action="append", default=[], metavar="PATH", help="attach a file; repeatable"
     )
     send.add_argument("--json", action="store_true", help="print one JSON object")
     _add_mail(commands)
+
+
+def _add_threading(parser: argparse.ArgumentParser, where: str) -> None:
+    threading = parser.add_mutually_exclusive_group()
+    threading.add_argument(
+        "--reply-to", metavar="MESSAGE", help=f"reply in the thread of a message in this {where}"
+    )
+    threading.add_argument(
+        "--thread", metavar="SUBJECT", help="start a thread; SUBJECT becomes its first line"
+    )
 
 
 def _add_group_lifecycle(actions: "argparse._SubParsersAction[_Parser]") -> None:
@@ -406,9 +416,15 @@ def _add_reading(commands: "argparse._SubParsersAction[_Parser]") -> None:
     _add_filters(history)
     history.add_argument("--json", action="store_true", help="print one JSON object")
     thread = commands.add_parser(
-        "thread", parents=[_as_flag()], help="print the whole reply tree a message belongs to"
+        "thread", parents=[_as_flag()], help="read the thread a message belongs to"
     )
     thread.add_argument("message_id", metavar="MESSAGE", help="any message in the thread")
+    thread.add_argument("--peek", action="store_true", help="leave the messages unread")
+    following = thread.add_mutually_exclusive_group()
+    following.add_argument(
+        "--follow", action="store_true", help="be rung for its replies and see them unread"
+    )
+    following.add_argument("--unfollow", action="store_true", help="stop following the thread")
     thread.add_argument("--json", action="store_true", help="print one JSON object")
     _add_search(commands)
     attention = commands.add_parser(

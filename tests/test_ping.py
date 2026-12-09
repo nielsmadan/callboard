@@ -705,7 +705,7 @@ def test_a_long_or_multiline_subject_is_one_short_line_in_the_ping(
 ) -> None:
     subject = 'Plan "v2"\nline two ' + "x" * 9000
     assert cb("--as", "enki", "mail", "send", "--to", "nanna", "--subject", subject, "hi").code == 0
-    label = 'Plan \\"v2\\"\\nline two ' + "x" * 59 + "…"
+    label = 'Plan \\"v2\\"\\nline two ' + "x" * 60 + "…"
     assert bellhop.entries()[0]["stdin"] == (
         f'callboard cb_000000000001 mail "{label}" from enki (2 chars);'
         " read: callboard read cb_000000000001"

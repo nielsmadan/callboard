@@ -17,7 +17,7 @@ LAYERS: tuple[tuple[str, ...], ...] = (
     ("federation_wire",),
     ("group_wire",),
     ("federation_store", "group_store"),
-    ("receipts", "attachments"),
+    ("receipts", "attachments", "threads"),
     ("messages",),
     ("federation", "groups", "mail", "ping", "observe"),
     ("cli",),
@@ -41,6 +41,7 @@ IMPORTS_ALLOWED: Mapping[str, frozenset[str]] = {
     "config": frozenset({"errors", "paths", "refs"}),
     "bellhop_client": frozenset({"codes", "errors", "models", "text"}),
     "attachments": frozenset({"errors", "models"}),
+    "threads": frozenset({"group_store"}),
     "store": frozenset({"errors", "models", "paths", "refs"}),
     "trace": frozenset({"models", "paths"}),
     "security": frozenset({"codes", "config", "errors"}),
@@ -53,7 +54,7 @@ IMPORTS_ALLOWED: Mapping[str, frozenset[str]] = {
     "federation_store": frozenset(
         {"errors", "federation_wire", "group_wire", "models", "store", "transport"}
     ),
-    "receipts": frozenset({"conversations", "federation_store", "group_store", "models"}),
+    "receipts": frozenset({"conversations", "federation_store", "group_store", "models", "text"}),
     "messages": frozenset(
         {
             "attachments",
@@ -64,6 +65,7 @@ IMPORTS_ALLOWED: Mapping[str, frozenset[str]] = {
             "models",
             "receipts",
             "store",
+            "threads",
         }
     ),
     "federation": frozenset(
@@ -73,6 +75,7 @@ IMPORTS_ALLOWED: Mapping[str, frozenset[str]] = {
             "errors",
             "federation_store",
             "federation_wire",
+            "group_store",
             "group_wire",
             "mentions",
             "messages",
@@ -80,6 +83,7 @@ IMPORTS_ALLOWED: Mapping[str, frozenset[str]] = {
             "receipts",
             "refs",
             "store",
+            "threads",
             "transport",
         }
     ),
@@ -98,13 +102,16 @@ IMPORTS_ALLOWED: Mapping[str, frozenset[str]] = {
             "receipts",
             "refs",
             "store",
+            "threads",
             "transport",
         }
     ),
     "mail": frozenset(
         {"conversations", "errors", "mentions", "messages", "models", "receipts", "store"}
     ),
-    "ping": frozenset({"bellhop_client", "config", "errors", "models", "refs", "store", "text"}),
+    "ping": frozenset(
+        {"bellhop_client", "config", "errors", "group_store", "models", "refs", "store", "text"}
+    ),
     "observe": frozenset(
         {"attachments", "conversations", "group_store", "messages", "models", "receipts", "store"}
     ),

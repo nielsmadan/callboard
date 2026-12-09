@@ -9,9 +9,9 @@ import pytest
 
 from callboard.conversations import aliases_of, canonical_id, conversation, ensure_dm
 from callboard.errors import CallboardError
-from callboard.messages import insert_message, message, read_message
+from callboard.messages import message, read_message
 from callboard.models import Message, Participant, RosterEntry
-from callboard.receipts import insert_receipts, receipts
+from callboard.receipts import receipts
 from callboard.store import (
     BUSY_TIMEOUT_SECONDS,
     MIGRATIONS,
@@ -73,6 +73,7 @@ TABLES = [
     "peer_roster",
     "receipts",
     "screening_audit",
+    "thread_follows",
 ]
 
 
@@ -286,8 +287,15 @@ def test_delivery_migration_preserves_existing_chat_and_directory(tmp_path: Path
         with write(conn):
             conversation_id = ensure_dm(conn, "alex", "sam", prior)
             sent = replace(draft, conversation_id=conversation_id)
-            insert_message(conn, sent, ())
-            insert_receipts(conn, sent, {"sam": "none"}, attached=False)
+            conn.execute(
+                "INSERT INTO messages (id, conversation_id, sender, body, created_at)"
+                " VALUES (?, ?, ?, ?, ?)",
+                (sent.id, sent.conversation_id, sent.sender, sent.body, sent.created_at),
+            )
+            conn.execute(
+                "INSERT INTO receipts (message_id, recipient, ping) VALUES (?, 'sam', 'none')",
+                (sent.id,),
+            )
 
     with closing(open_store(path)) as conn:
         assert read_message(conn, sent.id, "sam", later, peek=False)[1] == sent
@@ -885,7 +893,10 @@ V16_ROWS = (
     "SELECT * FROM participants ORDER BY handle",
     "SELECT * FROM conversations ORDER BY id",
     "SELECT * FROM members ORDER BY conversation_id, handle",
-    "SELECT * FROM messages ORDER BY seq",
+    (
+        "SELECT seq, id, conversation_id, sender, body, parent_id, created_at, flagged"
+        " FROM messages ORDER BY seq"
+    ),
     "SELECT * FROM receipts ORDER BY message_id, recipient",
     "SELECT * FROM mentions ORDER BY message_id, handle",
 )
@@ -944,6 +955,25 @@ def test_a_version_17_store_gains_the_away_table_and_keeps_its_rows(tmp_path: Pa
         assert schema_version(conn) == len(MIGRATIONS)
         assert conn.execute("SELECT count(*) FROM away").fetchone()[0] == 0
         assert _dump(conn) == before
+
+
+def test_a_version_18_store_keeps_its_replies_in_the_main_stream(tmp_path: Path) -> None:
+    path = tmp_path / "callboard.sqlite"
+    with closing(connect(path)) as conn:
+        migrate(conn, MIGRATIONS[:18])
+        _legacy_rows(conn)
+        conn.execute(
+            "INSERT INTO messages (id, conversation_id, sender, body, parent_id, created_at)"
+            " VALUES ('cb_000000000002', 'group:ops', 'enki', 'reply', 'cb_000000000001', ?)",
+            (CLOCK,),
+        )
+    with closing(open_store(path)) as conn:
+        assert schema_version(conn) == len(MIGRATIONS)
+        found = conn.execute("SELECT id, thread_id FROM messages ORDER BY seq")
+        assert [tuple(row) for row in found] == [
+            ("cb_000000000001", None),
+            ("cb_000000000002", None),
+        ]
 
 
 def test_a_version_16_store_read_only_resolves_ids_to_themselves(tmp_path: Path) -> None:

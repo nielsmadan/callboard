@@ -6,7 +6,7 @@ from typing import Literal
 
 from callboard.conversations import conversation_of
 from callboard.federation_store import enqueue_reads
-from callboard.group_store import CALLER_CAN_READ_POST, GROUP_POST_JOINS
+from callboard.group_store import CALLER_CAN_READ_POST, GROUP_POST_JOINS, VISIBLE_THREAD
 from callboard.models import (
     Attention,
     ConversationKind,
@@ -17,8 +17,10 @@ from callboard.models import (
     Notification,
     Ping,
     Receipt,
+    ThreadRef,
     attention_level,
 )
+from callboard.text import thread_subject
 
 
 def ring_level(*, now: bool) -> Notification:
@@ -193,24 +195,39 @@ def mark_read(
     enqueue_reads(conn, [row["message_id"] for row in changed], recipient, now)
 
 
-def inbox(conn: sqlite3.Connection, recipient: str) -> list[InboxEntry]:
+def _thread_ref(root: str | None, body: str | None, flagged: bool) -> ThreadRef | None:
+    if root is None:
+        return None
+    if flagged:
+        return ThreadRef(root, None, subject_flagged=True)
+    return ThreadRef(root, None if body is None else thread_subject(body))
+
+
+def inbox(
+    conn: sqlite3.Connection, recipient: str, *, conversation_id: str | None = None
+) -> list[InboxEntry]:
     rows = conn.execute(
-        """SELECT c.*, count(*) AS unread,
+        """SELECT q.*, t.body AS root_body, t.flagged AS root_flagged FROM (
+SELECT c.*, count(*) AS unread,
   sum(EXISTS (SELECT 1 FROM mentions x WHERE x.message_id = m.id AND x.handle = :caller)) AS mentioned,
   sum(m.flagged) AS flagged_unread,
   max(m.seq) AS latest,
-  m.sender AS latest_sender
+  m.sender AS latest_sender,"""
+        + VISIBLE_THREAD
+        + """ AS thread_key
 FROM receipts r
 JOIN messages m ON m.id = r.message_id
 JOIN conversations c ON c.id = m.conversation_id
 """
         + GROUP_POST_JOINS
-        + "WHERE r.recipient = :caller AND r.read_at IS NULL AND "
+        + "WHERE r.recipient = :caller AND r.read_at IS NULL"
+        + " AND (:conversation IS NULL OR m.conversation_id = :conversation) AND "
         + CALLER_CAN_READ_POST
         + """
-GROUP BY c.id
-ORDER BY mentioned > 0 DESC, latest DESC""",
-        {"caller": recipient},
+GROUP BY c.id, thread_key
+) AS q LEFT JOIN messages AS t ON t.id = q.thread_key
+ORDER BY q.mentioned > 0 DESC, q.latest DESC""",
+        {"caller": recipient, "conversation": conversation_id},
     )
     return [
         InboxEntry(
@@ -219,6 +236,7 @@ ORDER BY mentioned > 0 DESC, latest DESC""",
             row["mentioned"],
             row["latest_sender"],
             row["flagged_unread"],
+            _thread_ref(row["thread_key"], row["root_body"], bool(row["root_flagged"])),
         )
         for row in rows
     ]

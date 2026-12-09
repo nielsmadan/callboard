@@ -31,16 +31,17 @@ def test_read_prints_unread_in_order_and_marks_only_the_callers_receipts(cb: Cal
     assert result == (
         0,
         (
-            "cb_000000000002  2026-11-14T09:00:00Z  enki: @nanna please review\n"
-            "cb_000000000003  2026-11-14T09:00:00Z  niels (reply to cb_000000000002): on it\n"
+            "cb_000000000002  2026-11-14T09:00:00Z  enki"
+            " [thread: 1 reply, latest niels 2026-11-14T09:00:00Z]: @nanna please review\n"
+            '1 unread in thread cb_000000000002 "@nanna please review"; run: callboard thread cb_000000000002\n'
         ),
         "",
     )
-    assert _unread("nanna") == ["cb_000000000001"]
+    assert _unread("nanna") == ["cb_000000000001", "cb_000000000003"]
     assert _unread("niels") == ["cb_000000000002"]
     assert cb("--as", "nanna", "read", "group:ops") == (
         0,
-        "no unread messages in group:ops\n",
+        'no unread messages in group:ops\n1 unread in thread cb_000000000002 "@nanna please review"; run: callboard thread cb_000000000002\n',
         "",
     )
 

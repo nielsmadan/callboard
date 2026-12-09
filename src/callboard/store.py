@@ -606,6 +606,17 @@ SCHEMA_V18: tuple[str, ...] = (
   started_at TEXT NOT NULL
 )""",
 )
+SCHEMA_V19: tuple[str, ...] = (
+    "ALTER TABLE messages ADD COLUMN thread_id TEXT REFERENCES messages (id)",
+    "CREATE INDEX messages_thread ON messages (thread_id, seq) WHERE thread_id IS NOT NULL",
+    """CREATE TABLE thread_follows (
+  thread_id TEXT NOT NULL REFERENCES messages (id),
+  handle TEXT NOT NULL REFERENCES participants (handle),
+  follows INTEGER NOT NULL CHECK (follows IN (0, 1)),
+  PRIMARY KEY (thread_id, handle)
+)""",
+    "CREATE INDEX thread_follows_handle ON thread_follows (handle)",
+)
 
 
 MIGRATIONS: tuple[tuple[str, ...], ...] = (
@@ -627,6 +638,7 @@ MIGRATIONS: tuple[tuple[str, ...], ...] = (
     SCHEMA_V16,
     SCHEMA_V17,
     SCHEMA_V18,
+    SCHEMA_V19,
 )
 
 
@@ -1321,6 +1333,7 @@ def replace_peer_snapshot(
                AND NOT EXISTS (SELECT 1 FROM messages WHERE sender = p.handle)
                AND NOT EXISTS (SELECT 1 FROM receipts WHERE recipient = p.handle)
                AND NOT EXISTS (SELECT 1 FROM mentions WHERE handle = p.handle)
+               AND NOT EXISTS (SELECT 1 FROM thread_follows WHERE handle = p.handle)
                AND NOT EXISTS (SELECT 1 FROM group_memberships WHERE handle = p.handle)
                AND NOT EXISTS (SELECT 1 FROM group_audience WHERE handle = p.handle)
                AND NOT EXISTS (SELECT 1 FROM group_legacy_members WHERE handle = p.handle)""",

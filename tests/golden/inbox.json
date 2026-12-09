@@ -10,9 +10,24 @@
       "name": "ops",
       "subject": null,
       "project": "bellhop",
-      "unread": 2,
+      "unread": 1,
       "mentions": 1,
-      "sender": "niels"
+      "sender": "enki"
+    },
+    {
+      "ref": "group:ops",
+      "id": "group:ops",
+      "kind": "group",
+      "name": "ops",
+      "subject": null,
+      "project": "bellhop",
+      "unread": 1,
+      "mentions": 0,
+      "sender": "niels",
+      "thread": {
+        "root": "cb_000000000002",
+        "subject": "@nanna please review"
+      }
     },
     {
       "ref": "@enki",

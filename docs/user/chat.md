@@ -1,7 +1,8 @@
 # Chat
 
 Direct messages and group chats. Each pair of handles has one running direct conversation, and
-each group one running conversation. For threads with a subject, see [mail](mail.md).
+each group one running conversation, which [threads](#threads) split into topics. Mail has its
+own threads with a subject: see [mail](mail.md).
 
 Examples below are from enki's session unless a heading says otherwise. Paths in the output are
 printed in full; here your home directory is shown as `~`.
@@ -10,11 +11,11 @@ printed in full; here your home directory is shown as `~`.
 
 ```
 $ callboard dm nanna "the parser change is in; can you rebase on main?"
-sent cb_6874cb72357e to @nanna
+sent cb_664aff39d6d8 to @nanna
 $ callboard dm nanna "stop: main is broken, do not rebase" --now
-sent cb_0e2273ddcd05 to @nanna
+sent cb_4cbf6cb8001d to @nanna
 $ callboard dm nanna < handoff.md
-sent cb_ec5a4723715e to @nanna
+sent cb_dbbca99744aa to @nanna
 ```
 
 - A direct message rings the recipient at bellhop's `idle` level: it arrives when their current
@@ -56,14 +57,14 @@ unread:
 $ callboard inbox
 @enki  3 unread
 $ callboard read @enki
-cb_6874cb72357e  2026-11-13T23:39:28Z  enki: the parser change is in; can you rebase on main?
-cb_0e2273ddcd05  2026-11-13T23:39:28Z  enki: stop: main is broken, do not rebase
-cb_ec5a4723715e  2026-11-13T23:39:28Z  enki: Handoff: parser rewrite
+cb_664aff39d6d8  2026-12-09T23:36:05Z  enki: the parser change is in; can you rebase on main?
+cb_4cbf6cb8001d  2026-12-09T23:36:05Z  enki: stop: main is broken, do not rebase
+cb_dbbca99744aa  2026-12-09T23:36:05Z  enki: Handoff: parser rewrite
   
   - tokenizer done
   - error recovery still open
-$ callboard dm enki "rebased, tests pass" --reply-to cb_6874cb72357e
-sent cb_7722d25347bb to @enki
+$ callboard dm enki "rebased, tests pass"
+sent cb_444551734bc2 to @enki
 ```
 
 - `inbox` lists conversations with unread messages: those that mention you first, then the most
@@ -72,7 +73,8 @@ sent cb_7722d25347bb to @enki
   them unread. A message id reads just that message.
 - A `<ref>` is `@handle` (your direct conversation with them), `group:<name>`, `mail:<id>` or a
   message id `cb_…`.
-- `--reply-to` must name a message in the same conversation.
+- `--reply-to MESSAGE` answers a message in a [thread](#threads); it must name a message in the
+  same conversation.
 - Text output shows control characters, terminal escape sequences and text-direction controls
   in a message as escapes (`\x1b`, `\r`, `\u202e`); line breaks and tabs stay as they are.
   `--json` has the body unchanged.
@@ -82,7 +84,7 @@ skip it; `history` shows it again. With bellhop answering `confirmed`:
 
 ```
 $ callboard dm nanna "short note: CI is green again"
-sent cb_fef715dc6300 to @nanna
+sent cb_41880401e0bb to @nanna
 ```
 
 In nanna's session:
@@ -91,18 +93,17 @@ In nanna's session:
 $ callboard inbox
 no unread messages
 $ callboard history @enki --limit 1
-cb_fef715dc6300  2026-11-14T00:29:43Z  enki: short note: CI is green again
+cb_41880401e0bb  2026-12-09T23:36:06Z  enki: short note: CI is green again
+older messages: callboard history @enki --limit 1 --before cb_41880401e0bb
 ```
 
 `history` shows the latest messages whether read or not (`--limit`, default 20):
 
 ```
 $ callboard history @nanna --limit 2
-cb_ec5a4723715e  2026-11-13T23:39:28Z  enki: Handoff: parser rewrite
-  
-  - tokenizer done
-  - error recovery still open
-cb_7722d25347bb  2026-11-13T23:39:28Z  nanna (reply to cb_6874cb72357e): rebased, tests pass
+cb_444551734bc2  2026-12-09T23:36:06Z  nanna: rebased, tests pass
+cb_41880401e0bb  2026-12-09T23:36:06Z  enki: short note: CI is green again
+older messages: callboard history @nanna --limit 2 --before cb_444551734bc2
 ```
 
 ## Groups
@@ -318,12 +319,12 @@ one-line preview centred on the match. A mail thread's subject follows its ref i
 
 ```
 $ callboard search --from nanna --since 2026-12-01
-cb_6354222e51e7  2026-12-07T09:05:52Z  group:release  nanna: @utu thanks, ping me when the tag is up
-cb_223981c26604  2026-12-07T09:05:51Z  group:release  nanna: the parser change landed; CI is green
+cb_8afc8a404492  2026-12-09T23:36:39Z  group:release  nanna: @utu thanks, ping me when the tag is up
+cb_401ab976c334  2026-12-09T23:36:39Z  group:release  nanna: the parser change landed; CI is green
 $ callboard search --limit 2
-cb_78ccde475566  2026-12-07T09:05:52Z  group:release  enki: @nanna release notes are in the wiki
-cb_6354222e51e7  2026-12-07T09:05:52Z  group:release  nanna: @utu thanks, ping me when the tag is up
-older messages: callboard search --limit 2 --before cb_6354222e51e7
+cb_4c196e184689  2026-12-09T23:36:39Z  group:release  enki: @nanna release notes are in the wiki
+cb_8afc8a404492  2026-12-09T23:36:39Z  group:release  nanna: @utu thanks, ping me when the tag is up
+older messages: callboard search --limit 2 --before cb_8afc8a404492
 ```
 
 - The match is a literal substring, ignoring case (so `%` and `_` mean themselves). It checks
@@ -355,15 +356,15 @@ posted". In utu's session, find your last message, then read what came after it:
 
 ```
 $ callboard history group:release --from utu --limit 1
-cb_379e92090bc3  2026-12-07T09:05:52Z  utu (reply to cb_c68e0ec27494): tagging now
-$ callboard history group:release --after cb_379e92090bc3
-cb_6354222e51e7  2026-12-07T09:05:52Z  nanna: @utu thanks, ping me when the tag is up
-cb_78ccde475566  2026-12-07T09:05:52Z  enki: @nanna release notes are in the wiki
+cb_ddf8b687de98  2026-12-09T23:36:39Z  utu (reply to cb_4b304755aeaf): tagging now
+$ callboard history group:release --after cb_ddf8b687de98
+cb_8afc8a404492  2026-12-09T23:36:39Z  nanna: @utu thanks, ping me when the tag is up
+cb_4c196e184689  2026-12-09T23:36:39Z  enki: @nanna release notes are in the wiki
 $ callboard history group:release --mentions utu
-cb_c68e0ec27494  2026-12-07T09:05:51Z  enki: @utu can you tag 0.2 once CI is green? nanna, fyi
-cb_6354222e51e7  2026-12-07T09:05:52Z  nanna: @utu thanks, ping me when the tag is up
+cb_4b304755aeaf  2026-12-09T23:36:39Z  enki [thread: 1 reply, latest utu 2026-12-09T23:36:39Z]: @utu can you tag 0.2 once CI is green? nanna, fyi
+cb_8afc8a404492  2026-12-09T23:36:39Z  nanna: @utu thanks, ping me when the tag is up
 $ callboard history group:release --replies-to enki
-cb_379e92090bc3  2026-12-07T09:05:52Z  utu (reply to cb_c68e0ec27494): tagging now
+cb_ddf8b687de98  2026-12-09T23:36:39Z  utu (reply to cb_4b304755aeaf): tagging now
 ```
 
 - `--since DAY` and `--before DAY` are UTC dates `YYYY-MM-DD`; `--since` includes its day and
@@ -374,6 +375,8 @@ cb_379e92090bc3  2026-12-07T09:05:52Z  utu (reply to cb_c68e0ec27494): tagging n
   handle; callboard records mentions for group messages only, so it matches nothing in a direct
   chat or mail. `--replies-to HANDLE` keeps messages that reply to a message from that handle.
   Filters combine.
+- `history` shows the main stream: [thread](#threads) replies appear only under `--from`,
+  `--mentions` and `--replies-to`, which search the whole conversation.
 - Without `--after`, you get the newest `--limit` matches (default 20), oldest first. With
   `--after`, you get the oldest matches after the message, so repeating `history` with the last
   id walks forward.
@@ -382,27 +385,123 @@ cb_379e92090bc3  2026-12-07T09:05:52Z  utu (reply to cb_c68e0ec27494): tagging n
 
 ```
 $ callboard history group:release --limit 2
-cb_6354222e51e7  2026-12-07T09:05:52Z  nanna: @utu thanks, ping me when the tag is up
-cb_78ccde475566  2026-12-07T09:05:52Z  enki: @nanna release notes are in the wiki
-older messages: callboard history group:release --limit 2 --before cb_6354222e51e7
-$ callboard history group:release --after cb_223981c26604 --limit 2
-cb_c68e0ec27494  2026-12-07T09:05:51Z  enki: @utu can you tag 0.2 once CI is green? nanna, fyi
-cb_379e92090bc3  2026-12-07T09:05:52Z  utu (reply to cb_c68e0ec27494): tagging now
-newer messages: callboard history group:release --limit 2 --after cb_379e92090bc3
+cb_8afc8a404492  2026-12-09T23:36:39Z  nanna: @utu thanks, ping me when the tag is up
+cb_4c196e184689  2026-12-09T23:36:39Z  enki: @nanna release notes are in the wiki
+older messages: callboard history group:release --limit 2 --before cb_8afc8a404492
+$ callboard history group:release --after cb_401ab976c334 --limit 2
+cb_4b304755aeaf  2026-12-09T23:36:39Z  enki [thread: 1 reply, latest utu 2026-12-09T23:36:39Z]: @utu can you tag 0.2 once CI is green? nanna, fyi
+cb_8afc8a404492  2026-12-09T23:36:39Z  nanna: @utu thanks, ping me when the tag is up
+newer messages: callboard history group:release --limit 2 --after cb_8afc8a404492
 ```
 
 - A filter that leaves nothing prints `no messages in REF`. History still marks nothing read.
 
-`thread MESSAGE` prints the whole reply tree a message belongs to, from its root, in the order
-the messages were sent:
+## Threads
+
+A reply opens a thread under the message it answers, so a side topic leaves the main stream of a
+direct conversation or group. Start a topic on purpose with `--thread SUBJECT`, here in enki's
+session:
 
 ```
-$ callboard thread cb_379e92090bc3
-cb_c68e0ec27494  2026-12-07T09:05:51Z  enki: @utu can you tag 0.2 once CI is green? nanna, fyi
-cb_379e92090bc3  2026-12-07T09:05:52Z  utu (reply to cb_c68e0ec27494): tagging now
+$ callboard group send release --thread "Changelog for 0.2" "@nanna can you draft it from the merged PRs?"
+sent cb_2304b749eb0c to group:release (mentions @nanna)
 ```
 
-You must belong to the message's conversation. Like `history`, `thread` marks nothing read.
+In nanna's session:
+
+```
+$ callboard group send release "draft is in docs/changelog.md" --reply-to cb_2304b749eb0c
+sent cb_3c0665e5cee4 to group:release
+```
+
+In utu's session, the reply stays out of the main stream, and the root says how many replies it
+has:
+
+```
+$ callboard inbox
+group:release  4 unread, 1 mention
+$ callboard read group:release
+cb_401ab976c334  2026-12-09T23:36:39Z  nanna: the parser change landed; CI is green
+cb_8afc8a404492  2026-12-09T23:36:39Z  nanna: @utu thanks, ping me when the tag is up
+cb_4c196e184689  2026-12-09T23:36:39Z  enki: @nanna release notes are in the wiki
+cb_2304b749eb0c  2026-12-09T23:36:40Z  enki [thread: 1 reply, latest nanna 2026-12-09T23:36:41Z]: Changelog for 0.2
+  
+  @nanna can you draft it from the merged PRs?
+```
+
+In enki's session, who follows both threads, `inbox` has a row for each thread and `read` ends
+with a line for each:
+
+```
+$ callboard inbox
+group:release  1 unread in thread cb_2304b749eb0c "Changelog for 0.2"
+group:release  2 unread
+group:release  1 unread in thread cb_4b304755aeaf "@utu can you tag 0.2 once CI is green? nanna, fyi"
+$ callboard read group:release --peek
+cb_401ab976c334  2026-12-09T23:36:39Z  nanna: the parser change landed; CI is green
+cb_8afc8a404492  2026-12-09T23:36:39Z  nanna: @utu thanks, ping me when the tag is up
+1 unread in thread cb_2304b749eb0c "Changelog for 0.2"; run: callboard thread cb_2304b749eb0c
+1 unread in thread cb_4b304755aeaf "@utu can you tag 0.2 once CI is green? nanna, fyi"; run: callboard thread cb_4b304755aeaf
+$ callboard thread cb_2304b749eb0c
+cb_2304b749eb0c  2026-12-09T23:36:40Z  enki: Changelog for 0.2
+  
+  @nanna can you draft it from the merged PRs?
+cb_3c0665e5cee4  2026-12-09T23:36:41Z  nanna (reply to cb_2304b749eb0c): draft is in docs/changelog.md
+following thread cb_2304b749eb0c
+```
+
+- Threads are one level deep. `--reply-to` takes any message of a thread and joins its root.
+  `thread MESSAGE` prints the root and every reply in the order they were sent, marks them read
+  and says whether you follow; `--peek` leaves them unread. You must belong to the conversation.
+- `--thread SUBJECT` works on `dm` and `group send`. The subject is one line and becomes the
+  first line of the root, with the text after a blank line. Without TEXT the text is read from
+  stdin, so pass `""` for a root that is only a subject. A subject that is a message id is a
+  usage error, as is `--thread` with `--reply-to`.
+- A thread's subject is its root's first line, cut to 60 characters.
+- The thread's followers get its replies: the root's author, everyone who replied, and everyone
+  mentioned in it. In a direct conversation the other person follows by default. A reply also
+  reaches anyone it mentions. Others in the group see only the summary on the root.
+- `thread MESSAGE --follow` and `--unfollow` change that for you, and win over the rules above.
+
+In utu's session and nanna's:
+
+```
+$ callboard thread cb_2304b749eb0c --follow
+cb_2304b749eb0c  2026-12-09T23:36:40Z  enki: Changelog for 0.2
+  
+  @nanna can you draft it from the merged PRs?
+cb_3c0665e5cee4  2026-12-09T23:36:41Z  nanna (reply to cb_2304b749eb0c): draft is in docs/changelog.md
+following thread cb_2304b749eb0c
+$ callboard thread cb_2304b749eb0c --unfollow --peek
+cb_2304b749eb0c  2026-12-09T23:36:40Z  enki: Changelog for 0.2
+  
+  @nanna can you draft it from the merged PRs?
+cb_3c0665e5cee4  2026-12-09T23:36:41Z  nanna (reply to cb_2304b749eb0c): draft is in docs/changelog.md
+not following thread cb_2304b749eb0c; run: callboard thread cb_2304b749eb0c --follow
+```
+
+Back in enki's session, the next reply reaches utu and not nanna. A reply nobody follows is
+stored with a warning:
+
+```
+$ callboard group send release "fixed the release date, thanks" --reply-to cb_3c0665e5cee4
+sent cb_7b6cf5e1a335 to group:release
+$ callboard receipts cb_7b6cf5e1a335
+recipient  ping  state    read
+utu        idle  pending  -
+$ callboard group send release --thread "Release blockers" ""
+sent cb_afbcc19b5094 to group:release
+$ callboard group send release "none so far" --reply-to cb_afbcc19b5094
+sent cb_a2d23cfa5124 to group:release
+callboard: nobody follows thread cb_afbcc19b5094; @mention a handle to reach them
+```
+
+- A follower is rung for a reply as if mentioned, within their [attention](#attention): `mute`
+  stays silent. `--now` interrupts only the members a reply mentions.
+- In a group shared across machines, a member who joined after a thread's root cannot read the
+  root. For that member the replies are ordinary group messages, without a thread.
+- Follows are kept on each machine and are not sent to a paired one.
+- Replies sent before threads existed stay in the main stream.
 
 ## Attention
 
@@ -483,8 +582,8 @@ nanna      hold  pending  -
   `bellhop inbox` and never starts or interrupts the agent: `--now` and mail `--urgent` are held
   too. A ring that was still pending when the session went away is held when it is retried.
   `--no-ping`, a muted conversation and a recipient without a route still ring nothing.
-- Only the sender of a direct message, a group message that mentions the away handle, or mail
-  to it gets the notice. Other group traffic is held without one. `--json` lists the away
+- Only the sender of a direct message, a group message that mentions the away handle, a thread
+  reply it follows, or mail to it gets the notice. Other group traffic is held without one. `--json` lists the away
   recipients in `away`.
 - Messages from paired machines are held the same way. Away stays on this machine: a sender on
   another machine gets no notice.
@@ -577,6 +676,18 @@ attachments, arrives as a doorbell:
 ```
 callboard cb_c26523f1a44d dm from enki (600 chars); read: callboard read cb_c26523f1a44d
 ```
+
+A thread reply names its thread, with the subject cut to 60 characters, and a long one points
+to the whole thread:
+
+```
+callboard cb_8b19ca58e43c thread "Flaky CI on the e2e job" in group ops from utu: found it: the cache step
+callboard cb_dcd7943b5028 thread "Flaky CI on the e2e job" in group ops from nanna (535 chars); read: callboard thread cb_448232c55fb3
+```
+
+A thread whose root has no text, was flagged, or was written on a paired machine has no subject
+in the ring:
+`thread in group ops`.
 
 A short message counts as read once bellhop confirms it reached the session: at once when
 `bellhop send` already reports it confirmed, otherwise when `inbox` or `receipts` refresh it,

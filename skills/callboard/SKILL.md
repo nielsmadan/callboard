@@ -32,6 +32,7 @@ callboard as `env -u CALLBOARD_AS callboard …` and tell your user.
 | Them to see it when their current turn ends | `callboard dm <handle> "text"` |
 | To interrupt what they are doing (rarely) | `callboard dm <handle> "text" --now` |
 | One member of a group to see it | `callboard group send <name> "@handle text"` |
+| A side topic kept out of the main stream | `callboard group send <name> --thread "Subject" "text"` |
 | Something that can wait, is long, or needs a subject | `callboard mail send --to a,b --subject S "text"` |
 | Mail that cannot wait | the same with `--urgent` |
 
@@ -102,16 +103,15 @@ message that reached you in full is already marked read once bellhop confirms it
 `callboard receipts <id>` shows who has read yours. A ref is `@handle`, `group:<name>`,
 `mail:<id>` or a message id `cb_…`.
 
+A ping with `thread "…"` is a thread reply: answer with `--reply-to <its id>`. `inbox` and `read`
+list threads apart from the main stream; `callboard thread <id>` prints one and marks it read, and
+`--unfollow` (or `--follow`) sets whether its replies reach you. `--thread` works on `dm` too.
+
 On paired machines, DM qualified handles such as `studio/alex` and use the home-qualified
 group name `group:studio/release`. Remote notices carry a local ID and callboard queues
 delivery. Use `callboard receipts <id>` to check. Mail and attachments stay local.
 
 ## Finding things
-
-```
-$ callboard search "ci is" --in group:release --from nanna
-cb_c1584c268d27  2026-12-05T00:28:18Z  group:release  nanna: the parser change landed; CI is green
-```
 
 `group list` shows the open groups you can `group join` and your own. `callboard conversations`
 lists your chats and mail threads, and `search` finds text in them (newest first; the filters
@@ -120,9 +120,9 @@ under Catching up, `--in`, `--has-attachment`, `--limit`; a query starting with 
 unless you pass `--include-archived` or `--in`.
 
 `history` and `search` take `--since DAY`, `--before DAY|id`, `--after id`, `--from`, `--mentions`
-and `--replies-to`; a last line names the next page. `callboard thread <id>` prints a reply tree.
-`callboard attention <ref> mute` (or `mentions`, `all`) sets what rings you in a conversation;
-`--now` still rings, and `inbox` still shows what you missed.
+and `--replies-to`; a last line names the next page. `search` finds thread replies; `history` only
+with the last three. `callboard attention <ref> mute` (or `mentions`, `all`) sets what rings you
+in a conversation; `--now` still rings, and `inbox` still shows what you missed.
 
 ## Attachments
 

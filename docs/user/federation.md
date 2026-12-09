@@ -224,7 +224,10 @@ authorization for this command. Check with `loginctl show-user "$(id -un)" -p Li
   directory refreshes and outbox batches retry independently with delays of up to 60 seconds.
   A stopped worker leaves pending work in SQLite and its replacement resumes it.
 - A remote ping names the sender and a local message ID. Read the message with
-  callboard. It uses your local Bellhop route. The receiving peer settings
+  callboard. A thread reply's ping says `remote thread in group …` and points to
+  `callboard thread ROOT`, never with the subject. Who follows a thread is kept on
+  each machine: an `--unfollow` stops your own machine's ping, while the group's home
+  still keeps your copy unread. It uses your local Bellhop route. The receiving peer settings
   `allow_wake` and `allow_interrupt` independently permit starting an offline agent
   or interrupting a running one. Both default to false. The worker checks both settings
   and the peer's authorization before each submission to Bellhop.

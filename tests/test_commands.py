@@ -367,8 +367,8 @@ def test_a_v3_store_keeps_its_local_dm_history_after_migration(cb: Callboard) ->
     reply = cb("--as", "lee", "dm", "alex", "reply", "--reply-to", old_id, "--json")
     assert reply.code == 0
     assert reply.json()["message"]["conversation"] == dm
-    history = cb("--as", "alex", "history", "@lee", "--json").json()["messages"]
-    assert [(item["sender"], item["body"], item["parent_id"]) for item in history] == [
+    thread = cb("--as", "alex", "thread", old_id, "--json").json()["messages"]
+    assert [(item["sender"], item["body"], item["parent_id"]) for item in thread] == [
         ("alex", "original", None),
         ("lee", "reply", old_id),
     ]
@@ -1015,22 +1015,19 @@ def test_members_keep_using_an_archived_conversation(cb: Callboard, ringing: Fak
     archive_scenario(cb)
     assert cb("--as", "operator", "archive", "group:ops").code == 0
     inbox = cb("--as", "nanna", "inbox", "--json").json()["conversations"]
-    assert [(item["id"], item["unread"]) for item in inbox] == [
-        ("group:ops", 2),
-        ("mail:000000000005", 1),
-        ("dm:enki:nanna", 1),
+    assert [(item["id"], item.get("thread"), item["unread"]) for item in inbox] == [
+        ("group:ops", None, 1),
+        ("mail:000000000005", None, 1),
+        ("group:ops", {"root": "cb_000000000002", "subject": "@nanna please review"}, 1),
+        ("dm:enki:nanna", None, 1),
     ]
     sent = cb("--as", "nanna", "group", "send", "ops", "@enki still here", "--json")
     assert (sent.code, sent.json()["message"]["conversation"]) == (0, "group:ops")
     received = cb("--as", "enki", "read", "group:ops", "--json")
-    assert [item["body"] for item in received.json()["messages"]] == [
-        "on it",
-        "@enki still here",
-    ]
+    assert [item["body"] for item in received.json()["messages"]] == ["@enki still here"]
     history = cb("--as", "niels", "history", "cb_000000000002", "--json")
     assert [item["id"] for item in history.json()["messages"]] == [
         "cb_000000000002",
-        "cb_000000000003",
         sent.json()["message"]["id"],
     ]
     assert ringing.calls()[-1][:2] == ["send", "enki"]

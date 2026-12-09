@@ -31,6 +31,7 @@ from callboard.federation_store import (
     settle_work,
 )
 from callboard.federation_wire import Direct, Origin, ReadAck, accepted, fingerprint
+from callboard.group_store import reaches_thread
 from callboard.group_wire import (
     GROUP_EVENT,
     GROUP_MEMBERSHIP,
@@ -44,6 +45,7 @@ from callboard.models import AuditOutcome, Message, Notification, Participant, R
 from callboard.receipts import attended
 from callboard.refs import dm_id
 from callboard.store import add_peer_participant, durable_write, participant, pin_machine
+from callboard.threads import thread_audience, thread_root
 from callboard.transport import ExchangeError, Request
 
 MAX_WORK_PER_PEER = 16
@@ -153,18 +155,30 @@ def receive_direct(
             directly_attested=True,
         )
         ensure_dm(conn, sender, target.handle, direct.created_at)
+        root = thread_root(conn, parent)
         stored = Message(
-            message_id, conversation_id, sender, direct.body, parent, direct.created_at
+            message_id,
+            conversation_id,
+            sender,
+            direct.body,
+            parent,
+            direct.created_at,
+            thread_id=root,
+        )
+        tagged = mentioned(direct.body, [target.handle], sender)
+        audience = thread_audience(
+            conn, root, [target.handle], tagged=tagged, follow_by_default=True
         )
         wanted = attended(
             "dm",
             attention_of(conn, conversation_id, [target.handle])[target.handle],
             requested=direct.ping,
-            mentioned=target.handle in mentioned(direct.body, [target.handle], sender),
+            mentioned=bool(tagged) or target.handle in audience.followers,
             silenced=direct.ping == "none",
         )
         ping = wanted if target.kind == "agent" else "none"
-        insert_delivery(conn, stored, (), {target.handle: ping}, flag, inline_allowed=False)
+        pings = dict.fromkeys(audience.receivers, ping)
+        insert_delivery(conn, stored, (), pings, flag, inline_allowed=False)
         record_origin(conn, direct.origin, stored.id, digest, relay_peer=peer)
 
 
@@ -247,7 +261,13 @@ def drain_peer(
         if work.parent_state == "queued":
             defer_work(conn, work)
             continue
-        request = without_parent(work.request) if work.parent_state == "failed" else work.request
+        unreachable = (
+            grouped
+            and work.delivery is not None
+            and not reaches_thread(conn, work.delivery.message_id, work.delivery.recipient)
+        )
+        stripped = work.parent_state == "failed" or unreachable
+        request = without_parent(work.request) if stripped else work.request
         ack = (
             group_accepted(request) if request.operation in GROUP_OPERATIONS else accepted(request)
         )

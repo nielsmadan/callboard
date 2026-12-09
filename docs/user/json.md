@@ -124,6 +124,14 @@ A message:
 copy, which `attachment get` also prints. `conversation_id` is `dm:<a>:<b>` (handles sorted), `group:<name>` or `mail:<id>`.
 Flagged messages include `flagged: true`.
 
+A thread reply carries `thread_id`, the id of its thread's root; other messages leave it out, as
+does a reply whose root the caller cannot read ([Threads](chat.md#threads)). In `read` and
+`history`, a root with replies carries a summary:
+
+```json
+"replies": {"count": 1, "latest_at": "2026-12-09T23:36:51Z", "latest_sender": "nanna"}
+```
+
 Remote handles can be qualified as `machine/handle`, and remote groups use
 `group:machine/name`. A shared group message can carry `group_position`, its integer position
 assigned by the home. A remote group post can also carry the home's acknowledgement in
@@ -465,7 +473,14 @@ on; when the agent's last start failed, bellhop answers `launch_failed` and the 
 }, "away": []}
 ```
 
-This describes the message just stored. `conversation` is the conversation id. `receipts` has
+This describes the message just stored. `conversation` is the conversation id. A thread reply
+adds `thread_id` after the other fields:
+
+```json
+{"schema_version": 1, "status": "ok", "warnings": [], "message": {"id": "cb_b1580ab82499", "conversation": "group:ops", "sender": "nanna", "created_at": "2026-12-09T23:36:51Z", "parent_id": "cb_d98884da3b68", "attachments": [], "receipts": [{"recipient": "enki", "ping": "idle", "ping_state": "pending", "bellhop_id": "bh_000000000001", "inline": true, "read_at": null}, {"recipient": "utu", "ping": "idle", "ping_state": "pending", "bellhop_id": "bh_000000000001", "inline": true, "read_at": null}], "thread_id": "cb_d98884da3b68"}, "away": []}
+```
+
+ `receipts` has
 one entry per recipient (never the sender), with the ping each one gets: `idle` for a direct
 message (`now` with `--now`, `none` with `--no-ping`); `idle` or `now` for mentioned group
 members and `none` for the rest; `hold` for mail (`idle` with `--urgent`). A recipient with no
@@ -475,7 +490,9 @@ direct message, the mentioned members of a group message, every mail recipient. 
 adds one notice line for each. The receipts are read back after ringing: `bellhop_id` and
 `ping_state` mirror what `bellhop send` answered, and `inline` is true when the ping carried the
 whole message (idle or now, 500 characters or less, no attachments). An inline ping bellhop
-`confirmed` already has `read_at` set.
+`confirmed` already has `read_at` set. A thread reply has receipts only for the thread's
+followers and the members it mentions, and rings followers as if they were mentioned; when it has
+none, `warnings` holds `nobody follows thread ROOT; @mention a handle to reach them`.
 
 A successful check adds a top-level `screening` object with `action` (`allow` or `flag`), `model`
 (the actual model ID), `score`, `category`, `elapsed_seconds`, and `usage`. Usage is `null` when the
@@ -542,23 +559,34 @@ own warnings the same way, as `refreshing receipts: bellhop status: <warning>`, 
 ], "away": null}
 ```
 
-There is one entry per conversation the caller is a member of and has unread messages in.
+A thread with unread replies gets its own entry, with a `thread` object after the other fields:
+
+```json
+{"ref": "group:ops", "id": "group:ops", "kind": "group", "name": "ops", "subject": null, "project": "bellhop", "unread": 1, "mentions": 1, "sender": "nanna", "thread": {"root": "cb_d98884da3b68", "subject": "Flaky CI"}}
+```
+
+There is one entry per conversation the caller is a member of and has unread main-stream
+messages in, and one per thread with unread replies.
 Conversations with unread mentions come first, then the most recent activity first. `mentions`
 counts unread messages that mention the caller. `sender` is the sender of the newest unread
 message. Entries include `flagged_unread` when at least one unread message is flagged. Mail
 threads appear under a separate `mail:` heading in the text output. A mail thread with a flagged
-subject carries `subject_flagged: true` and `subject: null`. `away` is the caller's away object,
-or `null` when the caller is not away.
+subject carries `subject_flagged: true` and `subject: null`. A thread's `subject` is its root's
+first line, cut to 60 characters; it is `null` for a root with no text, and a flagged root gives
+`subject: null` with `subject_flagged: true`. `away` is the caller's away object, or `null` when
+the caller is not away.
 
 ## `callboard read <ref> --json`
 
 ```json
-{"schema_version": 1, "status": "ok", "warnings": [], "ref": "group:ops", "peek": false,
- "messages": [message, ...]}
+{"schema_version": 1, "status": "ok", "warnings": [], "ref": "group:ops", "threads": [{"root": "cb_d98884da3b68", "subject": "Flaky CI", "unread": 1, "mentions": 1}], "peek": true, "messages": [message, ...]}
 ```
 
-For a conversation ref, `messages` are the caller's unread messages in `seq` order, and they are
-now marked read unless `peek` is true. For a message id, `messages` holds that one message.
+For a conversation ref, `messages` are the caller's unread messages of the main stream in `seq`
+order, and they are now marked read unless `peek` is true. `threads` lists the conversation's
+threads with unread replies (an empty list when there are none), which `read` leaves unread;
+`subject` follows the `inbox` rules.
+For a message id, `messages` holds that one message and there is no `threads`.
 
 ## `callboard history <ref> --json`
 
@@ -570,7 +598,8 @@ When a member opens a flagged mail thread using `read` or `history`, the respons
 original `subject`, `subject_flagged: true`, and a screening warning in `warnings`.
 
 This returns the latest `--limit` messages (default 20) that match the filters, in `seq` order,
-and marks nothing read. A message id selects that message's conversation. `--since`, `--before`,
+and marks nothing read. Thread replies are left out unless `--from`, `--mentions` or
+`--replies-to` is given. A message id selects that message's conversation. `--since`, `--before`,
 `--after`, `--from`, `--mentions` and `--replies-to` narrow the messages ([Chat](chat.md#catching-up)).
 With `--after`, `messages` holds the oldest matches after that message. `more` is true when
 further matches exist beyond `messages`: older ones, or newer ones with `--after`.
@@ -578,12 +607,13 @@ further matches exist beyond `messages`: older ones, or newer ones with `--after
 ## `callboard thread <message-id> --json`
 
 ```json
-{"schema_version": 1, "status": "ok", "warnings": [], "ref": "group:release", "root": "cb_c68e0ec27494",
- "messages": [message, ...]}
+{"schema_version": 1, "status": "ok", "warnings": [], "ref": "group:ops", "root": "cb_d98884da3b68", "following": true, "peek": true, "messages": [message, ...]}
 ```
 
-`ref` is the thread's conversation, `root` the id of the message at the top of the reply tree, and
-`messages` the root and all its replies in `seq` order.
+`ref` is the thread's conversation, `root` the id of the message at the top of the thread, and
+`messages` the root and all its replies in `seq` order. They are marked read unless `peek` is
+true (`--peek`). `following` says whether the caller follows the thread, after any `--follow` or
+`--unfollow`; it is left out for a mail thread and for a member who cannot read the root.
 
 ## `callboard group list --json`
 

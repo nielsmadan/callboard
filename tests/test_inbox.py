@@ -36,6 +36,12 @@ def test_reading_empties_the_inbox(cb: Callboard) -> None:
     chat_scenario(cb)
     assert cb("--as", "nanna", "read", "group:ops").code == 0
     assert cb("--as", "nanna", "read", "@enki").code == 0
+    assert cb("--as", "nanna", "inbox") == (
+        0,
+        'group:ops  1 unread in thread cb_000000000002 "@nanna please review"\n',
+        "",
+    )
+    assert cb("--as", "nanna", "thread", "cb_000000000003").code == 0
     assert cb("--as", "nanna", "inbox") == (0, "no unread messages\n", "")
     assert cb("--as", "nanna", "inbox", "--json").json()["conversations"] == []
 
@@ -53,6 +59,7 @@ def test_the_sender_has_nothing_unread_from_themselves(cb: Callboard) -> None:
             "unread": 1,
             "mentions": 0,
             "sender": "niels",
+            "thread": {"root": "cb_000000000002", "subject": "@nanna please review"},
         }
     ]
 

@@ -520,6 +520,10 @@ DROP_CONVERSATION = (
         "DELETE FROM attachments WHERE message_id IN"
         " (SELECT id FROM messages WHERE conversation_id = ?)"
     ),
+    (
+        "DELETE FROM thread_follows WHERE thread_id IN"
+        " (SELECT id FROM messages WHERE conversation_id = ?)"
+    ),
     "DELETE FROM messages WHERE conversation_id = ?",
     "DELETE FROM conversations WHERE id = ?",
 )

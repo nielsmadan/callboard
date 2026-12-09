@@ -843,10 +843,35 @@ def test_reply_waits_for_parent_and_resolves_only_within_its_pair(cb: Callboard)
     _accepted(store, config, _direct())
     _refused(config, store, child | {"recipient": "studio/rita"}, "invalid_parent")
     _accepted(store, config, child)
-    history = cb("--as", "sam", "history", "@laptop/alex", "--json").json()["messages"]
-    first, second = history
+    (root,) = cb("--as", "sam", "history", "@laptop/alex", "--json").json()["messages"]
+    thread = cb("--as", "sam", "thread", root["id"], "--json").json()["messages"]
+    first, second = thread
     assert (first["parent_id"], second["parent_id"]) == (None, first["id"])
+    assert second["thread_id"] == first["id"]
     assert cb("--as", "rita", "history", "@laptop/alex", "--json").code == 3
+
+
+def test_a_federated_direct_reply_skips_a_recipient_who_unfollowed(cb: Callboard) -> None:
+    config = _config("studio", "laptop")
+    store = store_path(os.environ).resolve()
+    seed(("sam", None))
+    _accepted(store, config, _direct())
+    _accepted(store, config, _direct(origin=SECOND_ORIGIN, parent=FIRST_ORIGIN))
+    (root,) = cb("--as", "sam", "history", "@laptop/alex", "--json").json()["messages"]
+    receipts = "SELECT m.body FROM receipts AS r JOIN messages AS m ON m.id = r.message_id"
+    assert rows(receipts + " WHERE r.recipient = 'sam' ORDER BY m.seq") == [
+        ("hello over SSH",),
+        ("hello over SSH",),
+    ]
+    assert cb("--as", "sam", "thread", root["id"], "--unfollow").code == 0
+    third = {"machine": "laptop", "id": "0c3d7f1e2b4a4f6e8d9c0b1a2f3e4d5c"}
+    _accepted(store, config, _direct(origin=third, parent=SECOND_ORIGIN))
+    thread = cb("--as", "sam", "thread", root["id"], "--peek", "--json").json()["messages"]
+    assert [item.get("thread_id") for item in thread] == [None, root["id"], root["id"]]
+    assert rows(receipts + " WHERE r.recipient = 'sam'") == [
+        ("hello over SSH",),
+        ("hello over SSH",),
+    ]
 
 
 def test_failed_receiver_write_never_acknowledges_or_leaves_partial_effects(

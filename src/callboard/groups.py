@@ -52,6 +52,7 @@ from callboard.group_store import (
     placement,
     position_used,
     prior_change,
+    reaches_thread,
     record_change,
     remember_post,
     remember_revocation,
@@ -103,6 +104,12 @@ from callboard.store import (
     durable_write,
     participant,
     pin_machine,
+)
+from callboard.threads import (
+    adopt_parent_thread,
+    detach_from_thread,
+    thread_audience,
+    thread_root,
 )
 from callboard.transport import ExchangeError, FailureKind, encode_request
 
@@ -432,11 +439,9 @@ def send_to_group(
                 ping=ring_level(now=now),
             )
             if group.key.home == config.machine:
-                stored, tagged = _publish(
+                return _publish(
                     conn, group, post, draft, post.fingerprint(group.key, with_parent=True), flag
                 )
-                away = away_of(conn, tagged, draft.created_at)
-                return Delivered(stored, tagged, tuple(away.values()))
             group_peer(config, group.key.home)
             return Delivered(_queue_post(conn, group, post, draft, status.revision, flag))
     except ExchangeError as error:
@@ -495,7 +500,7 @@ def _publish(
     draft: Message,
     digest: str,
     flag: AuditOutcome | None,
-) -> tuple[Message, tuple[str, ...]]:
+) -> Delivered:
     machine = group.key.home
     handles = _post_audience(conn, group)
     order = next_position(conn, group)
@@ -505,7 +510,11 @@ def _publish(
         for handle in qualified_mentions(post.body, qualified, post.sender, post.origin.machine)
     )
     remote_author = post.origin.machine != machine
-    recipients = [handle for handle in handles if handle != draft.sender]
+    root = thread_root(conn, draft.parent_id)
+    members = [handle for handle in handles if handle != draft.sender]
+    local = [handle for handle in members if "/" not in handle]
+    audience = thread_audience(conn, root, local, tagged=tagged, follow_by_default=False)
+    recipients = [handle for handle in members if "/" in handle or handle in audience.receivers]
     levels = attention_of(conn, group.conversation_id, recipients)
     pings = {
         handle: _home_ping(
@@ -515,7 +524,7 @@ def _publish(
                 "group",
                 levels[handle],
                 requested=post.ping if handle in tagged else "idle",
-                mentioned=handle in tagged,
+                mentioned=handle in tagged or handle in audience.followers,
                 silenced=post.ping == "none",
             ),
             remote_author=remote_author,
@@ -524,7 +533,7 @@ def _publish(
     }
     stored = insert_delivery(
         conn,
-        replace(draft, group_position=order),
+        replace(draft, group_position=order, thread_id=root),
         (),
         pings,
         flag,
@@ -541,7 +550,8 @@ def _publish(
     admit_post(conn, stored.id, handles)
     insert_mentions(conn, stored.id, tagged)
     _fan_out(conn, group, post, stored, handles, tagged)
-    return stored, tagged
+    away = away_of(conn, audience.rung(tagged), draft.created_at)
+    return Delivered(stored, tagged, tuple(away.values()))
 
 
 def _can_reference(conn: sqlite3.Connection, message_id: str, recipient: str) -> bool:
@@ -570,8 +580,8 @@ def _fan_out(
     for handle, revision in handles.items():
         remote = split_qualified_name(handle)
         if remote is not None:
-            visible_parent = stored.parent_id is not None and _can_reference(
-                conn, stored.parent_id, handle
+            visible_parent = stored.parent_id is not None and reaches_thread(
+                conn, stored.id, handle
             )
             copy = post if visible_parent else replace(post, parent=None)
             event = GroupEvent(group.key, copy, handle, revision, order, handle in tagged)
@@ -905,13 +915,22 @@ def _receive_event(conn: sqlite3.Connection, event: GroupEvent, receiver: GroupR
             raise _rejected("id_conflict")
         if existing.position is None and position_used(conn, group.key.id, event.position):
             raise _rejected("position_conflict")
-        accept_post(conn, message_id, event.position, parent)
+        _accept_copy(conn, stored, event.position, parent, own=stored.sender == recipient)
         if previous is not None:
             return
     else:
         message_id = _insert_replica(conn, event, group, receiver, parent)
     admit_post(conn, message_id, {recipient: event.admission})
     _replica_receipt(conn, message_id, event, recipient)
+
+
+def _accept_copy(
+    conn: sqlite3.Connection, stored: Message, position: int, parent: str | None, *, own: bool
+) -> None:
+    accept_post(conn, stored.id, position, parent)
+    if parent is None and own:
+        detach_from_thread(conn, stored.id)
+    adopt_parent_thread(conn, stored.id, parent)
 
 
 def _insert_replica(
@@ -959,12 +978,16 @@ def _replica_receipt(
         raise _rejected("unknown_recipient")
     if event.mentioned:
         insert_mentions(conn, stored.id, [recipient])
+    tagged = [recipient] if event.mentioned else []
+    audience = thread_audience(
+        conn, stored.thread_id, [recipient], tagged=tagged, follow_by_default=False
+    )
     level = attention_of(conn, stored.conversation_id, [recipient])[recipient]
     wanted = attended(
         "group",
         level,
         requested=event.post.ping if event.mentioned else "idle",
-        mentioned=event.mentioned,
+        mentioned=event.mentioned or recipient in audience.followers,
         silenced=event.post.ping == "none",
     )
     ping = wanted if target.kind == "agent" else "none"
@@ -973,6 +996,8 @@ def _replica_receipt(
             "UPDATE message_origins SET relay_peer = ? WHERE message_id = ?",
             (event.group.home, message_id),
         )
+    if recipient not in audience.receivers:
+        return
     held = hold_away({recipient: ping}, away_of(conn, [recipient], stored.created_at))
     insert_receipts(conn, stored, held, attached=False, inline_allowed=False)
     if stored.flagged:

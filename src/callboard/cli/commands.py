@@ -19,6 +19,7 @@ from callboard.cli.rendering import (
     away_json,
     away_reminder,
     away_status,
+    conversation_count,
     unread_summary,
 )
 from callboard.conversations import canonical_id, clean_text, set_archived
@@ -305,7 +306,7 @@ def back(args: argparse.Namespace, runtime: Runtime) -> int:
             "handle": caller.handle,
             "was_away": ended is not None,
             "unread": sum(entry.unread for entry in entries),
-            "unread_conversations": len(entries),
+            "unread_conversations": conversation_count(entries),
         },
         warnings,
     )

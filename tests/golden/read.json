@@ -3,6 +3,14 @@
   "status": "ok",
   "warnings": [],
   "ref": "group:ops",
+  "threads": [
+    {
+      "root": "cb_000000000002",
+      "subject": "@nanna please review",
+      "unread": 1,
+      "mentions": 0
+    }
+  ],
   "peek": false,
   "messages": [
     {
@@ -12,16 +20,12 @@
       "body": "@nanna please review",
       "parent_id": null,
       "created_at": "2026-11-14T09:00:00Z",
-      "attachments": []
-    },
-    {
-      "id": "cb_000000000003",
-      "conversation_id": "group:ops",
-      "sender": "niels",
-      "body": "on it",
-      "parent_id": "cb_000000000002",
-      "created_at": "2026-11-14T09:00:00Z",
-      "attachments": []
+      "attachments": [],
+      "replies": {
+        "count": 1,
+        "latest_at": "2026-11-14T09:00:00Z",
+        "latest_sender": "niels"
+      }
     }
   ]
 }

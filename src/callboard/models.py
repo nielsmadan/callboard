@@ -177,6 +177,29 @@ class Message:
     flagged: bool = False
     group_position: int | None = None
     submission: Delivery | None = None
+    thread_id: str | None = None
+
+
+@dataclass(frozen=True)
+class ThreadRef:
+    root: str
+    subject: str | None
+    subject_flagged: bool = False
+
+
+@dataclass(frozen=True)
+class ThreadSummary:
+    count: int
+    latest_at: str
+    latest_sender: str
+
+
+@dataclass(frozen=True)
+class ThreadView:
+    conversation: Conversation
+    root: str
+    messages: Sequence[Message]
+    following: bool | None
 
 
 @dataclass(frozen=True)
@@ -231,6 +254,7 @@ class InboxEntry:
     mentions: int
     sender: str
     flagged_unread: int = 0
+    thread: ThreadRef | None = None
 
 
 @dataclass(frozen=True)
