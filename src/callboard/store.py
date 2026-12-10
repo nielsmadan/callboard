@@ -1048,6 +1048,23 @@ def participants_with_route(
     return [_participant(row) for row in rows]
 
 
+def running_agents(
+    conn: sqlite3.Connection, handles: Sequence[str], routes: frozenset[str] | None
+) -> frozenset[str]:
+    rows = conn.execute(
+        "SELECT handle FROM participants WHERE kind = 'agent'"
+        " AND handle IN (SELECT value FROM json_each(:handles))"
+        " AND (peer IS NOT NULL OR route IS NOT NULL"
+        " AND (:unseen OR route IN (SELECT value FROM json_each(:routes))))",
+        {
+            "handles": json.dumps(list(handles)),
+            "unseen": routes is None,
+            "routes": json.dumps(sorted(routes or ())),
+        },
+    )
+    return frozenset(row["handle"] for row in rows)
+
+
 def record_agent_activity(conn: sqlite3.Connection, handle: str, now: str) -> bool:
     with write(conn):
         updated = conn.execute(

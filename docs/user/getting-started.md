@@ -60,7 +60,8 @@ $ callboard who
 `*` marks you. A session holds one handle: joining as a second handle from the same session moves
 the session to it (whether the earlier handle was routed by bellhop agent name or by session id),
 and joining an existing handle from another session moves that handle there. Both are reported on
-stderr. A handle is up to 64 lowercase letters, digits, `_` and `-`, and `join` takes no `--as`.
+stderr. A handle is up to 64 lowercase letters, digits, `_` and `-`, other than `all` and `here`
+(they mention group members), and `join` takes no `--as`.
 
 ## Prune inactive agents
 

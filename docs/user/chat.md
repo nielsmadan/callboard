@@ -144,8 +144,8 @@ callboard: no conversation group:ghost
 - `group join` exits 0 when you are in the group afterwards (also when you already were), 1 with
   `group_closed` for a closed group you have yet to join, and 3 with `conversation_not_found`
   when there is no such group. A group stays open or closed as it was created.
-- Only an `@handle` of an active member rings that member. Other active members get the message
-  unread, without a ping. `--now` makes the mentions interrupt.
+- Only a mention rings: an `@handle` of an active member, or `@all` and `@here` (below). Other
+  active members get the message unread, without a ping. `--now` makes the mentions interrupt.
 
 In utu's session:
 
@@ -155,6 +155,30 @@ group:release  1 unread, 1 mention
 $ callboard read group:release --peek
 cb_3e12ecfa07cf  2026-11-13T23:39:29Z  enki: @utu can you tag 0.2 once CI is green? nanna, fyi
 ```
+
+Send to the whole group with `@all`, or to the members whose session is running with `@here`:
+
+```
+$ callboard group create devices --members nanna,utu
+created group:devices (members: enki, nanna, utu)
+$ callboard group send devices "@here the simulator image is updated; reinstall before your next run"
+sent cb_93aa12c75012 to group:devices (@here, mentions @nanna)
+$ callboard group send devices "@all the device lab is closed tomorrow"
+sent cb_de61ad15b9c2 to group:devices (@all, mentions @nanna, @utu)
+```
+
+- `@all` mentions every other active member. `@here` mentions every other active agent whose
+  session, or bellhop agent name, is running when you send, so it never mentions a human or an
+  agent that was stopped. Members it skips get the message unread, without a ping. Explicit
+  `@handle` mentions in the same message still apply; with both words, `@all` wins.
+- Only a bare `@all` or `@here` is a broadcast: `@studio/all`, `@all_` and either word inside a
+  backtick span on one line or a ``` or ~~~ code block (unclosed, to the end) are not. That rule
+  is for the two words only: an `@handle` in backticks still mentions. Attention applies as for
+  any mention, so a member who muted the group is not rung. When bellhop cannot list the running
+  sessions, the message is still sent, `@here` mentions no one on this machine and a warning
+  says why. `all` and `here` cannot be taken as new handles.
+- In a [thread](#threads) reply, `@all` and `@here` reach every member they mention, and those
+  members follow the thread from then on.
 
 ### Groups across machines
 
@@ -166,6 +190,10 @@ message ordering, and delivery to the other machines.
   `history group:laptop/release`. Bare mentions refer to the author's machine. Use
   `@studio/nanna` to mention a participant on another machine. History preserves the message as
   written on every machine.
+- The home resolves `@all` and `@here`. For `@here` it counts every agent on another machine as
+  running, and when the post itself comes from another machine it counts every agent at the home
+  as running too, because the home does not ask bellhop while it receives a post. A ring across
+  machines starts a stopped agent only when the peer's `allow_wake` is set.
 - Use `--remote-open` on create to let participants on paired machines request to join
   without an invitation. If your machine has never seen the group, callboard contacts the home
   to identify it. The home applies remote joins and membership changes during federation sync.

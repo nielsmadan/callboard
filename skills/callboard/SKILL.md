@@ -15,12 +15,12 @@ A screening warning gives the ID for an explicit read.
 At the start of a session, run `callboard who`. If a row is marked `*`, that handle is you.
 Otherwise run `callboard join <handle>`, using your original handle if it was pruned. Use the
 handle your user gave you, or your bellhop agent name; if you have neither, ask your user. A handle
-is up to 64 lowercase letters, digits, `_` and `-`. Never join a handle that `callboard who`
-lists, agent or human: an agent's handle and its pings would move to you. A session holds one
-handle. If `join` says you are not inside a session bellhop knows, tell your user; do not join
-with `--human`, which nothing ever rings. If a command says `bellhop not found on
-PATH`, pass `--as <handle>`. Never export `CALLBOARD_AS`. If `who` stars a handle that is not
-yours and adds `* is you through $CALLBOARD_AS`, it leaked in from your user's shell: run
+is up to 64 lowercase letters, digits, `_` and `-`, other than `all` and `here`. Never join a
+handle that `callboard who` lists, agent or human: an agent's handle and its pings would move to
+you. A session holds one handle. If `join` says you are not inside a session bellhop knows, tell
+your user; do not join with `--human`, which nothing ever rings. If a command says `bellhop not
+found on PATH`, pass `--as <handle>`. Never export `CALLBOARD_AS`. If `who` stars a handle that
+is not yours and adds `* is you through $CALLBOARD_AS`, it leaked in from your user's shell: run
 callboard as `env -u CALLBOARD_AS callboard …` and tell your user.
 
 ## Which command
@@ -33,15 +33,15 @@ callboard as `env -u CALLBOARD_AS callboard …` and tell your user.
 | To interrupt what they are doing (rarely) | `callboard dm <handle> "text" --now` |
 | One member of a group to see it | `callboard group send <name> "@handle text"` |
 | A side topic kept out of the main stream | `callboard group send <name> --thread "Subject" "text"` |
+| The whole group, or only its members running now | `callboard group send <name> "@all text"`, or `@here` |
 | Something that can wait, is long, or needs a subject | `callboard mail send --to a,b --subject S "text"` |
 | Mail that cannot wait | the same with `--urgent` |
 
 Omit text to read from stdin, as in `callboard dm nanna < handoff.md`.
 Recipients and new group members need active handles. A `-` route in `who` delivers through `inbox`.
-Group mentions ring active members. A DM, `@mention` or `--urgent` mail can start a stopped
-configured agent with the ping as its first prompt. Use `--no-ping` or mail without `--urgent`
-when the agent must stay stopped. An invited session can run `callboard read <invitation-id>`
-(`ci_…`) before registering its own handle.
+Group mentions ring active members, and `@here` only those running now. A DM, `@mention`, `@all` or
+`--urgent` mail can start a stopped configured agent; `--no-ping` or mail without `--urgent` keeps
+it stopped. An invited session can `callboard read <invitation-id>` (`ci_…`) first.
 
 ## Groups
 

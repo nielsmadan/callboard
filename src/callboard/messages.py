@@ -17,7 +17,7 @@ from callboard.conversations import (
 )
 from callboard.errors import CallboardError
 from callboard.group_store import CALLER_CAN_READ_POST, GROUP_POST_JOINS, VISIBLE_THREAD
-from callboard.mentions import mentioned
+from callboard.mentions import broadcast, mentioned, with_broadcast
 from callboard.models import (
     MAX_SEQ,
     Attachment,
@@ -43,7 +43,14 @@ from callboard.receipts import (
     ping_for,
     ring_level,
 )
-from callboard.store import away_of, durable_write, insert_audit, participant, write
+from callboard.store import (
+    away_of,
+    durable_write,
+    insert_audit,
+    participant,
+    running_agents,
+    write,
+)
 from callboard.threads import followers, set_follow, thread_audience, thread_root
 
 
@@ -253,6 +260,19 @@ def route_of_handle(conn: sqlite3.Connection, handle: str) -> str | None:
     return found.route if found else None
 
 
+def broadcast_mentions(
+    conn: sqlite3.Connection,
+    body: str,
+    explicit: Sequence[str],
+    members: Sequence[str],
+    sender: str,
+    running: frozenset[str] | None,
+) -> tuple[str, ...]:
+    reach = broadcast(body)
+    here = running_agents(conn, members, running) if reach == "here" else frozenset()
+    return with_broadcast(reach, explicit, members=members, sender=sender, here=here)
+
+
 def send_group(
     conn: sqlite3.Connection,
     draft: Message,
@@ -260,11 +280,19 @@ def send_group(
     *,
     now: bool,
     flag: AuditOutcome | None = None,
+    running: frozenset[str] = frozenset(),
 ) -> Delivered:
     found = require_member(conn, draft.conversation_id, draft.sender)
     check_parent(conn, draft.parent_id, draft.conversation_id, caller=draft.sender)
     handles = active_members(conn, draft.conversation_id)
-    tagged = mentioned(draft.body, handles, draft.sender)
+    tagged = broadcast_mentions(
+        conn,
+        draft.body,
+        mentioned(draft.body, handles, draft.sender),
+        handles,
+        draft.sender,
+        running,
+    )
     root = thread_root(conn, draft.parent_id)
     members = [handle for handle in handles if handle != draft.sender]
     audience = thread_audience(conn, root, members, tagged=tagged, follow_by_default=False)

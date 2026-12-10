@@ -3,7 +3,7 @@ import sqlite3
 import time
 from collections.abc import Sequence
 from contextlib import closing, nullcontext
-from dataclasses import asdict, replace
+from dataclasses import asdict, dataclass, replace
 
 from callboard.bellhop_client import Caller, resumed
 from callboard.cli.context import (
@@ -58,14 +58,16 @@ from callboard.groups import (
     MIXED_ATTACHMENTS,
     MembershipRequest,
     MembershipResult,
+    PostContext,
     change_group,
     group_peer,
     send_to_group,
     start_group,
 )
-from callboard.identity import require_human, validate_handle, validate_target
+from callboard.identity import require_human, running_routes, validate_handle, validate_target
 from callboard.jsonout import ok_payload
 from callboard.mail import MailEnvelope, addressees, reply_mail, require_mail_thread, send_mail
+from callboard.mentions import Broadcast, broadcast
 from callboard.messages import check_parent, send_direct, visible_thread_of
 from callboard.models import (
     SCREENING_WARNING,
@@ -117,20 +119,25 @@ def _sent_json(
     return payload
 
 
+@dataclass(frozen=True)
+class _Shown:
+    viewer: str | None = None
+    earlier: Sequence[str] = ()
+
+
 def _after_commit(
     conn: sqlite3.Connection,
     stored: Message,
     files: Sequence[Attachment],
     bell: Caller,
     runtime: Runtime,
-    *,
-    viewer: str | None = None,
+    view: _Shown = _Shown(),
 ) -> tuple[Message, list[str], list[Receipt]]:
     shown = replace(stored, thread_id=None)
     try:
-        if viewer is not None:
-            shown = replace(stored, thread_id=visible_thread_of(conn, stored.id, viewer))
-        warnings = ring(conn, stored.id, bell, runtime.clock())
+        if view.viewer is not None:
+            shown = replace(stored, thread_id=visible_thread_of(conn, stored.id, view.viewer))
+        warnings = [*view.earlier, *ring(conn, stored.id, bell, runtime.clock())]
         receipts = receipts_of(conn, stored.id)
         runtime.trace(
             "sent",
@@ -260,7 +267,7 @@ def dm(args: argparse.Namespace, runtime: Runtime) -> int:
             admitted.files,
             resumed(bell, paused),
             runtime,
-            viewer=caller.handle,
+            _Shown(viewer=caller.handle),
         )
         delivered = replace(delivered, message=shown)
     if remote is None:
@@ -291,6 +298,25 @@ def _current_name(conn: sqlite3.Connection, name: str, caller: str) -> str:
     return name if "/" in name else visible_group_name(conn, name, caller)
 
 
+def _here_routes(reach: Broadcast | None, bell: Caller) -> tuple[frozenset[str], list[str]]:
+    if reach != "here":
+        return frozenset(), []
+    try:
+        routes, warnings = running_routes(bell)
+    except CallboardError as error:
+        return frozenset(), [
+            f"cannot list running sessions: {error}; @here mentions no one on this machine"
+        ]
+    return routes, [f"@here: {warning}" for warning in warnings]
+
+
+def _mention_note(reach: Broadcast | None, tagged: Sequence[str], *, queued: bool) -> str:
+    handles = ", ".join(f"@{handle}" for handle in tagged)
+    if reach is None or queued:
+        return f" (mentions {handles})" if tagged else ""
+    return f" (@{reach}, mentions {handles or 'no one'})"
+
+
 def _group_send(args: argparse.Namespace, runtime: Runtime) -> int:
     name = validate_target(args.name, "group")
     if args.attach and "/" in name:
@@ -299,8 +325,10 @@ def _group_send(args: argparse.Namespace, runtime: Runtime) -> int:
     config = settings(runtime)
     bell = bellhop(runtime, config)
     with as_caller(args, runtime, bell) as (conn, caller):
-        paused = time.monotonic()
         name = _current_name(conn, name, caller.handle)
+        reach = broadcast(body)
+        running, lookup = _here_routes(None if "/" in name else reach, bell)
+        paused = time.monotonic()
         draft = draft_of(f"group:{name}", caller.handle, body, args.reply_to, runtime)
         with group_attachment_guard(runtime) if args.attach else nullcontext():
             recipients = _group_recipients(conn, draft, attached=bool(args.attach))
@@ -311,7 +339,7 @@ def _group_send(args: argparse.Namespace, runtime: Runtime) -> int:
                 admitted.files,
                 config.federation,
                 now=args.now,
-                flag=admitted.flag,
+                context=PostContext(admitted.flag, running),
             )
         stored, warnings, receipts = _after_commit(
             conn,
@@ -319,13 +347,14 @@ def _group_send(args: argparse.Namespace, runtime: Runtime) -> int:
             admitted.files,
             resumed(bell, paused),
             runtime,
-            viewer=caller.handle,
+            _Shown(viewer=caller.handle, earlier=lookup),
         )
         delivered = replace(delivered, message=stored)
         tagged = delivered.tagged
-    mentions = f" (mentions {', '.join(f'@{handle}' for handle in tagged)})" if tagged else ""
-    verb = "queued" if stored.submission is not None else "sent"
-    if stored.submission is None:
+    queued = stored.submission is not None
+    mentions = _mention_note(reach, tagged, queued=queued)
+    verb = "queued" if queued else "sent"
+    if not queued:
         warnings = [*warnings, *_unheard(stored.thread_id, receipts)]
     line = f"{verb} {stored.id} to {ref_of(stored.conversation_id, caller.handle)}{mentions}"
     return _report(args, delivered, admitted, receipts, warnings, line)

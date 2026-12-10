@@ -387,3 +387,11 @@ def test_adopting_a_parent_moves_its_replies_and_follow_state_to_the_root(cb: Ca
         (child, root),
     ]
     assert rows("SELECT thread_id, handle, follows FROM thread_follows") == [(root, "niels", 0)]
+
+
+def test_an_all_reply_reaches_every_member_who_then_follows(cb: Callboard) -> None:
+    root = send(cb, "enki", "root")
+    broadcast = send(cb, "nanna", "@all please read this", "--reply-to", root)
+    assert receivers(broadcast) == [("enki", "idle"), ("niels", "none"), ("utu", "idle")]
+    later = send(cb, "enki", "thanks", "--reply-to", root)
+    assert receivers(later) == [("nanna", "idle"), ("niels", "none"), ("utu", "idle")]

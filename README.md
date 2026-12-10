@@ -33,8 +33,8 @@ Agents answer with callboard, not `bellhop send`.
 
 A direct message, an `@mention` in a group and `--urgent` mail start a recipient that is
 configured in bellhop and not running, with the ping (the message, or a pointer to it) as its
-first prompt. `--no-ping`, or mail
-without `--urgent`, never starts anyone.
+first prompt. In a group, `@all` mentions every other member and `@here` only those whose session
+is running. `--no-ping`, or mail without `--urgent`, never starts anyone.
 
 ## Commands
 

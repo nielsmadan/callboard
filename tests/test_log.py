@@ -181,6 +181,26 @@ def test_sent_trace_records_warning_count_without_bellhop_warning_text(
     assert marker not in trace_path(os.environ).read_text()
 
 
+def test_sent_trace_counts_an_at_here_lookup_warning(
+    traced: Callboard,
+    ringing: FakeBellhop,
+) -> None:
+    seed(("enki", "enki"), ("nanna", "sess-nanna"))
+    assert traced("--as", "enki", "group", "create", "crew", "--members", "nanna").code == 0
+    ringing.respond(
+        "sessions",
+        {
+            "schema_version": 1,
+            "status": "error",
+            "exit_code": 1,
+            "error": {"code": "internal_error", "message": "boom"},
+        },
+    )
+    assert traced("--as", "enki", "group", "send", "crew", "@here hi").code == 0
+    [event] = traced("log", "--errors", "--json").json()["events"]
+    assert (event["event"], event["warning_count"]) == ("sent", 1)
+
+
 def test_invitation_trace_records_only_the_operation_and_warning_count(
     traced: Callboard, bellhop: FakeBellhop
 ) -> None:

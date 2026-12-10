@@ -35,6 +35,7 @@ from callboard.identity import (
     whoami,
 )
 from callboard.jsonout import ok_payload
+from callboard.mentions import BROADCASTS
 from callboard.models import (
     AWAY_NOTE_LIMIT,
     MAX_AWAY,
@@ -115,6 +116,11 @@ def join(args: argparse.Namespace, runtime: Runtime) -> int:
     route = None if session is None else route_of(session)
     with closing(open_store(store_path(env))) as conn:
         previous = participant(conn, handle, include_pruned=True)
+        if previous is None and handle in BROADCASTS:
+            raise CallboardError(
+                f"handle '{handle}' is reserved for @{handle} mentions; pick another handle",
+                code="usage",
+            )
         checked = _checked(session, previous, runtime)
         outcome = join_participant(conn, handle, kind, route, runtime.clock(), checked)
     current, previous = outcome.current, outcome.previous

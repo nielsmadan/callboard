@@ -158,6 +158,8 @@ def nodes(
             "FAKE_BELLHOP_LOG": str(root / "bell.jsonl"),
             "FAKE_BELLHOP_SEND": "send-confirmed.json",
             "FAKE_BELLHOP_STATUS": "status-confirmed.json",
+            "FAKE_BELLHOP_SESSIONS": str(root / "sessions.json"),
+            "FAKE_BELLHOP_AGENTS": str(root / "agents.json"),
         }
         runtime = Runtime(env, lambda: CLOCK, lambda: f"{next(counter):012x}", lambda: "")
         machine = Machine(name, runtime, capsys)
@@ -1847,6 +1849,145 @@ def test_attention_decides_the_ring_of_federated_group_posts(
             "SELECT r.ping FROM receipts AS r JOIN messages AS m ON m.id = r.message_id"
             " WHERE m.body = 'plain update' AND r.recipient = 'sam'"
         ) == [(ping,)]
+
+
+def _running(machine: Machine, *routes: str) -> None:
+    sessions = [
+        {"session_id": route, "harness": "claude", "agent": None, "reachable": True}
+        for route in routes
+    ]
+    payload = {"schema_version": 1, "status": "ok", "warnings": [], "sessions": sessions}
+    Path(machine.runtime.env["FAKE_BELLHOP_SESSIONS"]).write_text(
+        json.dumps(payload), encoding="utf-8"
+    )
+    agents = {"schema_version": 1, "status": "ok", "warnings": [], "agents": []}
+    Path(machine.runtime.env["FAKE_BELLHOP_AGENTS"]).write_text(
+        json.dumps(agents), encoding="utf-8"
+    )
+
+
+def _bellhop_argv(machine: Machine) -> list[list[str]]:
+    log = Path(machine.runtime.env["FAKE_BELLHOP_LOG"])
+    lines = log.read_text(encoding="utf-8").splitlines() if log.exists() else []
+    return [json.loads(line)["argv"] for line in lines]
+
+
+def _bellhop_commands(machine: Machine) -> list[str]:
+    log = Path(machine.runtime.env["FAKE_BELLHOP_LOG"])
+    lines = log.read_text(encoding="utf-8").splitlines() if log.exists() else []
+    return [json.loads(line)["argv"][0] for line in lines]
+
+
+def _mentioned(machine: Machine, body: str) -> list[tuple[Any, ...]]:
+    return machine.rows(
+        "SELECT n.handle FROM mentions AS n JOIN messages AS m ON m.id = n.message_id"
+        " WHERE m.body = ? ORDER BY n.handle",
+        body,
+    )
+
+
+def test_at_all_in_a_shared_group_mentions_members_on_every_machine(
+    nodes: tuple[Network, Machine, Machine, Machine],
+) -> None:
+    _, home, studio, shed = nodes
+    home.join("lee", "lee-route")
+    _create(home, "lee", "studio/sam", "shed/sam")
+    home.ok("federation", "sync")
+    _send(home, "@all release is out")
+    home.ok("federation", "sync")
+    assert _mentioned(home, "@all release is out") == [("lee",), ("shed/sam",), ("studio/sam",)]
+    for node in (studio, shed):
+        assert node.as_("sam", "inbox")["conversations"][0]["mentions"] == 1
+
+
+def test_at_here_at_the_home_counts_members_on_other_machines_but_never_humans(
+    nodes: tuple[Network, Machine, Machine, Machine],
+) -> None:
+    _, home, studio, _ = nodes
+    home.join("lee", "lee-route")
+    home.join("kim", "kim-route")
+    home.join("nia")
+    studio.join("ann")
+    studio.ok("federation", "sync")
+    home.ok("federation", "sync")
+    _create(home, "lee", "kim", "nia", "studio/sam", "studio/ann")
+    home.ok("federation", "sync")
+    _running(home, "lee-route")
+    body = "@here device lab is free"
+    _send(home, body)
+    assert _mentioned(home, body) == [("lee",), ("studio/sam",)]
+
+
+def test_at_here_at_the_home_keeps_other_machines_when_bellhop_fails(
+    nodes: tuple[Network, Machine, Machine, Machine],
+) -> None:
+    _, home, _, _ = nodes
+    home.join("lee", "lee-route")
+    _create(home, "lee", "studio/sam")
+    home.ok("federation", "sync")
+    failure = {"code": "internal_error", "message": "boom"}
+    Path(home.runtime.env["FAKE_BELLHOP_SESSIONS"]).write_text(
+        json.dumps({"schema_version": 1, "status": "error", "exit_code": 1, "error": failure}),
+        encoding="utf-8",
+    )
+    outcome = home.call("--as", "sam", "group", "send", "ops", "@here anyone?")
+    assert outcome.code == 0
+    assert outcome.json()["warnings"][0] == (
+        "cannot list running sessions: bellhop sessions: boom; @here mentions no one on this machine"
+    )
+    assert _mentioned(home, "@here anyone?") == [("studio/sam",)]
+
+
+def test_at_here_from_another_machine_counts_every_agent_at_the_home(
+    nodes: tuple[Network, Machine, Machine, Machine],
+) -> None:
+    _, home, studio, shed = nodes
+    home.join("old", "kim-route")
+    home.join("lee", "lee-route")
+    home.join("kim", "kim-route")
+    home.join("nia")
+    _create(home, "old", "lee", "kim", "nia", "studio/sam", "shed/sam")
+    home.ok("federation", "sync")
+    _running(studio, "studio-route")
+    body = "@here device lab is free"
+    before = len(_bellhop_commands(home))
+    _send(studio, body, group="laptop/ops")
+    assert "sessions" not in _bellhop_commands(studio)
+    studio.ok("federation", "sync")
+    assert "sessions" not in _bellhop_commands(home)[before:]
+    assert _mentioned(home, body) == [("kim",), ("lee",), ("sam",), ("shed/sam",)]
+    home.ok("federation", "sync")
+    rings = sorted(
+        (argv[1], "--wake" in argv) for argv in _bellhop_argv(home)[before:] if argv[0] == "send"
+    )
+    assert rings == [("kim-route", False), ("laptop-route", False), ("lee-route", False)]
+    assert shed.as_("sam", "inbox")["conversations"][0]["mentions"] == 1
+
+
+def test_a_queued_broadcast_prints_the_plain_queued_line(
+    nodes: tuple[Network, Machine, Machine, Machine],
+) -> None:
+    _, home, studio, _ = nodes
+    _create(home, "studio/sam")
+    home.ok("federation", "sync")
+    code = run(["--as", "sam", "group", "send", "laptop/ops", "@all hi"], studio.runtime)
+    out, _ = studio.capture.readouterr()
+    assert (code, out) == (0, "queued cb_000000000002 to group:laptop/ops\n")
+
+
+def test_at_here_from_a_recreated_local_group_counts_running_sessions(
+    nodes: tuple[Network, Machine, Machine, Machine],
+) -> None:
+    _, home, _, _ = nodes
+    _create(home, "studio/sam")
+    home.as_("sam", "group", "remove", "ops", "studio/sam")
+    home.as_("sam", "group", "remove", "ops", "sam")
+    home.join("lee", "lee-route")
+    home.join("kim", "kim-route")
+    home.as_("sam", "group", "create", "ops", "--members", "lee,kim")
+    _running(home, "lee-route")
+    _send(home, "@here local again")
+    assert _mentioned(home, "@here local again") == [("lee",)]
 
 
 def test_attention_decides_the_ring_of_an_incoming_federated_direct_message(

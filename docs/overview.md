@@ -54,6 +54,10 @@ For builders:
   groups, followers, and the schema v19 upgrade. In the code, `threads` decides a thread's root
   and followers, and `group_store.thread_hidden` is the one rule for a member who cannot read a
   thread's root.
+- [0010 — Group broadcasts](decisions/0010-group-broadcasts.md): `@all` and `@here`, who counts
+  as running, and how a shared group resolves them. In the code, `mentions.broadcast` picks the
+  word, `identity.running_routes` asks bellhop before the write, and `store.running_agents`
+  matches routes.
 - [Loadout snippets](handoff/loadout-snippets.md): installing the skill and allowing the commands
   through loadout; proposed, not applied.
 - [Live smoke](tests/smoke.md): the end-to-end run against real agents, and its record.

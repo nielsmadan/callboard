@@ -132,6 +132,7 @@ IMPORTS_ALLOWED: Mapping[str, frozenset[str]] = {
             "groups",
             "identity",
             "jsonout",
+            "mentions",
             "messages",
             "models",
             "observe",

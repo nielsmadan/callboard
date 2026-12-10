@@ -127,6 +127,27 @@ def test_join_with_an_invalid_handle_is_a_usage_error(
     assert not store_path(os.environ).exists()
 
 
+@pytest.mark.parametrize("handle", ["all", "here"])
+def test_join_refuses_a_broadcast_word_as_a_new_handle(
+    bellhop: FakeBellhop, capsys: pytest.CaptureFixture[str], handle: str
+) -> None:
+    bellhop.replay("whoami", "whoami-no-agent.json")
+    assert _callboard("join", handle) == 2
+    assert capsys.readouterr().err == (
+        f"callboard: handle '{handle}' is reserved for @{handle} mentions; pick another handle\n"
+    )
+    assert _rows() == []
+
+
+def test_a_participant_that_already_holds_a_broadcast_word_can_join_again(
+    bellhop: FakeBellhop, capsys: pytest.CaptureFixture[str]
+) -> None:
+    seed(("all", "old-route"))
+    bellhop.replay("whoami", "whoami-no-agent.json")
+    assert _callboard("join", "all") == 0
+    assert _rows() == [("all", "agent", UNNAMED_SESSION, "2026-11-14T09:00:00Z")]
+
+
 def test_join_outside_a_session_fails_and_stores_nothing(
     bellhop: FakeBellhop, capsys: pytest.CaptureFixture[str]
 ) -> None:

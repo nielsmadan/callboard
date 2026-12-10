@@ -22,7 +22,7 @@ from callboard.conversations import (
     set_description,
 )
 from callboard.errors import CallboardError
-from callboard.mentions import mentioned
+from callboard.mentions import Broadcast, broadcast, mentioned, with_broadcast
 from callboard.messages import read_conversation
 from callboard.models import GroupInfo
 from callboard.paths import store_path
@@ -199,6 +199,216 @@ def test_group_text_comes_from_stdin_and_reply_to_stays_in_the_group(
 )
 def test_mention_parsing(body: str, expected: tuple[str, ...]) -> None:
     assert mentioned(body, {"enki", "nanna", "utu", "re-view-", "re-view"}, "enki") == expected
+
+
+@pytest.mark.parametrize(
+    ("body", "expected"),
+    [
+        ("@all deploy is done", "all"),
+        ("heads up @here.", "here"),
+        ("@here and @all", "all"),
+        ("@all_ and @here-", None),
+        ("quote `@all` or\n```\n@here\n```", None),
+        ("`code` then @here", "here"),
+        ("``@all`` and\n~~~\n@here\n~~~", None),
+        ("````\n```\n@all\n````\nthen @here", "here"),
+        ("```\nprint('```') @all", None),
+        ("unclosed `@all", "all"),
+        ("(@here)", "here"),
+        ("@allison and @herecy", None),
+        ("mail me at x@all or @studio/all", None),
+        ("@all/x and @here@x", None),
+        ("@All", None),
+    ],
+)
+def test_broadcast_parsing(body: str, expected: str | None) -> None:
+    assert broadcast(body) == expected
+
+
+@pytest.mark.parametrize(
+    ("reach", "explicit", "sender", "expected"),
+    [
+        ("here", ["utu"], "enki", ("utu", "nanna")),
+        ("all", [], "nanna", ("enki", "utu")),
+        (None, ["utu"], "enki", ("utu",)),
+    ],
+)
+def test_with_broadcast_adds_the_reached_members_after_explicit_mentions(
+    reach: Broadcast | None, explicit: list[str], sender: str, expected: tuple[str, ...]
+) -> None:
+    members = ["enki", "nanna", "utu"]
+    here = {"enki", "nanna"}
+    assert with_broadcast(reach, explicit, members=members, sender=sender, here=here) == expected
+
+
+BELLHOP_ERROR = {
+    "schema_version": 1,
+    "status": "error",
+    "exit_code": 1,
+    "error": {"code": "internal_error", "message": "boom"},
+}
+
+
+def _running(bellhop: FakeBellhop, *routes: str) -> None:
+    sessions = [
+        {
+            "session_id": route,
+            "harness": "claude",
+            "title": route,
+            "cwd": f"/work/{route}",
+            "agent": None,
+            "reachable": True,
+        }
+        for route in routes
+    ]
+    bellhop.respond(
+        "sessions", {"schema_version": 1, "status": "ok", "warnings": [], "sessions": sessions}
+    )
+    bellhop.respond("agents", {"schema_version": 1, "status": "ok", "warnings": [], "agents": []})
+
+
+def _session_calls(bellhop: FakeBellhop) -> list[list[str]]:
+    return [call for call in bellhop.calls() if call[0] == "sessions"]
+
+
+@pytest.mark.usefixtures("crew")
+def test_at_all_mentions_and_rings_every_other_member(cb: Callboard, ringing: FakeBellhop) -> None:
+    result = cb("--as", "enki", "group", "send", "crew", "@all release is out")
+    assert result == (0, "sent cb_000000000001 to group:crew (@all, mentions @nanna, @utu)\n", "")
+    assert rows("SELECT handle FROM mentions ORDER BY handle") == [("nanna",), ("utu",)]
+    assert _receipts() == [("nanna", "idle", "pending"), ("utu", "idle", "pending")]
+    assert _session_calls(ringing) == []
+
+
+@pytest.mark.usefixtures("crew")
+def test_at_here_rings_only_members_whose_session_is_running(
+    cb: Callboard, ringing: FakeBellhop
+) -> None:
+    _running(ringing, "sess-nanna", "someone-else")
+    result = cb("--as", "enki", "group", "send", "crew", "@here device lab is free")
+    assert result == (0, "sent cb_000000000001 to group:crew (@here, mentions @nanna)\n", "")
+    assert rows("SELECT handle FROM mentions") == [("nanna",)]
+    assert _receipts() == [("nanna", "idle", "pending"), ("utu", "none", None)]
+    assert _session_calls(ringing) == [["sessions", "--json", "--no-probe"]]
+
+
+def test_at_here_skips_a_human_member_who_has_no_route(
+    cb: Callboard, ops: None, ringing: FakeBellhop
+) -> None:
+    _running(ringing, "sess-nanna")
+    assert cb("--as", "enki", "group", "send", "ops", "@here hi").out == (
+        "sent cb_000000000001 to group:ops (@here, mentions @nanna)\n"
+    )
+    assert rows("SELECT handle FROM mentions") == [("nanna",)]
+
+
+@pytest.mark.usefixtures("crew")
+def test_at_here_counts_a_running_agent_by_its_agent_name(
+    cb: Callboard, ringing: FakeBellhop
+) -> None:
+    ringing.replay("sessions", "sessions.json")
+    ringing.replay("agents", "agents.json")
+    assert cb("--as", "nanna", "group", "send", "crew", "@here ping").out == (
+        "sent cb_000000000001 to group:crew (@here, mentions @enki)\n"
+    )
+
+
+def test_at_here_counts_an_agent_alias_bound_to_a_running_session(
+    cb: Callboard, ringing: FakeBellhop
+) -> None:
+    seed(("lex", "scribe"), ("kai", "ghost"))
+    assert cb("--as", "nanna", "group", "create", "desk", "--members", "lex,kai,utu").code == 0
+    ringing.replay("sessions", "sessions.json")
+    live = {"state": "live", "session_id": "2e2042a9-937c-4e03-ba25-74b5ba14a58f"}
+    gone = {"state": "live", "session_id": "0dead000-0000-4000-8000-000000000000"}
+    agents = [
+        {
+            "agent": "scribe",
+            "configured": False,
+            "binding": {**live, "cause": "bind", "detail": None},
+        },
+        {
+            "agent": "ghost",
+            "configured": True,
+            "binding": {**gone, "cause": "bind", "detail": None},
+        },
+    ]
+    ringing.respond(
+        "agents", {"schema_version": 1, "status": "ok", "warnings": [], "agents": agents}
+    )
+    assert cb("--as", "nanna", "group", "send", "desk", "@here ping").out == (
+        "sent cb_000000000001 to group:desk (@here, mentions @lex)\n"
+    )
+
+
+@pytest.mark.usefixtures("crew")
+def test_at_here_warns_when_agent_names_cannot_be_listed(
+    cb: Callboard, ringing: FakeBellhop
+) -> None:
+    _running(ringing, "sess-nanna")
+    ringing.respond("agents", BELLHOP_ERROR)
+    result = cb("--as", "enki", "group", "send", "crew", "@here ping")
+    assert result.out == "sent cb_000000000001 to group:crew (@here, mentions @nanna)\n"
+    assert result.err == "callboard: @here: cannot list bellhop agents: bellhop agents: boom\n"
+
+
+@pytest.mark.usefixtures("crew")
+def test_at_here_passes_on_warnings_from_bellhop_sessions(
+    cb: Callboard, ringing: FakeBellhop
+) -> None:
+    _running(ringing, "sess-nanna")
+    session = {"session_id": "sess-nanna", "harness": "claude", "agent": None, "reachable": True}
+    payload = {"schema_version": 1, "status": "ok", "warnings": ["route checks stopped"]}
+    ringing.respond("sessions", {**payload, "sessions": [session]})
+    result = cb("--as", "enki", "group", "send", "crew", "@here ping")
+    assert result.out == "sent cb_000000000001 to group:crew (@here, mentions @nanna)\n"
+    assert result.err == "callboard: @here: route checks stopped\n"
+
+
+@pytest.mark.usefixtures("crew")
+def test_at_here_keeps_explicit_mentions_of_members_that_are_not_running(
+    cb: Callboard, ringing: FakeBellhop
+) -> None:
+    _running(ringing, "sess-nanna")
+    result = cb("--as", "enki", "group", "send", "crew", "@here and @utu", "--now")
+    assert result.out == "sent cb_000000000001 to group:crew (@here, mentions @utu, @nanna)\n"
+    assert _receipts() == [("nanna", "now", "pending"), ("utu", "now", "pending")]
+
+
+@pytest.mark.usefixtures("crew")
+def test_at_here_with_nobody_running_mentions_no_one(cb: Callboard, ringing: FakeBellhop) -> None:
+    _running(ringing)
+    result = cb("--as", "enki", "group", "send", "crew", "@here anyone?")
+    assert result == (0, "sent cb_000000000001 to group:crew (@here, mentions no one)\n", "")
+    assert _receipts() == [("nanna", "none", None), ("utu", "none", None)]
+
+
+@pytest.mark.usefixtures("crew")
+def test_at_here_still_sends_when_bellhop_cannot_list_sessions(
+    cb: Callboard, ringing: FakeBellhop
+) -> None:
+    ringing.respond("sessions", BELLHOP_ERROR)
+    result = cb("--as", "enki", "group", "send", "crew", "@here anyone?")
+    assert result.code == 0
+    assert result.out == "sent cb_000000000001 to group:crew (@here, mentions no one)\n"
+    assert result.err.startswith("callboard: cannot list running sessions: ")
+    assert result.err.endswith("; @here mentions no one on this machine\n")
+    assert _receipts() == [("nanna", "none", None), ("utu", "none", None)]
+
+
+@pytest.mark.usefixtures("crew")
+def test_broadcasts_respect_a_muted_member(cb: Callboard) -> None:
+    assert cb("--as", "utu", "attention", "group:crew", "mute").code == 0
+    assert cb("--as", "enki", "group", "send", "crew", "@all look").code == 0
+    assert _receipts() == [("nanna", "idle", "pending"), ("utu", "none", None)]
+
+
+def test_at_all_mentions_a_human_member_without_a_ring(cb: Callboard, ops: None) -> None:
+    assert cb("--as", "enki", "group", "send", "ops", "@all hi").out == (
+        "sent cb_000000000001 to group:ops (@all, mentions @nanna, @niels)\n"
+    )
+    assert _receipts() == [("nanna", "idle", "pending"), ("niels", "none", None)]
+    assert cb("--as", "niels", "inbox") == (0, "group:ops  1 unread, 1 mention\n", "")
 
 
 def test_a_group_whose_last_member_leaves_is_gone_and_its_name_is_free(

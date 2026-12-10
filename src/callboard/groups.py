@@ -77,6 +77,7 @@ from callboard.group_wire import (
 )
 from callboard.mentions import qualified_mentions
 from callboard.messages import (
+    broadcast_mentions,
     check_parent,
     insert_delivery,
     insert_mentions,
@@ -223,6 +224,15 @@ def start_group(
             group = GroupInstance(key, alias, wanted.remote_open, retired=False, shared=shared)
             _start_instance(conn, group, now)
     return created, sorted({caller.handle, *targets})
+
+
+@dataclass(frozen=True)
+class PostContext:
+    flag: AuditOutcome | None = None
+    running_routes: frozenset[str] = frozenset()
+
+
+NO_CONTEXT = PostContext()
 
 
 @dataclass(frozen=True)
@@ -409,21 +419,22 @@ def send_to_group(
     federation: Federation | None,
     *,
     now: bool,
-    flag: AuditOutcome | None = None,
+    context: PostContext = NO_CONTEXT,
 ) -> Delivered:
     wire_id = uuid.uuid4().hex
+    flag, running = context.flag, context.running_routes
     try:
         with durable_write(conn):
             group = current_group(conn, draft.conversation_id)
             if group is None:
-                return send_group(conn, draft, files, now=now, flag=flag)
+                return send_group(conn, draft, files, now=now, flag=flag, running=running)
             if group.retired:
                 raise CallboardError(
                     f"no conversation {draft.conversation_id}", code="conversation_not_found"
                 )
             if not group.shared:
                 _outbound_parent(conn, group, draft)
-                result = send_group(conn, draft, files, now=now, flag=flag)
+                result = send_group(conn, draft, files, now=now, flag=flag, running=running)
                 remember_post(conn, draft.id, group.key.id, next_position(conn, group))
                 return result
             if files:
@@ -440,7 +451,7 @@ def send_to_group(
             )
             if group.key.home == config.machine:
                 return _publish(
-                    conn, group, post, draft, post.fingerprint(group.key, with_parent=True), flag
+                    conn, group, post, draft, post.fingerprint(group.key, with_parent=True), context
                 )
             group_peer(config, group.key.home)
             return Delivered(_queue_post(conn, group, post, draft, status.revision, flag))
@@ -499,17 +510,25 @@ def _publish(
     post: GroupPost,
     draft: Message,
     digest: str,
-    flag: AuditOutcome | None,
+    context: PostContext,
 ) -> Delivered:
     machine = group.key.home
     handles = _post_audience(conn, group)
     order = next_position(conn, group)
     qualified = {wire_name(handle, machine) for handle in handles}
-    tagged = tuple(
+    explicit = [
         local_name(handle, machine)
         for handle in qualified_mentions(post.body, qualified, post.sender, post.origin.machine)
-    )
+    ]
     remote_author = post.origin.machine != machine
+    tagged = broadcast_mentions(
+        conn,
+        post.body,
+        explicit,
+        list(handles),
+        draft.sender,
+        None if remote_author else context.running_routes,
+    )
     root = thread_root(conn, draft.parent_id)
     members = [handle for handle in handles if handle != draft.sender]
     local = [handle for handle in members if "/" not in handle]
@@ -536,7 +555,7 @@ def _publish(
         replace(draft, group_position=order, thread_id=root),
         (),
         pings,
-        flag,
+        context.flag,
         inline_allowed=not remote_author,
     )
     remember_post(conn, stored.id, group.key.id, order)
@@ -800,7 +819,7 @@ def _receive_post(
         receiver.local_id, group.conversation_id, post.sender, post.body, parent, post.created_at
     )
     try:
-        _publish(conn, group, post, draft, digest, receiver.flag)
+        _publish(conn, group, post, draft, digest, PostContext(receiver.flag))
     except ExchangeError as error:
         raise _rejected("message_limit") from error
 

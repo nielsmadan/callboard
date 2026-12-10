@@ -96,6 +96,20 @@ def live_sessions(
     return parse_live_sessions(payload), warnings
 
 
+def running_routes(caller: Caller) -> tuple[frozenset[str], list[str]]:
+    sessions, warnings = live_sessions(caller, session_id=None, title=None, cwd=None, probe=False)
+    running = {session.session_id for session in sessions}
+    routes = frozenset(route for session in sessions for route in session_routes(session))
+    if not running:
+        return routes, warnings
+    try:
+        _, bindings = parse_agent_inventory(_bellhop("agents", caller))
+    except CallboardError as error:
+        return routes, [*warnings, f"cannot list bellhop agents: {error}"]
+    aliases = frozenset(name for name, session_id in bindings.items() if session_id in running)
+    return routes | aliases, warnings
+
+
 def route_of(session: BellhopSession) -> str:
     return session.agent or session.session_id
 
