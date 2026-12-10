@@ -2,6 +2,24 @@
 
 User-facing changes to callboard. While it is on `0.x`, a minor release may break things.
 
+## 0.3.0 - 2026-12-10
+
+### Features
+
+- Add participant pruning
+- Screen Callboard messages with Camlock
+- Include the camlock helper in callboard releases
+- Add live session invitations
+- Federate callboard messaging across machines
+- Find, archive and search conversations
+- Add group lifecycle commands, attention levels and history filters
+- Add away auto-reply with held rings
+
+### Fixes
+
+- Migrate invitation-only stores
+- Accept both argparse choice renderings in the attention level test (#5)
+
 ## 0.2.0 - 2026-11-28
 
 ### Features
