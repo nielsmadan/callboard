@@ -6,6 +6,7 @@ import sys
 import pytest
 
 from callboard.cli.dispatch import run
+from callboard.cli.parsing import ATTENTION_LEVELS
 from callboard.models import Runtime
 from helpers import Callboard, FakeBellhop, rows, seed
 
@@ -293,7 +294,10 @@ def test_attention_shows_the_default_for_a_dm_not_yet_started(cb: Callboard) -> 
 
 def test_attention_takes_only_a_known_level(cb: Callboard) -> None:
     result = cb("--as", "enki", "attention", "@nanna", "loud")
-    assert (result.code, result.err) == (
-        2,
-        "callboard: argument LEVEL: invalid choice: 'loud' (choose from all, mentions, mute)\n",
-    )
+    prefix = "callboard: argument LEVEL: invalid choice: 'loud' (choose from "
+    # Some CPython 3.12/3.13 patch releases print argparse choices bare; others quote them.
+    assert result.code == 2
+    assert result.err in {
+        prefix + ", ".join(map(repr, ATTENTION_LEVELS)) + ")\n",
+        prefix + ", ".join(ATTENTION_LEVELS) + ")\n",
+    }
