@@ -167,6 +167,10 @@ provider. Pings for flagged messages carry a warning. `callboard read <message-i
 [Screening setup and thresholds](security.md) · [Audit records](admin.md#reviewing-screening-events)
 
 To configure `[federation]` and its peers, see [Federation setup](federation.md).
+The optional `trusted_install_users` key under `[federation]` defaults to an empty list.
+It names local accounts to trust for ownership of federation executables and their
+directories. For tools installed by a separate account, use a setting such as
+`trusted_install_users = ["deploy"]`.
 Unknown configuration keys produce `invalid_config`.
 
 Next: [chat](chat.md), [mail](mail.md), and the [JSON output](json.md).

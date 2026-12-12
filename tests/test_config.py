@@ -1,4 +1,5 @@
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -178,6 +179,25 @@ def test_config_loads_federation_and_preserves_address_order(tmp_path: Path) -> 
     )
 
 
+def test_config_resolves_trusted_installer_names(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config = tmp_path / "config.toml"
+    config.write_text(
+        '[federation]\nmachine = "laptop"\ntrusted_install_users = ["deploy", "installer"]\n'
+    )
+    accounts = {"deploy": SimpleNamespace(pw_uid=1700), "installer": SimpleNamespace(pw_uid=1701)}
+    monkeypatch.setattr("callboard.config.pwd.getpwnam", accounts.__getitem__)
+    assert load_config(config).federation == Federation("laptop", (), frozenset({1700, 1701}))
+
+    accounts.pop("installer")
+    with pytest.raises(
+        CallboardError, match="trusted_install_users: unknown local account 'installer'"
+    ) as caught:
+        load_config(config)
+    assert caught.value.code == "invalid_config"
+
+
 @pytest.mark.parametrize("security_first", [False, True])
 def test_security_setup_preserves_federation_settings(tmp_path: Path, security_first: bool) -> None:
     path = tmp_path / "config.toml"
@@ -205,6 +225,14 @@ def test_security_setup_preserves_federation_settings(tmp_path: Path, security_f
         ("[federation]", "federation.machine"),
         ('[federation]\nmachine = "Studio"', "federation.machine"),
         ('[federation]\nmachine = "laptop"\npeers = []', "federation.peers"),
+        (
+            '[federation]\nmachine = "laptop"\ntrusted_install_users = "deploy"',
+            "federation.trusted_install_users",
+        ),
+        (
+            '[federation]\nmachine = "laptop"\ntrusted_install_users = [1]',
+            "federation.trusted_install_users",
+        ),
         ('[federation]\nmachine = "laptop"\nextra = true', "unknown key 'extra'"),
         ('[federation]\nmachine = "laptop"\n[federation.peers.laptop]', "is the local machine"),
         ('[federation]\nmachine = "laptop"\n[federation.peers."bad/name"]', "valid machine name"),

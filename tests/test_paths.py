@@ -1,9 +1,19 @@
+import os
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
 
 from callboard.errors import CallboardError
-from callboard.paths import data_dir, store_path
+from callboard.paths import (
+    checked_directory,
+    checked_executable,
+    checked_executable_directory,
+    data_dir,
+    store_path,
+)
+from helpers import fake_path_owner
 
 
 def test_data_dir_is_under_xdg_data_home() -> None:
@@ -28,3 +38,104 @@ def test_relative_xdg_data_home_is_refused() -> None:
 
 def test_store_lives_in_the_data_dir() -> None:
     assert store_path({"XDG_DATA_HOME": "/x"}) == Path("/x/callboard/callboard.sqlite")
+
+
+@pytest.mark.parametrize(
+    ("mode", "admin_group", "caller_can_write", "accepted"),
+    [
+        (0o755, False, False, True),
+        (0o775, False, False, False),
+        (0o1777, True, False, False),
+        (0o775, True, False, True),
+        (0o775, True, True, False),
+    ],
+)
+def test_executable_directory_checks_installer_permissions(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mode: int,
+    admin_group: bool,
+    caller_can_write: bool,
+    accepted: bool,
+) -> None:
+    installer = tmp_path.resolve() / "installed"
+    bins = installer / "bin"
+    bins.mkdir(parents=True)
+    installer.chmod(mode)
+    owner = os.geteuid() + 1
+    group = installer.stat().st_gid
+    admin_gid = group if admin_group else None
+    monkeypatch.setattr("callboard.paths._executable_admin_gid", lambda: admin_gid)
+    monkeypatch.setattr(os, "getegid", lambda: group + 1)
+    monkeypatch.setattr(os, "getgroups", list)
+    fake_path_owner(monkeypatch, owner, installer, caller_can_write=caller_can_write)
+    uids = frozenset({owner})
+
+    if accepted:
+        assert checked_executable_directory(bins, trusted_install_uids=uids) == bins
+        with pytest.raises(PermissionError, match="untrusted directory component 'installed'"):
+            checked_executable_directory(bins, trusted_install_uids=frozenset({owner + 1}))
+        with (
+            pytest.raises(PermissionError, match="untrusted directory component 'installed'"),
+            checked_directory(bins),
+        ):
+            pytest.fail("installer ownership was accepted for a data directory")
+    else:
+        with pytest.raises(PermissionError, match="untrusted directory component 'installed'"):
+            checked_executable_directory(bins, trusted_install_uids=uids)
+
+
+def test_installer_directory_refuses_write_mode_for_callers_admin_group(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    directory = tmp_path.resolve() / "installed"
+    directory.mkdir()
+    directory.chmod(0o775)
+    owner = os.geteuid() + 1
+    group = directory.stat().st_gid
+    monkeypatch.setattr("callboard.paths._executable_admin_gid", lambda: group)
+    monkeypatch.setattr(os, "getgroups", lambda: [group])
+    fake_path_owner(monkeypatch, owner, directory)
+
+    with pytest.raises(PermissionError, match="untrusted directory component 'installed'"):
+        checked_executable_directory(directory, trusted_install_uids=frozenset({owner}))
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="requires macOS ACLs")
+@pytest.mark.parametrize(
+    ("is_directory", "acl_entry", "accepted"),
+    [
+        (True, "everyone allow list", True),
+        (True, "everyone deny delete", True),
+        (True, "everyone allow add_file", False),
+        (False, "everyone allow write", False),
+        (False, "user:root allow write", True),
+    ],
+)
+def test_installer_path_checks_macos_acl_permissions(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    is_directory: bool,
+    acl_entry: str,
+    accepted: bool,
+) -> None:
+    path = tmp_path.resolve() / "installed"
+    if is_directory:
+        path.mkdir(mode=0o755)
+    else:
+        path.touch()
+        path.chmod(0o755)
+    subprocess.run(
+        ["/bin/chmod", "+a", acl_entry, str(path)], capture_output=True, check=True, timeout=5
+    )
+    owner = os.geteuid() + 1
+    fake_path_owner(monkeypatch, owner, path)
+    trusted_uids = frozenset({owner})
+    check_path = checked_executable_directory if is_directory else checked_executable
+
+    if accepted:
+        assert check_path(path, trusted_install_uids=trusted_uids) == path
+    else:
+        error = PermissionError if is_directory else CallboardError
+        with pytest.raises(error, match=r"untrusted .* 'installed'"):
+            check_path(path, trusted_install_uids=trusted_uids)

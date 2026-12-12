@@ -2,6 +2,7 @@ import fcntl
 import ipaddress
 import json
 import os
+import pwd
 import re
 import tomllib
 from collections.abc import Iterator, Mapping
@@ -40,7 +41,7 @@ SECURITY_KEYS = frozenset(
         "reject_threshold",
     }
 )
-FEDERATION_KEYS = frozenset({"machine", "peers"})
+FEDERATION_KEYS = frozenset({"machine", "peers", "trusted_install_users"})
 PEER_KEYS = frozenset(
     {
         "user",
@@ -108,6 +109,7 @@ class Peer:
 class Federation:
     machine: str
     peers: tuple[Peer, ...]
+    trusted_install_uids: frozenset[int] = frozenset()
 
 
 @dataclass(frozen=True)
@@ -312,6 +314,22 @@ def _peer(name: str, raw: object, field: str) -> Peer:
     )
 
 
+def _trusted_install_uids(value: object, field: str) -> frozenset[int]:
+    if not isinstance(value, list) or not all(
+        isinstance(name, str) and name and name.isprintable() for name in value
+    ):
+        raise _invalid(field, "a list of local account names")
+    uids = set()
+    for name in value:
+        try:
+            uids.add(pwd.getpwnam(name).pw_uid)
+        except KeyError as error:
+            raise CallboardError(
+                f"{field}: unknown local account {name!r}", code="invalid_config"
+            ) from error
+    return frozenset(uids)
+
+
 def _federation(value: object, path: Path) -> Federation:
     field = f"{path}: federation"
     table = _table(value, field)
@@ -327,6 +345,9 @@ def _federation(value: object, path: Path) -> Federation:
     return Federation(
         machine,
         tuple(_peer(name, peer, f"{field}.peers.{name!r}") for name, peer in sorted(peers.items())),
+        _trusted_install_uids(
+            table.get("trusted_install_users", []), f"{field}.trusted_install_users"
+        ),
     )
 
 

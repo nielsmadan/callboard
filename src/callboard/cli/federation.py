@@ -560,8 +560,10 @@ def _worker(args: argparse.Namespace, runtime: Runtime) -> int:
     try:
         config = require_absolute(args.config)
         store = require_absolute(args.store)
-        ping = checked_executable(args.bellhop)
         federation = _configured_federation(config)
+        ping = checked_executable(
+            args.bellhop, trusted_install_uids=federation.trusted_install_uids
+        )
         with worker_lock(store) as acquired:
             if not acquired:
                 raise CallboardError(

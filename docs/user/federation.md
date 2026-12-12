@@ -14,10 +14,10 @@ The generated SSH command clears the login environment. For screening, configure
 helper path and a credential the SSH account can access without an interactive shell. An
 unavailable checker leaves the sender’s delivery queued for retry.
 
-Install callboard and Bellhop from their packaged distributions under the same local
-account that owns the callboard store. Use installed executables in a directory you trust.
-The SSH account must be that same local account. Use a POSIX-compatible login shell for
-the forced command, such as the stock macOS zsh or Linux sh or bash.
+Install callboard and Bellhop from their packaged distributions in directories you trust.
+Run the CLI, SSH receiver and worker under the local account that owns the callboard store.
+Use a POSIX-compatible login shell for the forced command, such as macOS zsh or Linux sh
+or bash.
 
 SSH can reach a peer on the LAN or over Tailscale. Over Tailscale, use the host's
 ordinary OpenSSH server over its tailnet address and allow its SSH port in your tailnet
@@ -84,6 +84,11 @@ Callboard menu app closed.
    falls back for DNS or connect failures and stops on SSH authentication, host key
    or protocol errors.
 
+   For tools installed by a separate deploy account, add
+   `trusted_install_users = ["deploy"]` under `[federation]`, before the peer tables.
+   Use the installer account's name on the local machine. An unknown account reports
+   `invalid_config`.
+
 4. Install the per-key forced command on the receiving machine. On **studio**, use the
    **laptop** public key `to-studio.pub` you received. On **laptop**, set `sender=studio`
    and use the **studio** public key `to-laptop.pub`. Run from a shell with the same
@@ -112,8 +117,9 @@ Callboard menu app closed.
    `$HOME/.local/share/callboard/callboard.sqlite`), with the `callboard` directory at
    700 and the database and SQLite sidecars at 600. Callboard creates them when
    needed. Use paths without symlink components for config, store, private keys and
-   pin files. Run both renderers again if you move the paths or upgrade an install
-   whose executable resolves to a different release directory.
+   pin files. The renderers write the resolved executable paths. If the config or store
+   moves, or an upgrade switches an executable symlink to a new release directory, rerun
+   both renderers, replace the key entry and reload the worker definition.
 
 5. Once both key entries are in place, run `callboard federation sync studio --json`
    on laptop and `callboard federation sync laptop --json` on studio. Expect
@@ -138,6 +144,21 @@ absolute directories with one `--bin-dir` option each. For example, add
 on a separate path. On macOS, the selected executables and their directories can be
 writable by the system `admin` group, as in a standard Homebrew installation. The CLI's
 `ping_command` applies to interactive commands.
+
+Callboard accepts executable paths owned by root, the store account or an account named
+in `trusted_install_users`. Listing an installer trusts it to supply code that runs as
+the store account. Installer-owned files and directories must deny write access to the
+store account and disallow world writes. On macOS, ACLs on these entries can grant write
+access only to the owner or root. Group writes are permitted through the `admin` mode-bit
+exception above for installer-owned paths whose group excludes the store account. The
+installer list applies to executable paths, including the service's extra `--bin-dir`
+directories.
+
+To revoke an installer account's trust, stop the worker and remove any SSH key entries
+that run its executables. Remove the account from `trusted_install_users`, then render
+and install a replacement worker definition and SSH key entries using trusted paths.
+Start the worker with the replacement definition. The installed definitions contain
+resolved paths and can keep running the installer's executables until you replace them.
 
 If Bellhop uses a custom runtime directory, set `BELLHOP_RUNTIME_DIR` to its absolute
 path before rendering either service. Use a path with no `..` components or control

@@ -10,6 +10,7 @@ import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import closing, contextmanager
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -23,7 +24,7 @@ from callboard.paths import config_path, store_path
 from callboard.receipts import mark_read
 from callboard.store import durable_write, open_store, pin_machine
 from callboard.transport import DIRECTORY, EXCHANGE_SECONDS, ExchangeError, Request
-from helpers import CLOCK, Callboard, FakeBellhop, rows, seed
+from helpers import CLOCK, Callboard, FakeBellhop, fake_path_owner, rows, seed
 
 SOURCE = Path(__file__).resolve().parents[1] / "src"
 
@@ -280,6 +281,64 @@ def test_service_rejects_writable_executables_and_helper_directories(
     assert "untrusted directory component 'helpers'" in cb(*args).err
     helpers.chmod(0o775)
     assert "untrusted directory component 'helpers'" in cb(*args).err
+
+
+def test_trusted_installer_renders_service_and_key_and_starts_worker(
+    cb: Callboard, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path.resolve()
+    bins, release, helpers = (root / name for name in ("bin", "release", "helpers"))
+    for directory in (bins, release, helpers):
+        directory.mkdir(mode=0o755)
+    program = _executable(release / "callboard")
+    bellhop = _executable(release / "bellhop")
+    program_link, bellhop_link = bins / "callboard", bins / "bellhop"
+    program_link.symlink_to(program)
+    bellhop_link.symlink_to(bellhop)
+    uid = os.geteuid() + 1
+    fake_path_owner(
+        monkeypatch, uid, bins, release, helpers, program, bellhop, program_link, bellhop_link
+    )
+    accounts = {"deploy": SimpleNamespace(pw_uid=uid)}
+    monkeypatch.setattr("callboard.config.pwd.getpwnam", accounts.__getitem__)
+    config = _set_config(
+        '[federation]\nmachine = "laptop"\ntrusted_install_users = ["deploy"]\n'
+        + _peer_config("studio", root)
+    )
+    program_args = ("--program", str(program_link))
+    result = cb(
+        "federation",
+        "service",
+        "launchd",
+        *program_args,
+        "--bellhop",
+        str(bellhop_link),
+        "--bin-dir",
+        str(helpers),
+    )
+    assert result.code == 0, result.err
+    args = plistlib.loads(result.out.encode())["ProgramArguments"]
+    assert args[args.index("federation") - 1] == str(program)
+    assert args[args.index("--bellhop") + 1] == str(bellhop)
+    assert f"PATH={bins}:{helpers}:/usr/bin:/bin" in args
+
+    public = root / "studio.pub"
+    raw = b"\x00\x00\x00\x0bssh-ed25519\x00\x00\x00\x20" + bytes(range(32))
+    public.write_text(f"ssh-ed25519 {base64.b64encode(raw).decode()}\n", encoding="utf-8")
+    result = cb(
+        "federation", "authorized-key", "studio", *program_args, "--public-key", str(public)
+    )
+    assert result.code == 0, result.err
+    assert f"{program} federation receive studio" in result.out
+
+    worker_binaries: list[Path] = []
+    monkeypatch.setattr(
+        cli, "_worker_loop", lambda paths, *_: worker_binaries.append(paths.bellhop)
+    )
+    store = store_path(os.environ).resolve()
+    result = cb(*_worker_args(config, store, bellhop))
+    assert result.code == 0, result.err
+    assert worker_binaries == [bellhop]
 
 
 def _worker_args(config: Path, store: Path, bellhop: Path) -> list[str]:

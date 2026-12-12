@@ -2,6 +2,7 @@ import itertools
 import json
 import os
 import sqlite3
+import stat
 from contextlib import closing
 from pathlib import Path
 from typing import Any, NamedTuple, Protocol
@@ -113,6 +114,32 @@ def rows(sql: str, *params: object) -> list[tuple[Any, ...]]:
 
 def load_golden(name: str) -> object:
     return json.loads((GOLDEN / name).read_text(encoding="utf-8"))
+
+
+def fake_path_owner(
+    monkeypatch: pytest.MonkeyPatch, uid: int, *paths: Path, caller_can_write: bool = False
+) -> None:
+    originals = [path.lstat() for path in paths]
+    inodes = {(info.st_dev, info.st_ino) for info in originals}
+    path_stat, fd_stat, path_access = os.stat, os.fstat, os.access
+
+    def with_owner(info: os.stat_result) -> os.stat_result:
+        if (info.st_dev, info.st_ino) not in inodes:
+            return info
+        fields = list(info)
+        fields[stat.ST_UID] = uid
+        return os.stat_result(fields)
+
+    def access(
+        path: str | Path, mode: int, *, dir_fd: int | None = None, effective_ids: bool = False
+    ) -> bool:
+        if mode == os.W_OK and effective_ids:
+            return caller_can_write
+        return path_access(path, mode, dir_fd=dir_fd, effective_ids=effective_ids)
+
+    monkeypatch.setattr(os, "stat", lambda *args, **kwargs: with_owner(path_stat(*args, **kwargs)))
+    monkeypatch.setattr(os, "fstat", lambda fd: with_owner(fd_stat(fd)))
+    monkeypatch.setattr(os, "access", access)
 
 
 def chat_scenario(cb: Callboard) -> None:
