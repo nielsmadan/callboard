@@ -6,6 +6,14 @@ User-facing changes to callboard. While it is on `0.x`, a minor release may brea
 Don't edit this file by hand or add an `Unreleased` section; `curtains` refuses to release while
 one is present.
 
+## 0.4.0 - 2026-12-12
+
+### Features
+
+- Add topic threads to direct messages and groups
+- Add @all and @here group mentions
+- Trust installer accounts for federation
+
 ## 0.3.0 - 2026-12-10
 
 ### Features
