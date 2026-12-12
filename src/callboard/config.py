@@ -2,7 +2,6 @@ import fcntl
 import ipaddress
 import json
 import os
-import pwd
 import re
 import tomllib
 from collections.abc import Iterator, Mapping
@@ -13,8 +12,8 @@ from tempfile import NamedTemporaryFile
 from typing import Literal, cast
 
 from callboard.errors import CallboardError
-from callboard.paths import checked_directory, open_checked_file
 from callboard.refs import NAME
+from callboard.trusted_paths import read_protected_config, trusted_installer_uids
 
 DEFAULT_MAX_ATTACHMENT_BYTES = 50 * 1024 * 1024
 DEFAULT_PING_COMMAND = ("bellhop",)
@@ -58,7 +57,6 @@ DNS_LABEL = r"[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?"
 DNS_NAME = re.compile(rf"{DNS_LABEL}(?:\.{DNS_LABEL})*\.?")
 DNS_NAME_LIMIT = 253
 PORT_LIMIT = 65_535
-MAX_RECEIVER_CONFIG_BYTES = 256 * 1024
 _MODEL_ID = re.compile(r"[a-zA-Z0-9][\w.-]*/[a-zA-Z0-9][\w./:@+-]*", re.ASCII)
 _ROUTER_MODELS = frozenset(
     {
@@ -315,19 +313,10 @@ def _peer(name: str, raw: object, field: str) -> Peer:
 
 
 def _trusted_install_uids(value: object, field: str) -> frozenset[int]:
-    if not isinstance(value, list) or not all(
-        isinstance(name, str) and name and name.isprintable() for name in value
-    ):
-        raise _invalid(field, "a list of local account names")
-    uids = set()
-    for name in value:
-        try:
-            uids.add(pwd.getpwnam(name).pw_uid)
-        except KeyError as error:
-            raise CallboardError(
-                f"{field}: unknown local account {name!r}", code="invalid_config"
-            ) from error
-    return frozenset(uids)
+    try:
+        return trusted_installer_uids(value)
+    except ValueError as error:
+        raise CallboardError(f"{field}: {error}", code="invalid_config") from error
 
 
 def _federation(value: object, path: Path) -> Federation:
@@ -477,13 +466,6 @@ def write_security(path: Path, previous: ConfigDocument, fields: Mapping[str, ob
 
 def load_receiver_config(path: Path) -> Config:
     try:
-        with (
-            checked_directory(path.parent) as directory,
-            os.fdopen(open_checked_file(directory, path.name, os.O_RDONLY), "rb") as source,
-        ):
-            data = source.read(MAX_RECEIVER_CONFIG_BYTES + 1)
-        if len(data) > MAX_RECEIVER_CONFIG_BYTES:
-            raise ValueError("config exceeds the maximum size")
-        return _parse_config(data.decode("utf-8"), path).config
+        return _parse_config(read_protected_config(path), path).config
     except (OSError, ValueError) as error:
         raise CallboardError(f"cannot read {path}: {error}", code="invalid_config") from error

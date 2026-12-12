@@ -3,6 +3,7 @@ import grp
 import json
 import os
 import plistlib
+import shlex
 import shutil
 import subprocess
 import sys
@@ -14,7 +15,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from callboard.bellhop_client import Caller, Reply
+from callboard.bellhop_client import Caller, Reply, call
 from callboard.cli import federation as cli
 from callboard.config import Peer
 from callboard.federation import receive_direct
@@ -24,6 +25,7 @@ from callboard.paths import config_path, store_path
 from callboard.receipts import mark_read
 from callboard.store import durable_write, open_store, pin_machine
 from callboard.transport import DIRECTORY, EXCHANGE_SECONDS, ExchangeError, Request
+from callboard.trusted_paths import FEDERATION_PATH
 from helpers import CLOCK, Callboard, FakeBellhop, fake_path_owner, rows, seed
 
 SOURCE = Path(__file__).resolve().parents[1] / "src"
@@ -93,7 +95,7 @@ def test_launch_agent_uses_explicit_paths_and_a_clean_environment(
     assert service["WorkingDirectory"] == "/"
     assert service["KeepAlive"] and service["ThrottleInterval"] == 5
     assert service["Umask"] == 0o077
-    assert service["ProgramArguments"] == [
+    environment = [
         "/usr/bin/env",
         "-i",
         f"HOME={root / 'home'}",
@@ -102,7 +104,14 @@ def test_launch_agent_uses_explicit_paths_and_a_clean_environment(
         f"XDG_DATA_HOME={root / 'data'}",
         f"XDG_STATE_HOME={os.environ['XDG_STATE_HOME']}",
         f"BELLHOP_RUNTIME_DIR={root / 'Pi socket dir'}",
-        str(program),
+    ]
+    arguments = service["ProgramArguments"]
+    assert arguments[: len(environment)] == environment
+    launcher = arguments[len(environment) :]
+    assert launcher[1:4] == ["-I", "-S", "-c"]
+    assert launcher[5:] == [
+        str(config),
+        str(alias),
         "federation",
         "worker",
         "--config",
@@ -230,8 +239,8 @@ def test_homebrew_install_renders_services_keys_and_starts_worker(
     assert result.code == 0, result.err
     arguments = plistlib.loads(result.out.encode())["ProgramArguments"]
     assert f"PATH={bins}:{helpers}:/usr/bin:/bin" in arguments
-    assert str(installed["callboard"]) in arguments
-    assert arguments[arguments.index("--bellhop") + 1] == str(installed["bellhop"])
+    assert str(bins / "callboard") in arguments
+    assert arguments[arguments.index("--bellhop") + 1] == str(bins / "bellhop")
 
     public = root / "studio.pub"
     raw = b"\0\0\0\x0bssh-ed25519\0\0\0\x20" + bytes(range(32))
@@ -240,7 +249,7 @@ def test_homebrew_install_renders_services_keys_and_starts_worker(
         "federation", "authorized-key", "studio", *program_args, "--public-key", str(public)
     )
     assert result.code == 0, result.err
-    assert f"{installed['callboard']} federation receive studio" in result.out
+    assert f"{bins / 'callboard'} federation receive studio" in result.out
 
     _set_config()
     store = store_path(os.environ).resolve()
@@ -300,7 +309,7 @@ def test_trusted_installer_renders_service_and_key_and_starts_worker(
         monkeypatch, uid, bins, release, helpers, program, bellhop, program_link, bellhop_link
     )
     accounts = {"deploy": SimpleNamespace(pw_uid=uid)}
-    monkeypatch.setattr("callboard.config.pwd.getpwnam", accounts.__getitem__)
+    monkeypatch.setattr("callboard.trusted_paths.pwd.getpwnam", accounts.__getitem__)
     config = _set_config(
         '[federation]\nmachine = "laptop"\ntrusted_install_users = ["deploy"]\n'
         + _peer_config("studio", root)
@@ -318,8 +327,8 @@ def test_trusted_installer_renders_service_and_key_and_starts_worker(
     )
     assert result.code == 0, result.err
     args = plistlib.loads(result.out.encode())["ProgramArguments"]
-    assert args[args.index("federation") - 1] == str(program)
-    assert args[args.index("--bellhop") + 1] == str(bellhop)
+    assert args[args.index("federation") - 1] == str(program_link)
+    assert args[args.index("--bellhop") + 1] == str(bellhop_link)
     assert f"PATH={bins}:{helpers}:/usr/bin:/bin" in args
 
     public = root / "studio.pub"
@@ -329,16 +338,156 @@ def test_trusted_installer_renders_service_and_key_and_starts_worker(
         "federation", "authorized-key", "studio", *program_args, "--public-key", str(public)
     )
     assert result.code == 0, result.err
-    assert f"{program} federation receive studio" in result.out
+    assert f"{program_link} federation receive studio" in result.out
 
     worker_binaries: list[Path] = []
     monkeypatch.setattr(
         cli, "_worker_loop", lambda paths, *_: worker_binaries.append(paths.bellhop)
     )
     store = store_path(os.environ).resolve()
-    result = cb(*_worker_args(config, store, bellhop))
+    result = cb(*_worker_args(config, store, bellhop_link))
     assert result.code == 0, result.err
-    assert worker_binaries == [bellhop]
+    assert worker_binaries == [bellhop_link]
+
+
+def _rendered_launch(
+    cb: Callboard, manager: str, root: Path, program: Path, bellhop: Path
+) -> list[str]:
+    if manager == "ssh":
+        raw = b"\0\0\0\x0bssh-ed25519\0\0\0\x20" + bytes(range(32))
+        public = root / "studio.pub"
+        public.write_text(f"ssh-ed25519 {base64.b64encode(raw).decode()}\n")
+        rendered = cb(
+            "federation",
+            "authorized-key",
+            "studio",
+            "--program",
+            str(program),
+            "--public-key",
+            str(public),
+        )
+        assert rendered.code == 0, rendered.err
+        command, _ = json.JSONDecoder().raw_decode(rendered.out.removeprefix("restrict,command="))
+        assert isinstance(command, str)
+        assert str(program) in shlex.split(command)
+        return ["/bin/sh", "-c", command]
+    rendered = cb(
+        "federation",
+        "service",
+        manager,
+        "--program",
+        str(program),
+        "--bellhop",
+        str(bellhop),
+        "--bin-dir",
+        str(root / "helpers"),
+    )
+    assert rendered.code == 0, rendered.err
+    if manager == "launchd":
+        command = plistlib.loads(rendered.out.encode())["ProgramArguments"]
+    else:
+        (start,) = [line for line in rendered.out.splitlines() if line.startswith("ExecStart=")]
+        command = shlex.split(start.removeprefix("ExecStart=:").replace("%%", "%"))
+    assert command[command.index("federation") - 1] == str(program)
+    assert command[command.index("--bellhop") + 1] == str(bellhop)
+    assert f"PATH={program.parent}:{root / 'helpers'}:/usr/bin:/bin" in command
+    return list(command)
+
+
+@pytest.mark.parametrize("manager", ["ssh", "launchd", "systemd"])
+def test_rendered_launch_checks_current_symlink_target(
+    cb: Callboard, tmp_path: Path, manager: str
+) -> None:
+    root = tmp_path.resolve()
+    bins = root / "bin"
+    bins.mkdir()
+    for version in ("first", "second"):
+        release_bin = root / version / "bin"
+        release_bin.mkdir(parents=True)
+        _executable(release_bin / "callboard").write_text(
+            f"#!/bin/sh\nprintf '%s\\n' {version} \"$PATH\"\n"
+        )
+        _executable(release_bin / "bellhop")
+    current = root / "current"
+    current.symlink_to("first")
+    (root / "helpers").symlink_to("current/bin")
+    program, bellhop = bins / "callboard", bins / "bellhop"
+    program.symlink_to("../current/bin/callboard")
+    bellhop.symlink_to("../current/bin/bellhop")
+    _set_config('[federation]\nmachine = "laptop"\n' + _peer_config("studio", root))
+    command = _rendered_launch(cb, manager, root, program, bellhop)
+
+    def run() -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            command,
+            env={**os.environ, "SSH_ORIGINAL_COMMAND": "callboard-federation-v1"},
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+
+    first = run()
+    assert first.returncode == 0, first.stderr
+    assert first.stdout.splitlines()[0] == "first"
+    current.unlink()
+    current.symlink_to("second")
+    updated = run()
+    assert updated.returncode == 0, updated.stderr
+    version, path = updated.stdout.splitlines()
+    assert version == "second"
+    if manager != "ssh":
+        assert str(root / "second" / "bin") in path.split(os.pathsep)
+
+    (root / "second" / "bin" / "callboard").chmod(0o777)
+    refused = run()
+    assert (refused.returncode, refused.stdout) == (1, "")
+    assert "untrusted file 'callboard'" in refused.stderr
+
+
+def test_running_worker_rechecks_bellhop_link_before_notifications(
+    cb: Callboard,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    root = tmp_path.resolve()
+    versions = [root / name for name in ("first", "second")]
+    for version in versions:
+        version.mkdir()
+        payload = json.dumps({"schema_version": 1, "version": version.name})
+        _executable(version / "bellhop").write_text(f"#!/bin/sh\nprintf '%s\\n' '{payload}'\n")
+    current = root / "current"
+    current.symlink_to(versions[0])
+    monkeypatch.setenv(FEDERATION_PATH, str(current))
+    config = _set_config()
+    seen: list[tuple[object, str]] = []
+    now = 100.0
+
+    def notify(
+        _conn: object, _config: object, caller: Caller, _now: str, **_kw: object
+    ) -> tuple[int, list[str]]:
+        payload = call(caller, ("version",)).payload
+        seen.append((payload["version"], caller.env["PATH"]))
+        if len(seen) == 1:
+            current.unlink()
+            current.symlink_to(versions[1])
+        else:
+            (versions[1] / "bellhop").chmod(0o777)
+        return 0, []
+
+    def advance(seconds: float) -> None:
+        nonlocal now
+        if now >= 104:
+            raise KeyboardInterrupt
+        now += seconds
+
+    monkeypatch.setattr(cli, "ring_remote_messages", notify)
+    monkeypatch.setattr(cli, "time", SimpleNamespace(monotonic=lambda: now, sleep=advance))
+    with pytest.raises(KeyboardInterrupt):
+        cb(*_worker_args(config, store_path(os.environ).resolve(), current / "bellhop"))
+    assert seen == [(version.name, str(version)) for version in versions]
+    assert "untrusted file 'bellhop'" in capsys.readouterr().err
 
 
 def _worker_args(config: Path, store: Path, bellhop: Path) -> list[str]:

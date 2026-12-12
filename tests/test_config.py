@@ -187,7 +187,7 @@ def test_config_resolves_trusted_installer_names(
         '[federation]\nmachine = "laptop"\ntrusted_install_users = ["deploy", "installer"]\n'
     )
     accounts = {"deploy": SimpleNamespace(pw_uid=1700), "installer": SimpleNamespace(pw_uid=1701)}
-    monkeypatch.setattr("callboard.config.pwd.getpwnam", accounts.__getitem__)
+    monkeypatch.setattr("callboard.trusted_paths.pwd.getpwnam", accounts.__getitem__)
     assert load_config(config).federation == Federation("laptop", (), frozenset({1700, 1701}))
 
     accounts.pop("installer")

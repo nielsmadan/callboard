@@ -10,7 +10,7 @@ PACKAGE = "callboard"
 
 LAYERS: tuple[tuple[str, ...], ...] = (
     ("__init__", "codes", "mentions", "text"),
-    ("errors", "models"),
+    ("errors", "models", "trusted_paths"),
     ("paths", "jsonout", "refs", "bellhop_client"),
     ("config", "store", "trace"),
     ("identity", "conversations", "security", "transport"),
@@ -36,9 +36,10 @@ IMPORTS_ALLOWED: Mapping[str, frozenset[str]] = {
     "errors": frozenset({"codes"}),
     "models": frozenset(),
     "jsonout": frozenset({"errors"}),
-    "paths": frozenset({"errors"}),
+    "trusted_paths": frozenset(),
+    "paths": frozenset({"errors", "trusted_paths"}),
     "refs": frozenset({"errors"}),
-    "config": frozenset({"errors", "paths", "refs"}),
+    "config": frozenset({"errors", "refs", "trusted_paths"}),
     "bellhop_client": frozenset({"codes", "errors", "models", "text"}),
     "attachments": frozenset({"errors", "models"}),
     "threads": frozenset({"group_store"}),
@@ -145,6 +146,7 @@ IMPORTS_ALLOWED: Mapping[str, frozenset[str]] = {
             "text",
             "trace",
             "transport",
+            "trusted_paths",
         }
     ),
     "__main__": frozenset({"cli"}),

@@ -11,7 +11,7 @@ from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Protocol
 
-from callboard.bellhop_client import caller_for
+from callboard.bellhop_client import Caller, caller_for
 from callboard.cli.context import bellhop, settings
 from callboard.cli.federation_setup import authorize_key, render_service
 from callboard.cli.presentation import diagnostic, emit
@@ -106,6 +106,7 @@ from callboard.transport import (
     seconds_left,
     write_frame,
 )
+from callboard.trusted_paths import FEDERATION_PATH, resolved_search_path
 
 POLL_SECONDS = 2.0
 ROSTER_SECONDS = 30.0
@@ -487,6 +488,14 @@ def _configured_federation(path: Path) -> Federation:
     return federation
 
 
+def _worker_caller(paths: WorkerPaths, runtime: Runtime, installers: frozenset[int]) -> Caller:
+    program = checked_executable(paths.bellhop, trusted_install_uids=installers)
+    env = runtime.env
+    if (path := env.get(FEDERATION_PATH)) is not None:
+        env = {**env, "PATH": resolved_search_path(path, installers)}
+    return caller_for((str(program),), env, runtime.deadline)
+
+
 def _worker_loop(
     paths: WorkerPaths,
     runtime: Runtime,
@@ -526,14 +535,18 @@ def _worker_loop(
         with closing(open_receiver_store(paths.store, check_same_thread=False)) as conn:
             check_machine(conn, federation.machine)
             if notify_at <= start:
-                caller = caller_for((str(paths.bellhop),), runtime.env, runtime.deadline)
-                notified, warnings = ring_remote_messages(
-                    conn,
-                    federation,
-                    caller,
-                    runtime.clock(),
-                    reload=lambda: _configured_federation(paths.config),
-                )
+                try:
+                    caller = _worker_caller(paths, runtime, federation.trusted_install_uids)
+                except (OSError, ValueError, CallboardError) as error:
+                    notified, warnings = 0, [str(error)]
+                else:
+                    notified, warnings = ring_remote_messages(
+                        conn,
+                        federation,
+                        caller,
+                        runtime.clock(),
+                        reload=lambda: _configured_federation(paths.config),
+                    )
                 for warning in dict.fromkeys(warnings):
                     report(warning)
                 notify_backoff = _backoff(notify_backoff) if warnings and not notified else 0
@@ -561,9 +574,7 @@ def _worker(args: argparse.Namespace, runtime: Runtime) -> int:
         config = require_absolute(args.config)
         store = require_absolute(args.store)
         federation = _configured_federation(config)
-        ping = checked_executable(
-            args.bellhop, trusted_install_uids=federation.trusted_install_uids
-        )
+        checked_executable(args.bellhop, trusted_install_uids=federation.trusted_install_uids)
         with worker_lock(store) as acquired:
             if not acquired:
                 raise CallboardError(
@@ -572,7 +583,7 @@ def _worker(args: argparse.Namespace, runtime: Runtime) -> int:
             with closing(open_receiver_store(store)) as conn:
                 check_machine(conn, federation.machine)
             report("federation worker started")
-            _worker_loop(WorkerPaths(config, store, ping), runtime, report)
+            _worker_loop(WorkerPaths(config, store, args.bellhop), runtime, report)
     except (OSError, ValueError) as error:
         message = f"cannot start federation worker: {error}"
         if args.syslog:

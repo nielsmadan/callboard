@@ -117,9 +117,15 @@ Callboard menu app closed.
    `$HOME/.local/share/callboard/callboard.sqlite`), with the `callboard` directory at
    700 and the database and SQLite sidecars at 600. Callboard creates them when
    needed. Use paths without symlink components for config, store, private keys and
-   pin files. The renderers write the resolved executable paths. If the config or store
-   moves, or an upgrade switches an executable symlink to a new release directory, rerun
-   both renderers, replace the key entry and reload the worker definition.
+   pin files. The generated definitions keep the executable paths you supply. Before
+   starting Callboard, an embedded launcher checks the directories, symlink owners and
+   current executable target against the local config. A stable symlink such as
+   `/opt/homebrew/bin/callboard` can follow a Callboard upgrade.
+
+   Regenerate older definitions once to adopt the launcher. Regenerate the affected
+   definitions when changing the supplied paths, flags, config location or peers. The
+   launcher uses the base Python interpreter selected at render time. Regenerate the
+   definitions if that interpreter is removed or replaced at a different path.
 
 5. Once both key entries are in place, run `callboard federation sync studio --json`
    on laptop and `callboard federation sync laptop --json` on studio. Expect
@@ -143,7 +149,9 @@ absolute directories with one `--bin-dir` option each. For example, add
 `--bin-dir "$(dirname "$(command -v hooklinesinker)")"` if Hooklinesinker is installed
 on a separate path. On macOS, the selected executables and their directories can be
 writable by the system `admin` group, as in a standard Homebrew installation. The CLI's
-`ping_command` applies to interactive commands.
+`ping_command` applies to interactive commands. The launcher checks the service search
+path at startup. The running worker checks and resolves Bellhop and those directories
+again before each batch of notifications.
 
 Callboard accepts executable paths owned by root, the store account or an account named
 in `trusted_install_users`. Listing an installer trusts it to supply code that runs as
@@ -157,8 +165,7 @@ directories.
 To revoke an installer account's trust, stop the worker and remove any SSH key entries
 that run its executables. Remove the account from `trusted_install_users`, then render
 and install a replacement worker definition and SSH key entries using trusted paths.
-Start the worker with the replacement definition. The installed definitions contain
-resolved paths and can keep running the installer's executables until you replace them.
+Start the worker with the replacement definition.
 
 If Bellhop uses a custom runtime directory, set `BELLHOP_RUNTIME_DIR` to its absolute
 path before rendering either service. Use a path with no `..` components or control

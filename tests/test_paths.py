@@ -40,6 +40,24 @@ def test_store_lives_in_the_data_dir() -> None:
     assert store_path({"XDG_DATA_HOME": "/x"}) == Path("/x/callboard/callboard.sqlite")
 
 
+@pytest.mark.parametrize("untrusted", ["prefix", "current"])
+def test_executable_checks_directories_and_symlinks_before_resolution(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, untrusted: str
+) -> None:
+    root = tmp_path.resolve()
+    prefix, release = root / "prefix", root / "release"
+    prefix.mkdir()
+    release.mkdir()
+    current = prefix / "current"
+    current.symlink_to(release)
+    program = release / "callboard"
+    program.touch(mode=0o755)
+    fake_path_owner(monkeypatch, os.geteuid() + 1, prefix if untrusted == "prefix" else current)
+
+    with pytest.raises(CallboardError, match=rf"untrusted .* '{untrusted}'"):
+        checked_executable(current / "callboard")
+
+
 @pytest.mark.parametrize(
     ("mode", "admin_group", "caller_can_write", "accepted"),
     [
@@ -65,7 +83,7 @@ def test_executable_directory_checks_installer_permissions(
     owner = os.geteuid() + 1
     group = installer.stat().st_gid
     admin_gid = group if admin_group else None
-    monkeypatch.setattr("callboard.paths._executable_admin_gid", lambda: admin_gid)
+    monkeypatch.setattr("callboard.trusted_paths._executable_admin_gid", lambda: admin_gid)
     monkeypatch.setattr(os, "getegid", lambda: group + 1)
     monkeypatch.setattr(os, "getgroups", list)
     fake_path_owner(monkeypatch, owner, installer, caller_can_write=caller_can_write)
@@ -93,7 +111,7 @@ def test_installer_directory_refuses_write_mode_for_callers_admin_group(
     directory.chmod(0o775)
     owner = os.geteuid() + 1
     group = directory.stat().st_gid
-    monkeypatch.setattr("callboard.paths._executable_admin_gid", lambda: group)
+    monkeypatch.setattr("callboard.trusted_paths._executable_admin_gid", lambda: group)
     monkeypatch.setattr(os, "getgroups", lambda: [group])
     fake_path_owner(monkeypatch, owner, directory)
 
