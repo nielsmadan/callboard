@@ -1,28 +1,62 @@
 # The Callboard app
 
-A macOS menu bar app for looking over direct and group conversations on this machine. It lives in `app/`: the
-`Callboard` target holds the windows and the menu bar item, and the `CallboardKit` package holds
-everything that can be tested without launching the app (models, the callboard client, the watch
-stream, the chat store and the list arrangement).
+A macOS menu bar app for viewing direct and group conversations on This Mac and on machines you
+connect over SSH. The `Callboard` target holds the windows and menu bar item. `CallboardKit`
+handles commands, feeds, view marks and conversation lists.
 
-## What it is, and what it never does
+## What the app shows
 
-- It observes direct and group chats involving local participants. Shared group history includes
-  the messages admitted to at least one participant on this machine, even after that member leaves.
-  Remote authors appear with their machine name, for example `studio/alex`.
-- It never opens the SQLite store, never writes to it, never joins as a participant, never sends a
-  message and never rings anyone. Everything it knows comes from callboard's `admin` commands,
-  which only read the store ([Admin](user/admin.md)). Each call is still traced: `trace.jsonl` in
-  the data directory gets one line per `admin conversations`, `admin history`, `admin message-status` and `admin watch`
-  run, and `callboard log` lists them.
-- Opening a conversation marks nothing read in callboard. "New" counts are the app's own, kept in
-  the app's preferences.
+- Each feed shows chats involving participants on the selected machine. Its shared group history
+  includes messages admitted to at least one participant there, even after that member leaves.
+  Remote authors appear with their machine name, as in `studio/alex`.
+- The app is a read-only viewer. Conversation data comes from the `admin` commands, and opening
+  a conversation updates view marks in the app's preferences. The observed machine records each
+  command in its trace, which you can read with `callboard log`. [Admin commands](user/admin.md)
+
+## Other machines
+
+1. Install Callboard on the remote machine and set up a regular SSH login that works without
+   prompts. Use the same host name, `user@host`, or SSH alias that you use in Terminal.
+2. In **Settings → Other Machines**, choose **Add Machine…** and enter the SSH destination.
+   The optional **callboard path** points to the executable on that machine. A path starting
+   with `~/` uses the SSH account's home directory.
+3. Use **Machine** in the main window toolbar or menu bar popover to choose **This Mac**, one
+   host, or **All machines**. The app remembers your choice.
+
+Each SSH feed reads the remote account's Callboard store. The Store folder in General settings
+applies to This Mac. With an automatic remote executable path,
+the app checks `~/.local/bin/callboard`, `/opt/homebrew/bin/callboard`, and `/usr/local/bin/callboard`,
+then looks on the remote command's `PATH`.
+
+In **All machines**, grouped mode has a section for each machine, with groups before direct
+messages. Recent shows one list sorted by message time, with the machine on each row.
+Each stored copy of a federated conversation gets its own row. Switching scope keeps an
+open conversation and its loaded history when its machine stays in view. The badge counts the
+active chats in the current selection of machines.
+
+History, Archive and attachments come from the machine that supplied the conversation.
+**Open** downloads a remote attachment to the app's cache and **Save As…** writes a local copy
+to the location you choose. View marks belong to the SSH destination and store path.
+
+An SSH error appears with the machine's name while the other feeds keep updating. A stopped
+feed can be restarted with **Retry** after you correct the cause.
+
+- If you see **Host key verification failed**, complete the first connection in Terminal.
+- If you see **Permission denied (publickey)**, check that the SSH account connects without
+  a password or key passphrase prompt. A terminal check is
+  `ssh -T -o BatchMode=yes -o RemoteCommand=none studio true`, using your own destination.
+- If you see **callboard not found on studio**, install Callboard on that machine or enter
+  its executable path in Other Machines.
+
+The app's SSH login gives it access to the remote CLI. Federation has its own SSH setup
+for exchanging messages and receipts between stores. [Federation setup](user/federation.md)
 
 ## How it talks to callboard
 
-The app runs the `callboard` executable and nothing else.
+The app runs `callboard admin watch --json` directly for This Mac and through SSH for each selected
+remote machine. History uses the same machine as its watch.
 
-- **Resolving the executable.** The path from Settings, if set, or else the first executable of
+- **Resolving the local executable.** The path from General settings, if set, or else the first executable of
   `~/.local/bin/callboard`, `/opt/homebrew/bin/callboard` and `/usr/local/bin/callboard`. While
   none is found, the app looks again every 5 seconds.
 - **The watch.** It starts `callboard admin watch --json --interval 0.25` and reads one JSON
@@ -33,30 +67,28 @@ The app runs the `callboard` executable and nothing else.
   a deleted group arrives as a new snapshot. A new snapshot replaces
   what the app knew. An event kind it does not know is skipped, and a line over 64 MB counts as
   unreadable output.
-- **The lifeline.** The app keeps the child's standard input open. Closing it is the stop signal:
-  `admin watch` exits when its standard input closes, so the child also ends if the app dies. If
-  the child is still running 2 seconds after the pipe closes, the app sends SIGTERM, and SIGKILL a
-  second later.
+- **The lifeline.** The app keeps the child's standard input open. Closing that pipe tells
+  `admin watch` to exit, including over SSH. If the local process is still running two seconds
+  later, the app sends SIGTERM, then SIGKILL one second after that.
 - **Reconnects.** When the stream ends or fails, the feed status shows a warning bar carrying
   the failure reason, and the app starts the watch again after 1, 2, 4, 8, 16, then at most 30
-  seconds. The counter resets once a connection has stayed up for 30 seconds. Retries stop for good on these failures: a usage error
-  (a callboard without `admin`), `schema_too_new`, `invalid_environment` (a store folder callboard
-  rejects), or a schema version the app does not support.
+  seconds. A remote watch has 35 seconds to produce its first snapshot. The backoff resets
+  after a connection stays up for 30 seconds. A reported usage error, `schema_too_new`,
+  `invalid_environment`, or an unsupported JSON schema stops the affected watch.
 - **Reading history.** Opening a conversation runs `callboard admin history <id> --limit 50
   --messages-only --json`. "Load Older Messages" pages further with `--before`. Live messages
   are appended to the open thread, which keeps at least as many messages as the user has
   loaded. After reconnecting, the app refreshes the status of retained messages by ID in batches
   of up to 200. With an older executable it refreshes those statuses by paging through history.
   If the store file is replaced at the same path, the app reloads the thread from the replacement.
-- **The store folder.** A folder set in Settings becomes `XDG_DATA_HOME` for the child process.
+- **The local store folder.** A folder set in General settings becomes `XDG_DATA_HOME` for the child process.
   A leading `~` stands for your home folder (in the executable path too); a folder that is still
   not absolute shows a failure instead of starting the watch. Changing the folder, or the
   executable, restarts the feed. For federation, choose the data home containing the local
   `callboard/callboard.sqlite` used by the worker. The admin feed reads its federation details
   from the database and needs only the store location.
 
-The objects are described in [JSON output](user/json.md#callboard-admin-watch---json). The
-envelope's `schema_version` is 1; admin output only gains fields.
+The envelope uses `schema_version` 1. [JSON output](user/json.md#callboard-admin-watch---json)
 
 ## Delivery status
 
@@ -69,18 +101,17 @@ track different events.
 
 ## What counts as new
 
-- A conversation's new count is how many of its messages the app has not shown to you. Marks are
-  kept per store folder, so pointing the app at another store does not mix them up.
+- A conversation's new count is how many of its messages the app has yet to show you. Marks are
+  kept per machine and store path.
 - The first snapshot that holds any conversation of any kind (mail threads included) sets the
   store's baseline: what is already there counts as seen. After that, a conversation the app has
   no mark for counts all its messages as new.
 - Messages count as viewed while a conversation is selected and you can see it: the main window
   is visible and key, the app is active, and the screen is awake and unlocked. Opening the window
   marks the selected conversation viewed.
-- The menu bar item shows the total over active chats, those not archived (`99+` above 99,
-  nothing at zero); the popover lists the sections with their counts, on the same basis. Unread
-  counts of archived chats are kept and shown on their rows in the Archive tab. While the feed is
-  reconnecting or has stopped, the item shows a warning icon and its tooltip says why.
+- The menu bar item and popover count active chats on the selected machines. The item shows
+  `99+` above 99 and hides the count at zero. Archived chats show their counts on their own rows.
+  A warning icon and its tooltip show which feeds are reconnecting or have stopped.
   Right-clicking the item opens a menu with Open Callboard, Settings and Quit.
 
 ## Descriptions, renames and deletes

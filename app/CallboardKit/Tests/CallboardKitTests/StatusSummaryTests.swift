@@ -27,6 +27,13 @@ struct StatusSummaryTests {
         #expect(summary.needsAttention)
     }
 
+    @Test func aPartialFailureKeepsTheCountAndNamesTheStoppedMachine() {
+        let summary = StatusSummary(totalNew: 2, state: .partialFailure("studio: unsupported schema"))
+        #expect(summary.title == "2")
+        #expect(summary.description == "Callboard, 2 new messages; studio: unsupported schema")
+        #expect(summary.needsAttention)
+    }
+
     @Test func aFailedFeedNeedsAttentionAndSaysWhy() {
         let summary = StatusSummary(totalNew: 0, state: .failed("callboard was not found"))
         #expect(summary.description == "Callboard is not watching: callboard was not found")

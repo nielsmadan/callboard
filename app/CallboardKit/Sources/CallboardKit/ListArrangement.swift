@@ -9,6 +9,14 @@ public struct ConversationRow: Identifiable, Equatable, Sendable {
     public let flagged: Bool
     public let lastAt: Date?
     public let newCount: Int
+    public let machine: String?
+
+    func scoped(id: String, machine: String?) -> ConversationRow {
+        ConversationRow(
+            id: id, kind: kind, title: title, sender: sender, preview: preview, flagged: flagged,
+            lastAt: lastAt, newCount: newCount, machine: machine
+        )
+    }
 }
 
 public struct RowSection: Identifiable, Equatable, Sendable {
@@ -39,7 +47,7 @@ public enum ListArrangement {
         mode: ListMode,
         tab: ConversationTab
     ) -> [RowSection] {
-        let rows = conversations.filter(tab.includes).map { row(for: $0, newCount: newCounts[$0.id] ?? 0) }
+        let rows = rows(conversations, newCounts: newCounts, tab: tab)
         switch mode {
         case .grouped:
             let groups = rows.filter { $0.kind == .group }.sorted(by: byTitle)
@@ -58,6 +66,11 @@ public enum ListArrangement {
         }
     }
 
+    static func rows(_ conversations: [ConversationSummary], newCounts: [String: Int], tab: ConversationTab)
+        -> [ConversationRow] {
+        conversations.filter(tab.includes).map { row(for: $0, newCount: newCounts[$0.id] ?? 0) }
+    }
+
     public static func title(of conversation: ConversationSummary) -> String {
         switch conversation.kind {
         case .group:
@@ -71,6 +84,19 @@ public enum ListArrangement {
         }
     }
 
+    static func acrossMachines(_ machines: [RowSection], mode: ListMode) -> [RowSection] {
+        guard mode == .recent else { return machines }
+        let rows = machines.flatMap(\.rows).sorted { lhs, rhs in
+            switch (lhs.lastAt, rhs.lastAt) {
+            case let (left?, right?): left == right ? byTitle(lhs, rhs) : left > right
+            case (.some, nil): true
+            case (nil, .some): false
+            case (nil, nil): byTitle(lhs, rhs)
+            }
+        }
+        return rows.isEmpty ? [] : [RowSection(id: "recent", title: nil, rows: rows)]
+    }
+
     private static func row(for conversation: ConversationSummary, newCount: Int) -> ConversationRow {
         let flagged = conversation.last?.flagged == true
         return ConversationRow(
@@ -81,7 +107,8 @@ public enum ListArrangement {
             preview: flagged ? Formatting.screeningWarning : conversation.last?.preview,
             flagged: flagged,
             lastAt: conversation.last?.createdAt,
-            newCount: newCount
+            newCount: newCount,
+            machine: nil
         )
     }
 

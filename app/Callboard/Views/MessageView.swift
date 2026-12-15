@@ -4,6 +4,7 @@ import SwiftUI
 struct MessageView: View {
     let message: ChatMessage
     let quote: ReplyQuote?
+    let attachmentSource: AttachmentSource
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
@@ -75,16 +76,14 @@ struct MessageView: View {
         }
     }
 
-    private func displayName(_ attachment: AttachmentInfo) -> String {
-        AttachmentNaming.safeFilename(attachment.filename, fallback: attachment.id)
-    }
-
     private func attachmentButton(_ attachment: AttachmentInfo) -> some View {
         Button {
-            AttachmentOpener.open(attachment)
+            AttachmentOpener.open(attachment, from: attachmentSource)
         } label: {
             Label {
-                Text(verbatim: "\(displayName(attachment)) (\(attachment.size.formatted(.byteCount(style: .file))))")
+                Text(
+                    verbatim: "\(AttachmentOpener.filename(of: attachment)) (\(attachment.size.formatted(.byteCount(style: .file))))"
+                )
             } icon: {
                 Image(systemName: "paperclip")
             }
@@ -93,7 +92,7 @@ struct MessageView: View {
         .help(attachment.mediaType)
         .contextMenu {
             Button("Save As…") {
-                AttachmentOpener.saveAs(attachment)
+                AttachmentOpener.saveAs(attachment, from: attachmentSource)
             }
         }
     }
@@ -113,7 +112,7 @@ private enum RenderedBodies {
     }()
 
     static func rendered(_ message: ChatMessage) -> AttributedString {
-        let key = message.id as NSString
+        let key = message.body as NSString
         if let hit = cache.object(forKey: key) { return hit.value }
         let value = MessageMarkdown.render(message.body)
         cache.setObject(Box(value), forKey: key)

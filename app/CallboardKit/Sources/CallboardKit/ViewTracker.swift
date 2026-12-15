@@ -28,6 +28,11 @@ public struct ViewMark: Codable, Sendable, Equatable {
         saved = defaults.data(forKey: key).flatMap { try? JSONDecoder().decode(Saved.self, from: $0) } ?? Saved()
     }
 
+    public convenience init(defaults: UserDefaults, command: CallboardCommand) {
+        let key = command.host.map { "viewMarks.host.\($0.destination)" } ?? "viewMarks"
+        self.init(defaults: defaults, key: key)
+    }
+
     public func begin(store: String, snapshot: [ConversationSummary]) {
         self.store = store
         guard !saved.baselines.contains(store), !snapshot.isEmpty else { return }
@@ -61,13 +66,14 @@ public struct ViewMark: Codable, Sendable, Equatable {
     }
 
     static func newCount(for conversation: ConversationSummary, mark: ViewMark?, hasBaseline: Bool) -> Int {
-        guard let mark else { return hasBaseline ? conversation.messages : 0 }
-        guard mark.firstSeq == conversation.firstSeq else { return conversation.messages }
-        return max(0, conversation.messages - mark.messages)
+        let messages = max(0, conversation.messages)
+        guard let mark else { return hasBaseline ? messages : 0 }
+        guard mark.firstSeq == conversation.firstSeq else { return messages }
+        return max(0, messages - max(0, mark.messages))
     }
 
     private static func mark(of conversation: ConversationSummary) -> ViewMark {
-        ViewMark(firstSeq: conversation.firstSeq, messages: conversation.messages)
+        ViewMark(firstSeq: conversation.firstSeq, messages: max(0, conversation.messages))
     }
 
     private func persist() {

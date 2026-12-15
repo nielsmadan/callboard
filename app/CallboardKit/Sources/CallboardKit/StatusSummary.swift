@@ -16,6 +16,9 @@ public struct StatusSummary: Equatable, Sendable {
         case let .reconnecting(reason):
             description = "Callboard, \(count); reconnecting: \(reason)"
             needsAttention = true
+        case let .partialFailure(reason):
+            description = "Callboard, \(count); \(reason)"
+            needsAttention = true
         case let .failed(reason):
             description = "Callboard is not watching: \(reason)"
             needsAttention = true

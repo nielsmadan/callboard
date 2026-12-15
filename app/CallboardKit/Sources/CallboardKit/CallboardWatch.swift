@@ -7,25 +7,28 @@ public protocol EventSource: Sendable {
 
 public struct CallboardWatch: EventSource {
     static let maxLineBytes = 64 * 1024 * 1024
+    fileprivate static let maxRemoteEvents = 512
 
     private let command: CallboardCommand
     private let interval: Double
+    private let startupTimeout: Duration
 
-    public init(command: CallboardCommand, interval: Double = 0.25) {
+    public init(command: CallboardCommand, interval: Double = 0.25, startupTimeout: Duration = .seconds(35)) {
         self.command = command
         self.interval = interval
+        self.startupTimeout = startupTimeout
     }
 
     public func events() -> AsyncThrowingStream<WatchEvent, Error> {
         let (stream, continuation) = AsyncThrowingStream.makeStream(
             of: WatchEvent.self,
             throwing: Error.self,
-            bufferingPolicy: .unbounded
+            bufferingPolicy: command.host == nil ? .unbounded : .bufferingOldest(Self.maxRemoteEvents)
         )
         let session = WatchSession(
-            command: command,
-            arguments: ["admin", "watch", "--json", "--interval", String(interval)],
+            invocation: command.invocation(["admin", "watch", "--json", "--interval", String(interval)]),
             lineLimit: Self.maxLineBytes,
+            isRemote: command.host != nil,
             continuation: continuation
         )
         continuation.onTermination = { termination in
@@ -33,7 +36,7 @@ public struct CallboardWatch: EventSource {
                 if case .cancelled = termination { session.cancel() } else { session.stop() }
             }
         }
-        session.start()
+        session.start(startupTimeout: command.host == nil ? nil : startupTimeout)
         return stream
     }
 }
@@ -86,6 +89,8 @@ private final class WatchSession: Sendable {
         var stopping = false
         var cancelled = false
         var concluded = false
+        var receivedSnapshot = false
+        var queuedSizes: [Int] = []
 
         var accepting: Bool {
             !concluded && !cancelled && failure == nil
@@ -98,24 +103,24 @@ private final class WatchSession: Sendable {
     private let stdoutPipe = Pipe()
     private let stderrPipe = Pipe()
     private let continuation: AsyncThrowingStream<WatchEvent, Error>.Continuation
+    private let isRemote: Bool
 
     init(
-        command: CallboardCommand,
-        arguments: [String],
+        invocation: CommandInvocation,
         lineLimit: Int,
+        isRemote: Bool,
         continuation: AsyncThrowingStream<WatchEvent, Error>.Continuation
     ) {
         state = Mutex(State(splitter: LineSplitter(limit: lineLimit)))
+        self.isRemote = isRemote
         self.continuation = continuation
-        process.executableURL = command.executable
-        process.arguments = arguments
-        process.environment = command.processEnvironment
+        invocation.configure(process)
         process.standardInput = stdinPipe
         process.standardOutput = stdoutPipe
         process.standardError = stderrPipe
     }
 
-    func start() {
+    func start(startupTimeout: Duration?) {
         process.terminationHandler = { [self] finished in
             exited(finished.terminationStatus)
         }
@@ -143,7 +148,23 @@ private final class WatchSession: Sendable {
             state.launched = true
             return state.stopping && !state.exited
         }
-        if stoppedWhileLaunching { escalate() }
+        if stoppedWhileLaunching {
+            escalate()
+        } else if let startupTimeout {
+            Task { [weak self] in
+                guard await (try? Task.sleep(for: startupTimeout)) != nil else { return }
+                self?.checkStartupDeadline()
+            }
+        }
+    }
+
+    private func checkStartupDeadline() {
+        let stalled = state.withLock { state -> Bool in
+            guard !state.receivedSnapshot, !state.exited, !state.stopping, state.accepting else { return false }
+            state.failure = .thrown(CallboardError.timedOut(command: Self.name))
+            return true
+        }
+        if stalled { stop() }
     }
 
     func cancel() {
@@ -210,13 +231,40 @@ private final class WatchSession: Sendable {
         for piece in pieces {
             switch event(from: piece) {
             case let .success(event):
-                if let event { continuation.yield(event) }
+                if let event, case let .line(line) = piece {
+                    if case .snapshot = event { state.receivedSnapshot = true }
+                    if exceedsQueueBudget(continuation.yield(event), bytes: line.count, state: &state) {
+                        state.failure = .thrown(CallboardError.watchBacklog)
+                        return true
+                    }
+                }
             case let .failure(failure):
                 state.failure = failure
                 return true
             }
         }
         return false
+    }
+
+    private func exceedsQueueBudget(
+        _ result: AsyncThrowingStream<WatchEvent, Error>.Continuation.YieldResult,
+        bytes: Int,
+        state: inout State
+    ) -> Bool {
+        guard isRemote else { return false }
+        switch result {
+        case .dropped:
+            return true
+        case .terminated:
+            return false
+        case let .enqueued(remainingCapacity):
+            state.queuedSizes.append(bytes)
+            let consumed = state.queuedSizes.count - (CallboardWatch.maxRemoteEvents - remainingCapacity)
+            if consumed > 0 { state.queuedSizes.removeFirst(consumed) }
+            return state.queuedSizes.reduce(0, +) > CallboardWatch.maxLineBytes
+        @unknown default:
+            return false
+        }
     }
 
     private func event(from piece: LineSplitter.Piece) -> Result<WatchEvent?, Failure> {

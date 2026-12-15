@@ -19,8 +19,7 @@ User guides:
 
 App:
 
-- [The Callboard app](app.md): the macOS viewer, how it talks to callboard, the demo store and
-  troubleshooting.
+- The macOS viewer, SSH setup, the demo store and troubleshooting. [The Callboard app](app.md)
 
 For agents:
 
@@ -59,6 +58,7 @@ For builders:
   as running, and how a shared group resolves them. In the code, `mentions.broadcast` picks the
   word, `identity.running_routes` asks bellhop before the write, and `store.running_agents`
   matches routes.
+- Why the app keeps independent views of each observed store. [0012 — Observe remote stores over SSH](decisions/0012-app-remote-stores.md)
 - [Loadout snippets](handoff/loadout-snippets.md): installing the skill and allowing the commands
   through loadout; proposed, not applied.
 - [Live smoke](tests/smoke.md): the end-to-end run against real agents, and its record.

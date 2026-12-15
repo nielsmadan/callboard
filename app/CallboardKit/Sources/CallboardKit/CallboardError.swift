@@ -9,6 +9,8 @@ public enum CallboardError: LocalizedError, Equatable {
     case timedOut(command: String)
     case streamEnded(exitCode: Int32, standardError: String)
     case relativeStoreFolder(String)
+    case attachmentSizeMismatch
+    case watchBacklog
 
     public var isTerminal: Bool {
         switch self {
@@ -16,7 +18,7 @@ public enum CallboardError: LocalizedError, Equatable {
             true
         case let .commandFailed(_, _, code, _):
             code == "usage" || code == "schema_too_new" || code == "invalid_environment"
-        case .launchFailed, .malformedOutput, .timedOut, .streamEnded:
+        case .launchFailed, .malformedOutput, .timedOut, .streamEnded, .attachmentSizeMismatch, .watchBacklog:
             false
         }
     }
@@ -46,6 +48,10 @@ public enum CallboardError: LocalizedError, Equatable {
             "callboard stopped watching (exit \(exitCode)): \(standardError)"
         case let .relativeStoreFolder(folder):
             "the store folder must be an absolute path; got \(folder)"
+        case .attachmentSizeMismatch:
+            "the downloaded file size does not match the attachment"
+        case .watchBacklog:
+            "callboard sent updates faster than the app could read them"
         }
     }
 }

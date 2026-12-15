@@ -39,7 +39,7 @@ final class StatusBarManager {
     private func observeStatus() {
         withObservationTracking {
             let model = AppModel.shared
-            apply(StatusSummary(totalNew: model.chats?.totalNew ?? 0, state: model.feedState))
+            apply(StatusSummary(totalNew: model.fleet?.totalNew ?? 0, state: model.feedState))
         } onChange: { [weak self] in
             DispatchQueue.main.async { self?.observeStatus() }
         }

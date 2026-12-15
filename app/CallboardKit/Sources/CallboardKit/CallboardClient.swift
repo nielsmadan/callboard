@@ -50,9 +50,9 @@ public struct CallboardClient: CallboardReading {
             try Task.checkCancellation()
             let end = min(start + Self.statusLimit, ids.count)
             do {
+                let arguments = ["admin", "message-status", conversationId] + ids[start ..< end] + ["--json"]
                 let output = try await ProcessRunner.run(
-                    command,
-                    arguments: ["admin", "message-status", conversationId] + ids[start ..< end] + ["--json"],
+                    command.invocation(arguments),
                     name: "admin message-status",
                     timeout: timeout
                 )
@@ -68,9 +68,9 @@ public struct CallboardClient: CallboardReading {
     private func readHistory(conversationId: String, before: Int64?, limit: Int, options: [String]) async throws
         -> ProcessOutput {
         let before = before.map { ["--before", String($0)] } ?? []
+        let arguments = ["admin", "history", conversationId, "--limit", String(limit)] + before + options + ["--json"]
         return try await ProcessRunner.run(
-            command,
-            arguments: ["admin", "history", conversationId, "--limit", String(limit)] + before + options + ["--json"],
+            command.invocation(arguments),
             name: "admin history",
             timeout: timeout
         )

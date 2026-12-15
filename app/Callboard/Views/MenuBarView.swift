@@ -11,7 +11,7 @@ extension AppSection {
     @MainActor
     func newCount(in model: AppModel) -> Int {
         switch self {
-        case .chats: model.chats?.totalNew ?? 0
+        case .chats: model.fleet?.totalNew ?? 0
         }
     }
 }
@@ -22,6 +22,9 @@ struct MenuBarView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
+            MachinePicker()
+                .padding(.horizontal, 8)
+            Divider()
             ForEach(AppSection.allCases, id: \.self) { section in
                 sectionRow(section)
             }
@@ -68,7 +71,7 @@ struct MenuBarView: View {
         switch model.feedState {
         case .starting: "Connecting…"
         case .live: "Connected"
-        case let .reconnecting(message), let .failed(message): message
+        case let .reconnecting(message), let .partialFailure(message), let .failed(message): message
         }
     }
 }

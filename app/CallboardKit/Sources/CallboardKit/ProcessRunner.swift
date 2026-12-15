@@ -3,6 +3,7 @@ import Synchronization
 
 struct ProcessOutput: Sendable, Equatable {
     let stdout: Data
+    let bytesWritten: Int64
     let stderr: Data
     let exitCode: Int32
     let diedBySignal: Bool
@@ -12,16 +13,28 @@ enum ProcessRunner {
     static let maxStdoutBytes = 64 * 1024 * 1024
     static let killGrace = Duration.seconds(1)
 
+    enum Output: Sendable {
+        case capture
+        case file(FileHandle, size: Int64)
+    }
+
     static func run(
-        _ command: CallboardCommand,
-        arguments: [String],
+        _ invocation: CommandInvocation,
         name: String,
-        timeout: Duration
+        timeout: Duration,
+        output: Output = .capture
     ) async throws -> ProcessOutput {
-        let execution = Execution(command: command, arguments: arguments, name: name)
+        let execution = Execution(invocation: invocation, name: name, output: output)
         let watchdog = Task {
-            try await Task.sleep(for: timeout)
-            execution.fail(CallboardError.timedOut(command: name))
+            var deadline = ContinuousClock.now + timeout
+            while !Task.isCancelled {
+                try await Task.sleep(until: deadline, clock: .continuous)
+                guard let activity = execution.lastWrite, activity + timeout > .now else {
+                    execution.fail(CallboardError.timedOut(command: name))
+                    return
+                }
+                deadline = activity + timeout
+            }
         }
         defer { watchdog.cancel() }
         return try await withTaskCancellationHandler {
@@ -37,6 +50,8 @@ enum ProcessRunner {
 private final class Execution: Sendable {
     private struct State {
         var stdout = Data()
+        var bytesWritten: Int64 = 0
+        var lastWrite: ContinuousClock.Instant?
         var stderr = Data()
         var stdoutOpen = true
         var stderrOpen = true
@@ -53,15 +68,19 @@ private final class Execution: Sendable {
     private let stdoutPipe = Pipe()
     private let stderrPipe = Pipe()
     private let name: String
+    private let output: ProcessRunner.Output
 
-    init(command: CallboardCommand, arguments: [String], name: String) {
+    init(invocation: CommandInvocation, name: String, output: ProcessRunner.Output) {
         self.name = name
-        process.executableURL = command.executable
-        process.arguments = arguments
-        process.environment = command.processEnvironment
+        self.output = output
+        invocation.configure(process)
         process.standardInput = FileHandle.nullDevice
         process.standardOutput = stdoutPipe
         process.standardError = stderrPipe
+    }
+
+    var lastWrite: ContinuousClock.Instant? {
+        state.withLock(\.lastWrite)
     }
 
     func start(_ continuation: CheckedContinuation<ProcessOutput, any Error>) {
@@ -120,27 +139,41 @@ private final class Execution: Sendable {
     }
 
     private func receive(_ data: Data, isStdout: Bool) {
-        let overflow = state.withLock { state -> Bool in
-            guard state.failure == nil else { return false }
+        let failure = state.withLock { state -> (any Error)? in
+            guard state.failure == nil else { return nil }
             if data.isEmpty {
                 if isStdout { state.stdoutOpen = false } else { state.stderrOpen = false }
-                return false
+                return nil
             }
-            if isStdout {
-                state.stdout.append(data)
-                return state.stdout.count > ProcessRunner.maxStdoutBytes
-            }
+            if isStdout { return receiveStdout(data, into: &state) }
             StandardError.append(data, to: &state.stderr)
-            return false
+            return nil
         }
         if data.isEmpty { (isStdout ? stdoutPipe : stderrPipe).fileHandleForReading.readabilityHandler = nil }
-        if overflow {
-            fail(CallboardError.malformedOutput(
-                command: name,
-                detail: "stdout is larger than \(ProcessRunner.maxStdoutBytes >> 20) MB"
-            ))
-        }
+        if let failure { fail(failure) }
         finishIfDone()
+    }
+
+    private func receiveStdout(_ data: Data, into state: inout State) -> (any Error)? {
+        switch output {
+        case .capture:
+            guard data.count <= ProcessRunner.maxStdoutBytes - state.stdout.count else {
+                return CallboardError.malformedOutput(
+                    command: name, detail: "stdout is larger than \(ProcessRunner.maxStdoutBytes >> 20) MB"
+                )
+            }
+            state.stdout.append(data)
+        case let .file(file, size):
+            guard Int64(data.count) <= size - state.bytesWritten else { return CallboardError.attachmentSizeMismatch }
+            do {
+                try file.write(contentsOf: data)
+            } catch {
+                return error
+            }
+            state.bytesWritten += Int64(data.count)
+            state.lastWrite = .now
+        }
+        return nil
     }
 
     private func terminated(_ status: Int32, bySignal: Bool) {
@@ -160,6 +193,7 @@ private final class Execution: Sendable {
             if let failure = state.failure { return .failure(failure) }
             return .success(ProcessOutput(
                 stdout: state.stdout,
+                bytesWritten: state.bytesWritten,
                 stderr: state.stderr,
                 exitCode: state.exitCode,
                 diedBySignal: state.diedBySignal
@@ -197,12 +231,6 @@ enum StandardError {
         // swiftlint:disable:next optional_data_string_conversion
         let text = String(decoding: buffer, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
         return String(text.suffix(500))
-    }
-}
-
-extension CallboardCommand {
-    var processEnvironment: [String: String] {
-        ProcessInfo.processInfo.environment.merging(environment) { $1 }
     }
 }
 

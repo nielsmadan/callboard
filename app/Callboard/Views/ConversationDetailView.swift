@@ -4,6 +4,8 @@ import SwiftUI
 struct ConversationDetailView: View {
     let conversation: ConversationSummary
     let thread: ThreadState
+    let machine: String?
+    let attachmentSource: AttachmentSource
     let loadOlder: () -> Void
     let retry: () -> Void
 
@@ -42,7 +44,7 @@ struct ConversationDetailView: View {
 
     private var subtitle: String {
         let members = conversation.members.joined(separator: ", ")
-        return conversation.project.map { "\(members) · \($0)" } ?? members
+        return [machine, members, conversation.project].compactMap(\.self).joined(separator: " · ")
     }
 
     private var messages: some View {
@@ -63,7 +65,11 @@ struct ConversationDetailView: View {
                     }
                 }
                 ForEach(thread.messages) { message in
-                    MessageView(message: message, quote: Formatting.replyQuote(for: message, in: thread.messages))
+                    MessageView(
+                        message: message,
+                        quote: Formatting.replyQuote(for: message, in: thread.messages),
+                        attachmentSource: attachmentSource
+                    )
                 }
             }
             .padding(16)

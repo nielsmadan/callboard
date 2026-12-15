@@ -16,35 +16,38 @@ private extension FeedConfiguration {
 final class AppModel {
     static let shared = AppModel()
 
-    private(set) var chats: ChatStore?
-    private(set) var executable: Resolution?
-    private var configurationProblem: CallboardError?
+    private struct Configuration: Equatable {
+        let local: FeedConfiguration?
+        let remote: [RemoteHost]
+    }
+
+    private(set) var fleet: Fleet?
+    private(set) var machines = MachineSettings(hosts: [], choice: .local)
+    private var executable: Resolution?
+    private var localSettings: FeedConfiguration?
     var isViewing = false {
-        didSet { chats?.isViewing = isViewing }
+        didSet { fleet?.isViewing = isViewing }
     }
 
     @ObservationIgnored private let defaults: UserDefaults
-    @ObservationIgnored private let tracker: LocalViewTracker
-    @ObservationIgnored private var configuration: FeedConfiguration?
-    @ObservationIgnored private var feed: Task<Void, Never>?
+    @ObservationIgnored private var configuration: Configuration?
+    @ObservationIgnored private var localRecovery: Task<Void, Never>?
+    @ObservationIgnored private var savingMachines = false
 
     private init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
-        tracker = LocalViewTracker(defaults: defaults, key: AppStorageKeys.viewMarks)
     }
 
     var feedState: FeedState {
-        if let configurationProblem {
-            return .failed(configurationProblem.localizedDescription)
-        }
-        if case let .notFound(searched) = executable {
-            return .failed(CallboardError.executableNotFound(searched: searched).localizedDescription)
-        }
-        return chats?.state ?? .starting
+        fleet?.state ?? .starting
     }
 
+    var remoteHosts: [RemoteHost] { machines.hosts }
+    var machineChoice: MachineChoice { machines.choice }
+
     var showsInstallHint: Bool {
-        configurationProblem?.pointsToExecutable ?? true
+        let localOnly = machineChoice == .local || (machineChoice == .all && remoteHosts.isEmpty)
+        return localOnly && (localSettings?.problem?.pointsToExecutable ?? true)
     }
 
     var executablePath: String? {
@@ -63,18 +66,66 @@ final class AppModel {
         applyConfiguration()
     }
 
+    func showMachine(_ choice: MachineChoice) {
+        defaults.set(choice.rawValue, forKey: AppStorageKeys.machineChoice)
+        applyConfiguration()
+        fleet?.retryFailed()
+    }
+
+    func saveMachines(_ settings: MachineSettings) {
+        guard let data = try? JSONEncoder().encode(settings.hosts) else { return }
+        savingMachines = true
+        defaults.set(data, forKey: AppStorageKeys.remoteHosts)
+        defaults.set(settings.choice.rawValue, forKey: AppStorageKeys.machineChoice)
+        savingMachines = false
+        applyConfiguration()
+    }
+
     private func applyConfiguration() {
-        let next = FeedConfiguration(defaults: defaults)
+        guard !savingMachines else { return }
+        let machines = MachineSettings(
+            savedHosts: defaults.data(forKey: AppStorageKeys.remoteHosts),
+            savedChoice: defaults.string(forKey: AppStorageKeys.machineChoice)
+        )
+        if self.machines != machines { self.machines = machines }
+
+        let settings = FeedConfiguration(defaults: defaults)
+        let next = Configuration(local: machines.includesLocal ? settings : nil, remote: machines.selectedHosts)
+        if localSettings != settings || (next != configuration && next.local != nil) {
+            localSettings = settings
+            executable = Self.resolve(settings)
+        }
         guard next != configuration else { return }
         configuration = next
-        report(Self.resolve(next))
-        configurationProblem = next.problem
-        let previous = feed
-        previous?.cancel()
-        feed = Task {
-            await previous?.value
-            guard !Task.isCancelled else { return }
-            await run(next)
+        startFleet(next)
+    }
+
+    private func startFleet(_ configuration: Configuration) {
+        let local = configuration.local.flatMap { settings -> MachineFeed? in
+            guard settings.problem == nil, case let .found(url) = executable else { return nil }
+            return makeFeed(command: CallboardCommand(executable: url, environment: settings.environment))
+        }
+        let problem = configuration.local.flatMap { settings -> String? in
+            if let error = settings.problem { return error.localizedDescription }
+            if case let .notFound(searched) = executable {
+                return CallboardError.executableNotFound(searched: searched).localizedDescription
+            }
+            return nil
+        }
+        let remotes = configuration.remote.map { makeFeed(command: CallboardCommand(ssh: $0)) }
+        let next = fleet ?? Fleet()
+        next.update(local.map { [$0] + remotes } ?? remotes, localFailure: problem)
+        next.isViewing = isViewing
+        next.start()
+        fleet = next
+        if let problem { LogManager.log(.error, .feed, problem) }
+        localRecovery?.cancel()
+        localRecovery = nil
+        if local == nil, let settings = configuration.local, settings.problem == nil {
+            localRecovery = Task { [weak self] in
+                guard let recovered = await self?.recoverLocal(settings), !Task.isCancelled else { return }
+                next.update([recovered] + remotes)
+            }
         }
     }
 
@@ -87,44 +138,24 @@ final class AppModel {
         )
     }
 
-    private func report(_ resolution: Resolution) {
-        guard resolution != executable else { return }
-        executable = resolution
-        if case .notFound = resolution {
-            chats = nil
-            LogManager.log(.error, .feed, feedState.message ?? "callboard was not found")
-        }
-    }
-
-    private func run(_ configuration: FeedConfiguration) async {
-        if let problem = configuration.problem {
-            chats = nil
-            LogManager.log(.error, .feed, problem.localizedDescription)
-            return
-        }
+    private func recoverLocal(_ configuration: FeedConfiguration) async -> MachineFeed? {
         guard let url = await ExecutableLocator.awaitExecutable(
             every: .seconds(5),
             resolve: { Self.resolve(configuration) },
-            report: { self.report($0) }
-        ) else { return }
-        let command = CallboardCommand(executable: url, environment: configuration.environment)
+            report: { resolution in
+                if self.executable != resolution { self.executable = resolution }
+            }
+        ) else { return nil }
+        return makeFeed(command: CallboardCommand(executable: url, environment: configuration.environment))
+    }
+
+    private func makeFeed(command: CallboardCommand) -> MachineFeed {
+        let tracker = LocalViewTracker(defaults: defaults, command: command)
         let store = ChatStore(
             reader: CallboardClient(command: command),
             source: CallboardWatch(command: command),
             tracker: tracker
         )
-        store.isViewing = isViewing
-        chats = store
-        LogManager.log(.info, .feed, "watching with \(url.path)")
-        await store.run()
-    }
-}
-
-extension FeedState {
-    var message: String? {
-        switch self {
-        case .starting, .live: nil
-        case let .reconnecting(message), let .failed(message): message
-        }
+        return MachineFeed(store: store, command: command)
     }
 }

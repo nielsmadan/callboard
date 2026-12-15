@@ -5,6 +5,7 @@ public enum FeedState: Equatable, Sendable {
     case starting
     case live
     case reconnecting(String)
+    case partialFailure(String)
     case failed(String)
 }
 
@@ -82,7 +83,7 @@ public struct ThreadState: Equatable, Sendable {
     }
 
     public var totalNew: Int {
-        conversations.filter(ConversationTab.chats.includes).reduce(0) { $0 + newCount(for: $1.id) }
+        BadgeText.total(conversations.lazy.filter(ConversationTab.chats.includes).map { self.newCount(for: $0.id) })
     }
 
     public func newCount(for conversationId: String) -> Int {
@@ -93,6 +94,10 @@ public struct ThreadState: Equatable, Sendable {
         ListArrangement.sections(conversations, newCounts: newCounts, mode: mode, tab: tab)
     }
 
+    func rows() -> [ConversationRow] {
+        ListArrangement.rows(conversations, newCounts: newCounts, tab: tab)
+    }
+
     public func show(_ tab: ConversationTab) {
         guard tab != self.tab else { return }
         self.tab = tab
@@ -101,6 +106,7 @@ public struct ThreadState: Equatable, Sendable {
     }
 
     public func run() async {
+        if case .failed = state { state = .starting }
         let clock = ContinuousClock()
         var attempt = 0
         defer { reload?.cancel() }
@@ -109,6 +115,7 @@ public struct ThreadState: Equatable, Sendable {
             let reason: String
             do {
                 for try await event in source.events() {
+                    if Task.isCancelled { return }
                     if case .snapshot = event, liveSince == nil { liveSince = clock.now }
                     apply(event)
                 }
@@ -149,13 +156,12 @@ public struct ThreadState: Equatable, Sendable {
         let epoch = pagingEpoch
         let revision = snapshotStatusCursor
         historyRequests += 1
-        defer { finishHistory() }
+        defer { finishPage(generation: token, epoch: epoch) }
         do {
             let page = try await readPage(conversationId, before: nil)
             guard token == generation, epoch == pagingEpoch, isEligible(conversationId) else { return }
             loadingSelection = false
             thread = Self.trimmed(Self.merging(withCurrentStatus(page), into: thread), limit: loadedLimit)
-            thread.loading = false
             if isViewing { markSelectedViewed() }
             if revision != snapshotStatusCursor {
                 _ = try await refreshStatuses(page.messages.map(\.id), in: conversationId, token: token)
@@ -163,7 +169,6 @@ public struct ThreadState: Equatable, Sendable {
         } catch {
             guard token == generation, epoch == pagingEpoch else { return }
             loadingSelection = false
-            thread.loading = false
             thread.more = true
             thread.error = error.localizedDescription
         }
@@ -177,14 +182,13 @@ public struct ThreadState: Equatable, Sendable {
         thread.loading = true
         thread.error = nil
         historyRequests += 1
-        defer { finishHistory() }
+        defer { finishPage(generation: token, epoch: epoch) }
         do {
             let page = try await readPage(selectedId, before: first.seq)
             guard token == generation, epoch == pagingEpoch else { return }
             thread.messages = Self.union(withCurrentStatus(page).messages, thread.messages)
             thread.more = page.more
             loadedLimit = max(loadedLimit, thread.messages.count)
-            thread.loading = false
             if revision != snapshotStatusCursor {
                 let ids = page.messages.map(\.id)
                 if try await !refreshStatuses(ids, in: selectedId, token: token) {
@@ -195,7 +199,6 @@ public struct ThreadState: Equatable, Sendable {
             }
         } catch {
             guard token == generation, epoch == pagingEpoch else { return }
-            thread.loading = false
             thread.error = error.localizedDescription
         }
     }
@@ -299,6 +302,11 @@ public struct ThreadState: Equatable, Sendable {
         if historyRequests == 0 { statusDuringHistory.removeAll() }
     }
 
+    private func finishPage(generation: Int, epoch: Int) {
+        finishHistory()
+        if generation == self.generation, epoch == pagingEpoch { thread.loading = false }
+    }
+
     private func readPage(_ conversationId: String, before: Int64?) async throws -> MessagePage {
         try Task.checkCancellation()
         return try await reader.messages(conversationId: conversationId, before: before, limit: Self.pageSize)
@@ -383,7 +391,7 @@ public struct ThreadState: Equatable, Sendable {
         conversations.first { $0.id == conversationId }.map(tab.includes) ?? true
     }
 
-    private func clearSelection() {
+    func clearSelection() {
         generation += 1
         reload?.cancel()
         loadingSelection = false

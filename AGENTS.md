@@ -51,8 +51,8 @@ emit never raises. `callboard log` reads it. What a ring did is in bellhop's tra
 
 ## App
 
-`app/` holds the macOS menu bar app, which only observes through `callboard admin ... --json`: the
-`Callboard` target (windows, menu bar) and the `CallboardKit` package (everything testable).
+`app/` holds the macOS menu bar app. It reads through `callboard admin ... --json` locally or
+over SSH. The `Callboard` target holds the windows and menu bar. `CallboardKit` holds testable logic.
 Run it through `just app <recipe>` (`setup`, `check`, `build`, `demo`; `run` launches the app, so
 leave that to the user). `just check` and `just coverage` never build it, but they compare the
 kit's JSON fixtures with `tests/golden/` and run the demo script; `just app check` builds and

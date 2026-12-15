@@ -121,9 +121,9 @@ See the [setup and threshold guide](docs/user/security.md).
 
 ## The app
 
-`app/` holds a macOS menu bar app that shows local participants' direct and group chats, with
-archived ones in their own tab, and unread counts. `just app demo` seeds a store to try it on. See
-[The Callboard app](docs/app.md).
+`app/` holds a macOS menu bar app for direct and group chats on This Mac and on machines you
+connect over SSH. It shows unread counts and has an Archive tab. `just app demo` seeds a store
+to try it on. [The Callboard app](docs/app.md)
 
 ## Documentation
 

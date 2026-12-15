@@ -35,7 +35,6 @@ struct ChatsView: View {
         controlActiveState == .key
     }
 
-    @State private var selecting: Task<Void, Never>?
     @State private var isWindowVisible = true
     @State private var isScreenAsleep = false
     @State private var isScreenLocked = false
@@ -57,16 +56,22 @@ struct ChatsView: View {
     var body: some View {
         FeedStatusView(
             state: model.feedState,
-            store: model.chats?.store,
-            isEmpty: model.chats?.allChats.isEmpty ?? true,
+            store: model.fleet?.storeDescription,
+            isEmpty: model.fleet?.isEmpty ?? true,
             executablePath: model.executablePath,
-            showsInstallHint: model.showsInstallHint
-        ) {
-            if let chats = model.chats {
-                split(chats)
+            showsInstallHint: model.showsInstallHint,
+            canRetry: model.fleet?.canRetry ?? false,
+            retry: { model.fleet?.retryFailed() },
+            content: {
+                if let fleet = model.fleet {
+                    split(fleet)
+                }
             }
-        }
+        )
         .frame(minWidth: 640, minHeight: 400)
+        .toolbar {
+            ToolbarItem(placement: .primaryAction) { MachinePicker() }
+        }
         .keyWindowShortcutContext(ShortcutCenter.shared.chatsContext, isActive: isKey) { action, _ in
             perform(action)
         }
@@ -94,41 +99,42 @@ struct ChatsView: View {
         }
     }
 
-    private func split(_ chats: ChatStore) -> some View {
-        let sections = chats.sections(mode: listMode)
+    private func split(_ fleet: Fleet) -> some View {
+        let sections = fleet.sections(mode: listMode)
         return NavigationSplitView {
             ConversationListView(
                 sections: sections,
                 mode: listMode,
-                selection: Binding(get: { chats.selectedId }, set: { select($0, in: chats) })
+                selection: Binding(get: { fleet.selectedId }, set: { select($0, in: fleet) })
             )
             .overlay {
                 if sections.isEmpty {
-                    ContentUnavailableView(chats.tab.emptyTitle, systemImage: chats.tab.symbol)
+                    ContentUnavailableView(fleet.tab.emptyTitle, systemImage: fleet.tab.symbol)
                 }
             }
             .safeAreaInset(edge: .top, spacing: 0) {
-                tabPicker(chats)
+                tabPicker(fleet)
             }
             .navigationSplitViewColumnWidth(min: 220, ideal: 280, max: 420)
         } detail: {
-            if let selectedId = chats.selectedId,
-               let conversation = chats.conversations.first(where: { $0.id == selectedId }) {
+            if let selected = fleet.selected {
                 ConversationDetailView(
-                    conversation: conversation,
-                    thread: chats.thread,
-                    loadOlder: { Task { await chats.loadOlder() } },
-                    retry: { Task { await chats.select(selectedId) } }
+                    conversation: selected.conversation,
+                    thread: selected.thread,
+                    machine: selected.machine,
+                    attachmentSource: selected.attachments,
+                    loadOlder: { Task { await fleet.loadOlder() } },
+                    retry: { select(selected.id, in: fleet, retry: true) }
                 )
-                .id(selectedId)
+                .id(selected.id)
             } else {
                 ContentUnavailableView("Select a conversation", systemImage: "bubble.left.and.bubble.right")
             }
         }
     }
 
-    private func tabPicker(_ chats: ChatStore) -> some View {
-        Picker("Conversations", selection: Binding(get: { chats.tab }, set: { show($0, in: chats) })) {
+    private func tabPicker(_ fleet: Fleet) -> some View {
+        Picker("Conversations", selection: Binding(get: { fleet.tab }, set: { show($0, in: fleet) })) {
             ForEach(ConversationTab.allCases, id: \.self) { tab in
                 Text(tab.title).tag(tab)
             }
@@ -139,17 +145,14 @@ struct ChatsView: View {
         .padding(.vertical, 6)
     }
 
-    private func show(_ tab: ConversationTab, in chats: ChatStore) {
-        guard tab != chats.tab else { return }
-        selecting?.cancel()
-        selecting = nil
-        chats.show(tab)
+    private func show(_ tab: ConversationTab, in fleet: Fleet) {
+        guard tab != fleet.tab else { return }
+        fleet.show(tab)
     }
 
-    private func select(_ conversationId: String?, in chats: ChatStore) {
-        guard conversationId != chats.selectedId else { return }
-        selecting?.cancel()
-        selecting = Task { await chats.select(conversationId) }
+    private func select(_ conversationId: String?, in fleet: Fleet, retry: Bool = false) {
+        guard retry || conversationId != fleet.selectedId else { return }
+        Task { await fleet.select(conversationId) }
     }
 
     private func perform(_ action: ChatsAction) {
@@ -167,23 +170,38 @@ struct ChatsView: View {
         case .nextWithNew:
             selectNextWithNew()
         case .loadOlder:
-            if let chats = model.chats {
-                Task { await chats.loadOlder() }
+            if let fleet = model.fleet {
+                Task { await fleet.loadOlder() }
             }
         }
     }
 
     private func move(by offset: Int) {
-        guard let chats = model.chats,
-              let target = ListNavigation.step(from: chats.selectedId, by: offset, in: chats.sections(mode: listMode))
+        guard let fleet = model.fleet,
+              let target = ListNavigation.step(from: fleet.selectedId, by: offset, in: fleet.sections(mode: listMode))
         else { return }
-        select(target, in: chats)
+        select(target, in: fleet)
     }
 
     private func selectNextWithNew() {
-        guard let chats = model.chats,
-              let next = ListNavigation.nextWithNew(after: chats.selectedId, in: chats.sections(mode: listMode))
+        guard let fleet = model.fleet,
+              let next = ListNavigation.nextWithNew(after: fleet.selectedId, in: fleet.sections(mode: listMode))
         else { return }
-        select(next, in: chats)
+        select(next, in: fleet)
+    }
+}
+
+struct MachinePicker: View {
+    @Environment(AppModel.self) private var model
+
+    var body: some View {
+        Picker("Machine", selection: Binding(get: { model.machineChoice }, set: model.showMachine)) {
+            Text(MachineChoice.local.title).tag(MachineChoice.local)
+            ForEach(model.remoteHosts) { host in
+                Text(verbatim: host.destination).tag(MachineChoice.host(host.destination))
+            }
+            Text(MachineChoice.all.title).tag(MachineChoice.all)
+        }
+        .pickerStyle(.menu)
     }
 }

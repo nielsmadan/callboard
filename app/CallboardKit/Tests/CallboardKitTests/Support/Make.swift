@@ -16,16 +16,19 @@ enum Make {
         sender: String = "enki",
         preview: String = "hello",
         archived: Bool = false,
-        aliases: [String] = []
+        aliases: [String] = [],
+        lastAt: String = createdAt,
+        messages: Int? = nil
     ) -> JSONObject {
         let last: Any = seqs.last.map { seq -> JSONObject in
-            ["seq": seq, "id": "cb_\(seq)", "sender": sender, "created_at": createdAt, "preview": preview]
+            ["seq": seq, "id": "cb_\(seq)", "sender": sender, "created_at": lastAt, "preview": preview]
         } ?? NSNull()
         return [
             "id": id, "kind": String(id.prefix { $0 != ":" }), "name": name ?? NSNull(), "subject": NSNull(),
             "project": NSNull(), "archived": archived, "created_by": "enki", "created_at": createdAt,
             "members": members, "aliases": aliases,
-            "messages": seqs.count, "first_seq": (firstSeq ?? seqs.first).map { $0 as Any } ?? NSNull(), "last": last
+            "messages": messages ?? seqs.count, "first_seq": (firstSeq ?? seqs.first).map { $0 as Any } ?? NSNull(),
+            "last": last
         ]
     }
 

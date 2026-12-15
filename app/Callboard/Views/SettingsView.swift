@@ -9,6 +9,8 @@ struct SettingsView: View {
         TabView {
             GeneralSettingsView()
                 .tabItem { Label("General", systemImage: "gear") }
+            MachinesSettingsView()
+                .tabItem { Label("Other Machines", systemImage: "desktopcomputer") }
             ShortcutsSettingsView()
                 .tabItem { Label("Shortcuts", systemImage: "keyboard") }
         }
@@ -103,6 +105,102 @@ struct GeneralSettingsView: View {
         if panel.runModal() == .OK, let url = panel.url {
             storeFolder = url.path
             folderDraft = url.path
+        }
+    }
+}
+
+private struct MachinesSettingsView: View {
+    @Environment(AppModel.self) private var model
+    @State private var edit: HostEdit?
+
+    private struct HostEdit: Identifiable {
+        let host: RemoteHost?
+        var id: String { host?.id ?? "" }
+    }
+
+    var body: some View {
+        Form {
+            Section("SSH hosts") {
+                ForEach(model.remoteHosts) { host in
+                    HStack {
+                        VStack(alignment: .leading) {
+                            Text(verbatim: host.destination)
+                            if let path = host.callboardPath {
+                                Text(verbatim: path)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                        Spacer()
+                        Button("Edit…") { edit = HostEdit(host: host) }
+                            .accessibilityLabel("Edit \(host.destination)")
+                        Button("Remove", role: .destructive) {
+                            let remaining = model.remoteHosts.filter { $0.id != host.id }
+                            model.saveMachines(MachineSettings(hosts: remaining, choice: model.machineChoice))
+                        }
+                        .accessibilityLabel("Remove \(host.destination)")
+                    }
+                }
+                Button("Add Machine…", systemImage: "plus") { edit = HostEdit(host: nil) }
+            }
+        }
+        .formStyle(.grouped)
+        .sheet(item: $edit) { entry in
+            HostEditor(host: entry.host) { host in
+                let updated = try model.machines.updating(host, replacing: entry.host?.id)
+                model.saveMachines(updated)
+                edit = nil
+            } cancel: {
+                edit = nil
+            }
+        }
+    }
+}
+
+private struct HostEditor: View {
+    let host: RemoteHost?
+    let save: (RemoteHost) throws -> Void
+    let cancel: () -> Void
+    @State private var destination: String
+    @State private var path: String
+    @State private var failure: String?
+
+    init(host: RemoteHost?, save: @escaping (RemoteHost) throws -> Void, cancel: @escaping () -> Void) {
+        self.host = host
+        self.save = save
+        self.cancel = cancel
+        _destination = State(initialValue: host?.destination ?? "")
+        _path = State(initialValue: host?.callboardPath ?? "")
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            Text(host == nil ? "Add Machine" : "Edit Machine").font(.headline)
+            Form {
+                TextField("SSH destination", text: $destination, prompt: Text("studio or alex@studio"))
+                TextField("callboard path", text: $path, prompt: Text("Automatic"))
+            }
+            if let failure {
+                Text(verbatim: failure)
+                    .font(.callout)
+                    .foregroundStyle(.red)
+            }
+            HStack {
+                Spacer()
+                Button("Cancel", action: cancel).keyboardShortcut(.cancelAction)
+                Button("Save", action: submit).keyboardShortcut(.defaultAction)
+            }
+        }
+        .padding(20)
+        .frame(width: 420)
+    }
+
+    private func submit() {
+        do {
+            let updated = try RemoteHost(destination: destination, callboardPath: path)
+            try save(updated)
+        } catch {
+            failure = error.localizedDescription
         }
     }
 }

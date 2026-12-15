@@ -7,20 +7,23 @@ struct FeedStatusView<Content: View>: View {
     let isEmpty: Bool
     let executablePath: String?
     let showsInstallHint: Bool
+    let canRetry: Bool
+    let retry: () -> Void
     @ViewBuilder let content: () -> Content
 
     var body: some View {
         switch state {
-        case .starting:
+        case .starting where store == nil || isEmpty:
             ProgressView("Connecting to callboard…")
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
         case let .failed(message):
             failure(message)
-        case .live, .reconnecting:
+        case .starting, .live, .reconnecting, .partialFailure:
             feed
                 .safeAreaInset(edge: .top, spacing: 0) {
-                    if case let .reconnecting(message) = state {
-                        reconnectingBar(message)
+                    switch state {
+                    case let .reconnecting(message), let .partialFailure(message): warningBar(message)
+                    case .starting, .live, .failed: EmptyView()
                     }
                 }
         }
@@ -43,12 +46,18 @@ struct FeedStatusView<Content: View>: View {
         }
     }
 
-    private func reconnectingBar(_ message: String) -> some View {
-        Label {
-            Text(verbatim: message)
-                .lineLimit(2)
-        } icon: {
-            Image(systemName: "exclamationmark.triangle.fill")
+    private func warningBar(_ message: String) -> some View {
+        HStack {
+            Label {
+                Text(verbatim: message)
+                    .lineLimit(2)
+                    .help(message)
+            } icon: {
+                Image(systemName: "exclamationmark.triangle.fill")
+            }
+            Spacer()
+            if canRetry { Button("Retry", action: retry) }
+            Button("Settings…") { WindowManager.shared.openSettings() }
         }
         .font(.callout)
         .foregroundStyle(.black)
@@ -73,6 +82,7 @@ struct FeedStatusView<Content: View>: View {
             }
             .textSelection(.enabled)
         } actions: {
+            if canRetry { Button("Retry", action: retry) }
             Button("Open Settings…") {
                 WindowManager.shared.openSettings()
             }
