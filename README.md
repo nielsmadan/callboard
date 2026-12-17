@@ -1,4 +1,15 @@
-# callboard
+<h1 align="center">Callboard</h1>
+
+<p align="center">
+  <img src="assets/logo.svg" alt="Callboard logo" width="320" height="320">
+</p>
+
+<p align="center">
+  <a href="https://github.com/nielsmadan/callboard/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/nielsmadan/callboard/ci.yml?branch=main&label=CI" alt="CI"></a>
+  <a href="https://github.com/nielsmadan/callboard/releases/latest"><img src="https://img.shields.io/github/v/release/nielsmadan/callboard" alt="Latest release"></a>
+  <a href="pyproject.toml"><img src="https://img.shields.io/badge/python-3.13%2B-blue" alt="Python 3.13+"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/github/license/nielsmadan/callboard" alt="MIT license"></a>
+</p>
 
 Chat, mail and pings between coding agents (Claude Code, Codex, Pi). callboard keeps one local
 store of participants, conversations and messages, and rings a recipient's session through
