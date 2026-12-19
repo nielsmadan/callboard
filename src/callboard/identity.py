@@ -1,6 +1,7 @@
 import sqlite3
 from collections import defaultdict
 from collections.abc import Callable, Mapping, Sequence
+from uuid import UUID
 
 from callboard.bellhop_client import (
     Caller,
@@ -13,6 +14,7 @@ from callboard.bellhop_client import (
     parse_session_inventory,
     parse_sessions,
     parse_whoami,
+    reclaim_agent_inventory,
     require_ok,
     warnings_of,
 )
@@ -51,6 +53,21 @@ def _bellhop(name: str, caller: Caller) -> dict[str, object]:
 
 def whoami(caller: Caller) -> BellhopSession:
     return parse_whoami(_bellhop("whoami", caller))
+
+
+def join_whoami(caller: Caller) -> tuple[BellhopSession, bool]:
+    reply = call(caller, ["whoami", "--json"])
+    payload = require_ok(reply, "whoami")
+    session = parse_whoami(payload)
+    row = payload.get("session")
+    verified = (
+        reply.exit_code == 0
+        and payload.get("warnings") == []
+        and isinstance(row, dict)
+        and "agent" in row
+        and row["agent"] is None
+    )
+    return session, verified
 
 
 def live_routes(caller: Caller) -> frozenset[str]:
@@ -94,6 +111,60 @@ def route_inventory(caller: Caller) -> tuple[set[str], set[str], bool, list[str]
             warnings.append(str(error))
     listed.update(name for name, session_id in bindings.items() if session_id in session_ids)
     return listed, configured, not warnings, warnings
+
+
+def _native_id(value: str) -> bool:
+    try:
+        return str(UUID(value)) == value
+    except ValueError:
+        return False
+
+
+def reclaimable(caller: Caller, handle: str, old_route: str, claimant: BellhopSession) -> bool:
+    if (
+        claimant.agent is not None
+        or not _native_id(old_route)
+        or not _native_id(claimant.session_id)
+    ):
+        return False
+    try:
+        sessions_reply = call(caller, ["sessions", "--json", "--read-only", "--no-probe"])
+        if sessions_reply.exit_code:
+            return False
+        sessions_payload = require_ok(sessions_reply, "sessions")
+        if sessions_payload.get("warnings") != []:
+            return False
+        sessions = parse_session_inventory(sessions_payload)
+        ids = [session.session_id for session in sessions]
+        claimant_rows = [
+            session for session in sessions if session.session_id == claimant.session_id
+        ]
+        aliases = {session.agent for session in sessions if session.agent is not None}
+        if (
+            len(ids) != len(set(ids))
+            or len(claimant_rows) != 1
+            or claimant_rows[0].agent is not None
+            or old_route in ids
+            or old_route in aliases
+            or claimant.session_id in aliases
+        ):
+            return False
+        agents_reply = call(caller, ["agents", "--json", "--read-only"])
+        if agents_reply.exit_code:
+            return False
+        agents_payload = require_ok(agents_reply, "agents")
+        if agents_payload.get("warnings") != []:
+            return False
+        names, configured, bound = reclaim_agent_inventory(agents_payload)
+    except CallboardError:
+        return False
+    return (
+        handle not in configured
+        and old_route not in names
+        and claimant.session_id not in names
+        and old_route not in bound
+        and claimant.session_id not in bound
+    )
 
 
 def verified_routes(caller: Caller) -> frozenset[str]:

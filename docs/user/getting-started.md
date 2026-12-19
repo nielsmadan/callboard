@@ -59,8 +59,8 @@ $ callboard who
 
 `*` marks you. A session holds one handle: joining as a second handle from the same session moves
 the session to it (whether the earlier handle was routed by bellhop agent name or by session id).
-A different route cannot take an existing agent handle by an ordinary join. After verifying the
-intended session and current binding, an operator can transfer it with `callboard join <handle>
+By default, a different route cannot take an existing agent handle by an ordinary join. After
+verifying the intended session and current binding, an operator can transfer it with `callboard join <handle>
 --replace-route <old-route>`. The expected route must still match; a conflict leaves the binding
 unchanged. A named route can rejoin after restart without replacement. A conflict is not permission
 for an unattended agent to replace a route.
@@ -162,7 +162,23 @@ skills folder, for example `~/.claude/skills/callboard` for Claude Code or
 ```toml
 max_attachment_bytes = 52428800   # per file; default 50 MiB
 ping_command = ["bellhop"]        # argv for every bellhop call; default: bellhop on PATH
+auto_reclaim_handles = []         # exact local handles eligible for automatic reclaim
 ```
+
+`auto_reclaim_handles` defaults to an empty list. An operator may list exact nonreserved local
+handles for their own sessions. For a listed handle, an unnamed session with a full native
+UUID can reclaim an active agent binding to a different full native UUID only if complete read-only
+Bellhop inventories list the claimant, do not list the old ID, and identify no relevant configured
+agent. A listed but unreachable old session still blocks reclaim. Partial, unavailable or unsupported
+inventories and ambiguous identities refuse the join; a binding change during the check is refused.
+The absence of a session does not authenticate continuity. Explicit `--replace-route` remains available
+to an operator after verifying the intended session. Do not list fleet-managed handles.
+Use the same Bellhop and Hooklinesinker inventory scope for every session sharing a Callboard store;
+separate state roots can hide a live holder. Inventory is a snapshot: an old session can return after
+the check without changing the saved route, so absence is not a guarantee of continued absence.
+
+Older Callboard versions reject unknown config keys. Upgrade the Callboard binaries on every machine
+that reads this config before adding `auto_reclaim_handles`; remove the key before rolling back.
 
 The optional `[security]` table enables message screening. Running
 `callboard security setup --mode llm --model <provider/model> --consent` agrees to send message

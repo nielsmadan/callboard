@@ -27,13 +27,14 @@ from callboard.conversations import canonical_id, clean_text, set_archived
 from callboard.errors import CallboardError
 from callboard.identity import (
     identity_source,
+    join_whoami,
     live_routes,
+    reclaimable,
     require_human,
     route_of,
     session_routes,
     validate_handle,
     verified_routes,
-    whoami,
 )
 from callboard.jsonout import ok_payload
 from callboard.mentions import BROADCASTS
@@ -68,6 +69,7 @@ from callboard.store import (
     prune_candidates,
     prune_participants,
     read_transaction,
+    reclaim_binding_is_active,
     route_binding,
     set_away,
 )
@@ -81,9 +83,9 @@ def describe(member: Participant) -> str:
     return "human, no route" if member.kind == "human" else "no route"
 
 
-def _session(bell: Caller) -> BellhopSession:
+def _session(bell: Caller) -> tuple[BellhopSession, bool]:
     try:
-        return whoami(bell)
+        return join_whoami(bell)
     except CallboardError as error:
         if error.code != "not_in_session":
             raise
@@ -114,9 +116,12 @@ def join(args: argparse.Namespace, runtime: Runtime) -> int:
         )
     env = runtime.env
     handle = validate_handle(args.handle)
+    config = settings(runtime)
     kind: ParticipantKind = "human" if args.human else "agent"
-    session = None if args.human else _session(bellhop(runtime, settings(runtime)))
+    caller = None if args.human else bellhop(runtime, config)
+    session, claimant_verified = (None, False) if caller is None else _session(caller)
     route = None if session is None else route_of(session)
+    reclaim_route: str | None = None
     if kind == "agent":
         path = store_path(env)
         try:
@@ -126,9 +131,12 @@ def join(args: argparse.Namespace, runtime: Runtime) -> int:
                 f"cannot read store {path}: {error}", code="store_unavailable"
             ) from error
         binding: tuple[ParticipantKind | None, str | None] = (None, None)
+        active = False
         if readonly is not None:
-            with closing(readonly):
+            with closing(readonly), read_transaction(readonly):
                 binding = route_binding(readonly, handle)
+                if handle in config.auto_reclaim_handles:
+                    active = reclaim_binding_is_active(readonly, handle)
         if binding[0] == "human":
             raise CallboardError(
                 f"handle '{handle}' is taken by a human; pick another handle", code="handle_taken"
@@ -138,7 +146,20 @@ def join(args: argparse.Namespace, runtime: Runtime) -> int:
                 f"handle '{handle}' is reserved for @{handle} mentions; pick another handle",
                 code="usage",
             )
-        check_route_replacement(handle, kind, route, binding, args.replace_route)
+        if (
+            args.replace_route is None
+            and handle in config.auto_reclaim_handles
+            and active
+            and binding[0] == "agent"
+            and binding[1] is not None
+            and binding[1] != route
+            and session is not None
+            and caller is not None
+            and claimant_verified
+            and reclaimable(caller, handle, binding[1], session)
+        ):
+            reclaim_route = binding[1]
+        check_route_replacement(handle, kind, route, binding, reclaim_route or args.replace_route)
     with closing(open_store(store_path(env))) as conn:
         previous = participant(conn, handle, include_pruned=True)
         if previous is None and handle in BROADCASTS:
@@ -147,7 +168,7 @@ def join(args: argparse.Namespace, runtime: Runtime) -> int:
                 code="usage",
             )
         checked = _checked(session, previous, runtime)
-        checked = replace(checked, replace_route=args.replace_route)
+        checked = replace(checked, replace_route=args.replace_route, reclaim_route=reclaim_route)
         outcome = join_participant(conn, handle, kind, route, runtime.clock(), checked)
     current, previous = outcome.current, outcome.previous
     notices = [

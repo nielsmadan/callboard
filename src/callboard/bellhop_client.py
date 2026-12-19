@@ -364,6 +364,37 @@ def parse_configured_agents(payload: Mapping[str, object]) -> frozenset[str]:
     )
 
 
+def reclaim_agent_inventory(
+    payload: Mapping[str, object],
+) -> tuple[frozenset[str], frozenset[str], frozenset[str]]:
+    parse_agent_inventory(payload)
+    found: set[str] = set()
+    names: set[str] = set()
+    configured: set[str] = set()
+    for row in _inventory_rows(payload, "agents"):
+        name = str(row["agent"])
+        if name in names:
+            raise CallboardError("duplicate bellhop agent", code="bellhop_failed")
+        names.add(name)
+        if row["configured"]:
+            configured.add(name)
+        binding = row["binding"]
+        if binding is None:
+            continue
+        if not isinstance(binding, dict):
+            raise CallboardError("invalid configured binding", code="bellhop_failed")
+        if "session_id" not in binding:
+            raise CallboardError("bellhop binding has no session_id", code="bellhop_failed")
+        session_id = binding.get("session_id")
+        if session_id is not None:
+            if not isinstance(session_id, str) or not session_id:
+                raise CallboardError("invalid configured session", code="bellhop_failed")
+            found.add(session_id)
+        elif binding.get("state") == "starting":
+            raise CallboardError("configured session is starting", code="bellhop_failed")
+    return frozenset(names), frozenset(configured), frozenset(found)
+
+
 def parse_message(value: object) -> BellhopMessage | None:
     if not isinstance(value, dict):
         return None

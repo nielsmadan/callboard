@@ -1417,6 +1417,7 @@ class Session:
     unknown: str = "not checked"
     session_id: str | None = None
     replace_route: str | None = None
+    reclaim_route: str | None = None
 
 
 def check_route_replacement(
@@ -1453,6 +1454,39 @@ def route_binding(
     return (None, None) if row is None else (row["kind"], row["route"])
 
 
+PRUNING_SCHEMA_VERSION = 4
+FEDERATION_SCHEMA_VERSION = 6
+
+
+def reclaim_binding_is_active(conn: sqlite3.Connection, handle: str) -> bool:
+    columns = {row["name"] for row in conn.execute("PRAGMA table_info(participants)")}
+    version, preview = _migration_state(conn)
+    screening_v4 = version == PRUNING_SCHEMA_VERSION and has_screening_audit(conn)
+    if (
+        version >= PRUNING_SCHEMA_VERSION
+        and "pruned_at" not in columns
+        and not preview
+        and not screening_v4
+    ) or (version >= FEDERATION_SCHEMA_VERSION and "peer" not in columns):
+        return False
+    binding = route_binding(conn, handle)
+    if binding[0] != "agent":
+        return False
+    if (
+        "pruned_at" in columns
+        and conn.execute(
+            "SELECT pruned_at FROM participants WHERE handle = ?", (handle,)
+        ).fetchone()[0]
+        is not None
+    ):
+        return False
+    return (
+        "peer" not in columns
+        or conn.execute("SELECT peer FROM participants WHERE handle = ?", (handle,)).fetchone()[0]
+        is None
+    )
+
+
 def join_participant(
     conn: sqlite3.Connection,
     handle: str,
@@ -1466,6 +1500,23 @@ def join_participant(
     routes = dict.fromkeys([*([route] if route else []), *session.routes])
     with write(conn):
         previous = participant(conn, handle, include_pruned=True)
+        if session.reclaim_route is not None and (
+            previous is None
+            or previous.kind != "agent"
+            or previous.pruned_at is not None
+            or previous.route != session.reclaim_route
+        ):
+            raise CallboardError(
+                f"handle '{handle}' changed while checking its route; "
+                f"current route is {previous.route if previous and previous.route else '-'}",
+                code="handle_taken",
+                extra={
+                    "handle": handle,
+                    "current_route": previous.route if previous else None,
+                    "requested_route": route,
+                    "expected_route": session.reclaim_route,
+                },
+            )
         refusal = taken(handle, kind, previous, session)
         if refusal:
             raise CallboardError(refusal, code="handle_taken")
@@ -1474,7 +1525,7 @@ def join_participant(
             kind,
             route,
             (previous.kind, previous.route) if previous else (None, None),
-            session.replace_route,
+            session.reclaim_route if session.reclaim_route is not None else session.replace_route,
         )
         displaced = tuple(
             dict.fromkeys(
