@@ -61,6 +61,7 @@ For builders:
 - [Loadout snippets](handoff/loadout-snippets.md): installing the skill and allowing the commands
   through loadout; proposed, not applied.
 - [Live smoke](tests/smoke.md): the end-to-end run against real agents, and its record.
+- [Federation renderer tests](tests/federation.md): interpreter isolation and trust checks.
 - [Screening benchmark](tests/admission.md) compares three models on synthetic messages.
 - [bellhop fixtures](../tests/contract/SOURCE.md): bellhop's golden JSON that the tests replay,
   and the few cases derived from it.

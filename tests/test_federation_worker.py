@@ -36,6 +36,15 @@ def _isolated_bellhop_runtime(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("BELLHOP_RUNTIME_DIR", raising=False)
 
 
+@pytest.fixture
+def renderer_python(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    python = tmp_path.resolve() / "renderer-python"
+    python.write_text(f'#!/bin/sh\nexec {shlex.quote(sys.executable)} "$@"\n', encoding="utf-8")
+    python.chmod(0o700)
+    monkeypatch.setattr(sys, "_base_executable", str(python), raising=False)
+    return python
+
+
 def _executable(path: Path) -> Path:
     path.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
     path.chmod(0o700)
@@ -61,6 +70,7 @@ def _peer_config(name: str, root: Path, address: str = "127.0.0.1") -> str:
     )
 
 
+@pytest.mark.usefixtures("renderer_python")
 def test_launch_agent_uses_explicit_paths_and_a_clean_environment(
     cb: Callboard, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -108,6 +118,7 @@ def test_launch_agent_uses_explicit_paths_and_a_clean_environment(
     arguments = service["ProgramArguments"]
     assert arguments[: len(environment)] == environment
     launcher = arguments[len(environment) :]
+    assert launcher[0] == str(tmp_path.resolve() / "renderer-python")
     assert launcher[1:4] == ["-I", "-S", "-c"]
     assert launcher[5:] == [
         str(config),
@@ -129,6 +140,7 @@ def test_launch_agent_uses_explicit_paths_and_a_clean_environment(
         subprocess.run([plutil, "-lint", str(path)], capture_output=True, check=True, timeout=5)
 
 
+@pytest.mark.usefixtures("renderer_python")
 def test_systemd_unit_preserves_path_metacharacters(
     cb: Callboard, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -179,6 +191,7 @@ def test_service_rejects_an_invalid_bellhop_runtime_directory(
     )
 
 
+@pytest.mark.usefixtures("renderer_python")
 def test_authorized_key_renderer_binds_peer_and_ignores_public_key_comment(
     cb: Callboard, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -207,6 +220,7 @@ def test_authorized_key_renderer_binds_peer_and_ignores_public_key_comment(
 
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="requires the macOS admin group")
+@pytest.mark.usefixtures("renderer_python")
 def test_homebrew_install_renders_services_keys_and_starts_worker(
     cb: Callboard, tmp_path: Path
 ) -> None:
@@ -292,6 +306,26 @@ def test_service_rejects_writable_executables_and_helper_directories(
     assert "untrusted directory component 'helpers'" in cb(*args).err
 
 
+def test_service_rejects_untrusted_interpreter(
+    cb: Callboard, tmp_path: Path, renderer_python: Path
+) -> None:
+    root = tmp_path.resolve()
+    _set_config()
+    renderer_python.chmod(0o777)
+    result = cb(
+        "federation",
+        "service",
+        "launchd",
+        "--program",
+        str(_executable(root / "callboard")),
+        "--bellhop",
+        str(_executable(root / "bellhop")),
+    )
+    assert result.code == 2
+    assert "untrusted file 'renderer-python'" in result.err
+
+
+@pytest.mark.usefixtures("renderer_python")
 def test_trusted_installer_renders_service_and_key_and_starts_worker(
     cb: Callboard, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -395,6 +429,7 @@ def _rendered_launch(
 
 
 @pytest.mark.parametrize("manager", ["ssh", "launchd", "systemd"])
+@pytest.mark.usefixtures("renderer_python")
 def test_rendered_launch_checks_current_symlink_target(
     cb: Callboard, tmp_path: Path, manager: str
 ) -> None:
