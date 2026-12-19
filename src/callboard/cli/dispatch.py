@@ -7,12 +7,14 @@ from importlib.metadata import PackageNotFoundError, version
 from callboard.cli.admin import admin
 from callboard.cli.chat import dm, group, mail
 from callboard.cli.commands import archive, away, back, join, prune, restore, who
+from callboard.cli.contacts import contacts
 from callboard.cli.doctor import doctor
 from callboard.cli.federation import federation
 from callboard.cli.invitations import invite
 from callboard.cli.log import log
 from callboard.cli.parsing import (
     PRIVATE_COMMANDS,
+    contacts_inspection,
     json_requested,
     parse,
     private_operation,
@@ -46,6 +48,7 @@ COMMANDS: Mapping[str, Command] = {
     "away": away,
     "back": back,
     "conversations": conversations,
+    "contacts": contacts,
     "dm": dm,
     "doctor": doctor,
     "federation": federation,
@@ -75,6 +78,7 @@ UNTRACED = frozenset(
         ("federation", "service"),
         ("federation", "worker"),
         ("log",),
+        ("contacts",),
     }
 )
 
@@ -135,7 +139,13 @@ def run(argv: Sequence[str], runtime: Runtime) -> int:
     command, outcome = _run(argv, runtime)
     preview = command == ("prune",) and "--dry-run" in argv
     inspection = reclaim_inspection(argv)
-    if argv and command not in UNTRACED and not preview and not inspection:
+    if (
+        argv
+        and command not in UNTRACED
+        and not preview
+        and not inspection
+        and not contacts_inspection(argv)
+    ):
         fields = command_fields(command, argv, runtime.env, outcome, time.monotonic() - started)
         runtime.trace("command", **fields)
     if isinstance(outcome, CallboardError):

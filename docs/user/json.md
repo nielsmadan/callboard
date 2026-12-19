@@ -707,6 +707,24 @@ groups are left out unless `--include-archived`; `--project P` keeps one project
 are no messages, previews or members. `description` is `null` when none is set. `attention` is the
 caller's effective level, and `null` for a group the caller has not joined.
 
+## `callboard contacts --json`
+
+`contacts` returns `as_of` and `contacts` alongside the standard envelope and warnings. Each
+contact has `handle`, `presence`, nullable `away`, `ring`, nullable `route_checked`, `phase`,
+`phase_observed_at`, `last_sent_at`, `last_received_at`, `unread_by_them`, and `unread_by_me`.
+Times are UTC; missing message and phase times are null. Phase and its observation time are
+Bellhop observations, not availability. The route and session inventory can be incomplete, and
+unchecked reachability is never reported as unreachable. See [Contacts](chat.md#finding-groups-and-conversations)
+for the polling and caller-resolution constraints.
+
+`presence` is `running`, `not listed`, or `unknown`. `ring` is `reachable`, `unreachable`,
+`wakeable`, `no route`, `held (away)`, `suppressed`, or `unknown`. `route_checked` is true or
+false for a listed session and null when there is no uniquely matched session. `away` is null for
+remote contacts. `phase` is `idle`, `working`, `permission`, `compacting`, `unknown`, or null;
+its `phase_observed_at` is Bellhop's observation time, while `as_of` is the report time.
+Inventory diagnostics are generic because Bellhop's machine-wide warnings can describe sessions
+outside the caller's conversations.
+
 ## `callboard conversations --json`
 
 ```json

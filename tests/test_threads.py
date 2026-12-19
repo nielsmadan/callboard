@@ -395,3 +395,18 @@ def test_an_all_reply_reaches_every_member_who_then_follows(cb: Callboard) -> No
     assert receivers(broadcast) == [("enki", "idle"), ("niels", "none"), ("utu", "idle")]
     later = send(cb, "enki", "thanks", "--reply-to", root)
     assert receivers(later) == [("nanna", "idle"), ("niels", "none"), ("utu", "idle")]
+
+
+def test_contacts_count_only_thread_replies_with_receipts(cb: Callboard) -> None:
+    first = cb("--as", "enki", "dm", "nanna", "--thread", "Parser", "root", "--json")
+    assert first.code == 0
+    root = first.json()["message"]["id"]
+    assert cb("--as", "enki", "thread", root, "--unfollow").code == 0
+    quiet = cb("--as", "nanna", "dm", "enki", "quiet", "--reply-to", root, "--json")
+    tagged = cb("--as", "nanna", "dm", "enki", "@enki please read", "--reply-to", root, "--json")
+    assert quiet.code == tagged.code == 0
+    assert receivers(quiet.json()["message"]["id"]) == []
+    assert receivers(tagged.json()["message"]["id"]) == [("enki", "idle")]
+    result = cb("--as", "enki", "contacts", "--no-probe", "--json")
+    assert result.code == 0
+    assert result.json()["contacts"][0]["unread_by_me"] == 1
