@@ -280,3 +280,24 @@ def test_invalid_peer_config_is_rejected(tmp_path: Path, old: str, new: str, fie
         load_config(config)
     assert (caught.value.code, caught.value.exit_code) == ("invalid_config", 2)
     assert field in str(caught.value)
+
+
+def test_auto_reclaim_config_round_trips_through_security_editor(tmp_path: Path) -> None:
+    path = tmp_path / "config.toml"
+    path.write_text('auto_reclaim_handles = ["sample-desk"]\n')
+    original = read_config(path)
+    assert original.config.auto_reclaim_handles == ("sample-desk",)
+    write_security(path, original, {"enabled": False})
+    assert load_config(path).auto_reclaim_handles == ("sample-desk",)
+
+
+@pytest.mark.parametrize(
+    "value",
+    ['"desk"', '["all"]', '["here"]', '["peer/desk"]', '["desk*"]', '["desk", "desk"]', "[1]"],
+)
+def test_invalid_auto_reclaim_config_fails(value: str, tmp_path: Path) -> None:
+    path = tmp_path / "config.toml"
+    path.write_text(f"auto_reclaim_handles = {value}\n")
+    with pytest.raises(CallboardError) as caught:
+        load_config(path)
+    assert caught.value.code == "invalid_config"

@@ -61,7 +61,9 @@ def build_parser() -> argparse.ArgumentParser:
     commands = parser.add_subparsers(dest="command", metavar="COMMAND", parser_class=_Parser)
     join = commands.add_parser("join", help="join callboard as a handle from this session")
     join.add_argument("handle")
-    join.add_argument("--human", action="store_true", help="join as a human, with no route")
+    join_mode = join.add_mutually_exclusive_group()
+    join_mode.add_argument("--human", action="store_true", help="join as a human, with no route")
+    join_mode.add_argument("--replace-route", metavar="ROUTE", help="replace this exact route")
     join.add_argument("--json", action="store_true", help="print one JSON object")
     who = commands.add_parser("who", parents=[_as_flag()], help="list participants")
     who.add_argument("--json", action="store_true", help="print one JSON object")
@@ -94,6 +96,7 @@ def build_parser() -> argparse.ArgumentParser:
         "doctor", parents=[_as_flag()], help="check the store, data directory and bellhop"
     )
     doctor.add_argument("--json", action="store_true", help="print one JSON object")
+    doctor.add_argument("--reclaim-handle", metavar="HANDLE", help="inspect reclaim enrollment")
     doctor.add_argument(
         "--reping", action="store_true", help="ring receipts that bellhop never accepted"
     )
@@ -701,6 +704,12 @@ def _dash_description(argv: Sequence[str], message: str) -> str | None:
 def _operation(argv: Sequence[str], commands: Sequence[tuple[str, ...]]) -> tuple[str, ...] | None:
     words = _words(argv)
     return next((command for command in commands if tuple(words[: len(command)]) == command), None)
+
+
+def reclaim_inspection(argv: Sequence[str]) -> bool:
+    return _operation(argv, (("doctor",),)) is not None and any(
+        arg == "--reclaim-handle" or arg.startswith("--reclaim-handle=") for arg in argv
+    )
 
 
 def text_operation(argv: Sequence[str]) -> tuple[str, ...] | None:

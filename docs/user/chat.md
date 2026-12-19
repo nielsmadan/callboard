@@ -733,13 +733,7 @@ adds a warning (here nanna is an agent with a route). Once bellhop is back on `P
 $ callboard --as enki dm nanna "are you there?"
 callboard: ping nanna for cb_36790a564ee8: bellhop not found on PATH
 sent cb_36790a564ee8 to @nanna
-$ callboard doctor --reping
-ok    data_dir  ~/.local/share/callboard
-ok    store     schema version 18, 2 participants
-ok    bellhop   ~/.local/bin/bellhop
-ok    routes    2 routes resolve
-ok    config    ~/.config/callboard/config.toml absent; using the defaults
-re-rang 1 receipts
+
 ```
 
 Without bellhop, callboard cannot ask which session you are in, so a command without `--as`
@@ -747,4 +741,6 @@ exits 1 with `bellhop not found on PATH`. Each command gives bellhop 20 seconds 
 copying attachments and storing the message do not count against it. A bellhop call is never
 given less than bellhop's own worst case for it (10 seconds, or 20 for a send that may start an
 agent), so a call that starts late may run past the 20 seconds; no call starts once they are
-spent. A ping's `--confirm` wait is what is left after bellhop's 10 seconds, up to 5.
+spent. Automatic reclaim inventory calls are capped at the remaining budget and cannot authorize
+a transfer after it expires. A ping's `--confirm` wait is what is left after bellhop's 10 seconds,
+up to 5.

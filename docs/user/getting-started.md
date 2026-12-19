@@ -58,9 +58,14 @@ $ callboard who
 ```
 
 `*` marks you. A session holds one handle: joining as a second handle from the same session moves
-the session to it (whether the earlier handle was routed by bellhop agent name or by session id),
-and joining an existing handle from another session moves that handle there. Both are reported on
-stderr. A handle is up to 64 lowercase letters, digits, `_` and `-`, other than `all` and `here`
+the session to it (whether the earlier handle was routed by bellhop agent name or by session id).
+By default, a different route cannot take an existing agent handle by an ordinary join. After
+verifying the intended session and current binding, an operator can transfer it with `callboard join <handle>
+--replace-route <old-route>`. The expected route must still match; a conflict leaves the binding
+unchanged. A named route can rejoin after restart without replacement. A conflict is not permission
+for an unattended agent to replace a route.
+
+A handle is up to 64 lowercase letters, digits, `_` and `-`, other than `all` and `here`
 (they mention group members), and `join` takes no `--as`.
 
 ## Prune inactive agents
@@ -81,7 +86,7 @@ An agent's `join` or any command that resolves it as the caller counts as activi
 an empty `inbox`. Older stores start from the newer of the original join and the latest message sent.
 Preview reads those timestamps in place. Applying a sweep with eligible handles upgrades the store.
 
-Pruned handles drop out of `who` and new deliveries. Rejoin with the same handle to resume
+Pruned handles drop out of `who` and new deliveries. Rejoin on the same route to resume
 delivery and recover access to existing conversations, memberships and unread messages. Messages
 posted to your groups or mail threads during the pause are available in `history`.
 
@@ -149,15 +154,54 @@ skills folder, for example `~/.claude/skills/callboard` for Claude Code or
   name, exit code and any stable error code. Sent events record the receipts and warning count. `callboard log`
   prints the last 40 events, `callboard log cb_1e84944a8cea` filters to one message, and
   `callboard log --errors` shows failed commands and sends with warnings. `CALLBOARD_TRACE=off`
-  stops a command from writing to the trace. Both `callboard log` and `callboard prune --dry-run`
-  skip tracing.
+  stops a command from writing to the trace. `callboard log`, `callboard prune --dry-run` and
+  `callboard doctor --reclaim-handle <handle>` skip tracing.
   What each ring did inside bellhop is in bellhop's own trace (`bellhop log`).
 - Config, optional: `$XDG_CONFIG_HOME/callboard/config.toml` (default `~/.config/callboard`).
 
 ```toml
 max_attachment_bytes = 52428800   # per file; default 50 MiB
 ping_command = ["bellhop"]        # argv for every bellhop call; default: bellhop on PATH
+auto_reclaim_handles = []         # exact local handles eligible for automatic reclaim
 ```
+
+`auto_reclaim_handles` defaults to an empty list. An operator may list exact nonreserved local
+handles for their own sessions. Before automatic reclaim, the current binding must be enrolled
+with verified native-route provenance. An unnamed session with a full native UUID can reclaim an
+enrolled agent binding to a different full native UUID only if complete read-only
+Bellhop inventories list the claimant, do not list the old ID, and identify no relevant configured
+agent. A listed but unreachable old session still blocks reclaim. Partial, unavailable or unsupported
+inventories and ambiguous identities refuse the join; any binding change during the check is refused,
+even if the earlier route is restored.
+The absence of a session does not authenticate continuity. Explicit `--replace-route` remains available
+to an operator after verifying the intended session. Do not list fleet-managed handles.
+Use the same Bellhop and Hooklinesinker inventory scope for every session sharing a Callboard store;
+separate state roots can hide a live holder. Inventory is a snapshot: an old session can return after
+the check without changing the saved route, so absence is not a guarantee of continued absence.
+
+Existing bindings have unverified provenance after the upgrade; Callboard never guesses their origin.
+A running holder can enroll its current native route with an ordinary `callboard join <handle>`
+from that session. For an already-ended holder, an operator verifies the intended receiving session
+and uses `callboard join <handle> --replace-route <old-route>` from it. Check the result with:
+
+```sh
+callboard doctor --reclaim-handle <handle>
+callboard doctor --reclaim-handle <handle> --json
+```
+
+The `reclaim` JSON object separates `designated` (boolean), `provenance` (`enrolled`,
+`unverified`, `no_binding`, or `unknown`) and `eligibility` (`ineligible` or `unknown`), with a
+`reason`. A designated, enrolled binding has unknown eligibility because claimant identity cannot
+be established read-only. This inspection makes no Bellhop calls. A binding change or an accepted
+same-route join with ambiguous identity clears enrollment; inventory failure or a refused join does
+not. Enroll again using the commands above. This is a read-only snapshot, not authorization;
+`--reping`, `--prune` and `--as` cannot be combined with this inspection.
+
+This upgrade migrates the store to schema version 20. Callboard 0.3.0 and 0.4.0 cannot read it.
+Take a SQLite-consistent pre-upgrade backup before opening the store with the new version; rolling
+back requires restoring that copy and loses changes made since it. Follow the [backup and restore
+procedure](backup.md). Older Callboard versions also reject unknown config keys: upgrade every
+binary that reads the config before adding `auto_reclaim_handles`, and remove the key on rollback.
 
 The optional `[security]` table enables message screening. Running
 `callboard security setup --mode llm --model <provider/model> --consent` agrees to send message
@@ -174,3 +218,10 @@ directories. For tools installed by a separate account, use a setting such as
 Unknown configuration keys produce `invalid_config`.
 
 Next: [chat](chat.md), [mail](mail.md), and the [JSON output](json.md).
+
+Doctor lists local agent routes as `configured` (a wakeable configured name), `listed` in the
+session snapshot, `not_listed` in a complete snapshot, or `unknown` when inventory is incomplete.
+On Bellhop versions without read-only inventory flags, doctor reports `unknown` and does not
+fall back to the older inventory commands. These are diagnostics, not proof of ownership. It also lists failed receipt identifiers without
+message bodies. The default check changes no routes and sends no rings. After an operator verifies
+and transfers a stale binding, read the inbox; `doctor --reping` retries eligible pending rings only.

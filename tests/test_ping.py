@@ -669,7 +669,7 @@ def test_ping_command_reaches_identity_join_and_doctor(
     assert checks[3] == {
         "name": "routes",
         "status": "warn",
-        "detail": "2 of 3 routes no longer resolve",
+        "detail": "2 of 3 routes not listed in this snapshot",
     }
 
 

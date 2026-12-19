@@ -39,7 +39,7 @@ IMPORTS_ALLOWED: Mapping[str, frozenset[str]] = {
     "trusted_paths": frozenset(),
     "paths": frozenset({"errors", "trusted_paths"}),
     "refs": frozenset({"errors"}),
-    "config": frozenset({"errors", "refs", "trusted_paths"}),
+    "config": frozenset({"errors", "mentions", "refs", "trusted_paths"}),
     "bellhop_client": frozenset({"codes", "errors", "models", "text"}),
     "attachments": frozenset({"errors", "models"}),
     "threads": frozenset({"group_store"}),

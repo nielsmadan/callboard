@@ -17,7 +17,9 @@ callboard killed a bellhop that had already pushed: the receipt kept no `bellhop
 - The 20 s stay the command's budget, and no bellhop call starts once it is spent.
 - A call that starts is given at least bellhop's worst case for it, capped at the whole budget:
   10 s for `whoami`, `sessions`, `agents` and `status`; for `send`, 10 s plus the `--confirm`
-  wait, or plus 10 s when it carries `--wake`, whichever is more.
+  wait, or plus 10 s when it carries `--wake`, whichever is more. Automatic reclaim inventory
+  calls are an exception: each is capped at the remaining shared budget, and a late response
+  cannot authorize a transfer.
 - A ping's `--confirm` is the time left after bellhop's 10 s, from 0 to 5 s.
 - A send that still times out is reported as "the outcome is unknown"; its receipt stays
   `pending` without a `bellhop_id`, and `doctor --reping` re-rings it with the same `--key`, so

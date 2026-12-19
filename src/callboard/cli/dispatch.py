@@ -11,7 +11,13 @@ from callboard.cli.doctor import doctor
 from callboard.cli.federation import federation
 from callboard.cli.invitations import invite
 from callboard.cli.log import log
-from callboard.cli.parsing import PRIVATE_COMMANDS, json_requested, parse, private_operation
+from callboard.cli.parsing import (
+    PRIVATE_COMMANDS,
+    json_requested,
+    parse,
+    private_operation,
+    reclaim_inspection,
+)
 from callboard.cli.presentation import report_error
 from callboard.cli.reading import (
     attachment,
@@ -128,7 +134,8 @@ def run(argv: Sequence[str], runtime: Runtime) -> int:
     started = time.monotonic()
     command, outcome = _run(argv, runtime)
     preview = command == ("prune",) and "--dry-run" in argv
-    if argv and command not in UNTRACED and not preview:
+    inspection = reclaim_inspection(argv)
+    if argv and command not in UNTRACED and not preview and not inspection:
         fields = command_fields(command, argv, runtime.env, outcome, time.monotonic() - started)
         runtime.trace("command", **fields)
     if isinstance(outcome, CallboardError):

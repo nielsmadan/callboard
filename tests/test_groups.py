@@ -32,7 +32,13 @@ from callboard.models import RosterEntry, Runtime
 from callboard.observe import batch, status_changes
 from callboard.paths import attachments_dir, config_path, store_path
 from callboard.security import ScreenResult
-from callboard.store import join_participant, open_readonly, open_store, replace_peer_snapshot
+from callboard.store import (
+    Session,
+    join_participant,
+    open_readonly,
+    open_store,
+    replace_peer_snapshot,
+)
 from callboard.transport import (
     ExchangeError,
     Request,
@@ -213,7 +219,10 @@ def test_shared_group_only_delivers_to_active_participants(
     assert home.rows("SELECT recipient FROM receipts WHERE message_id = ?", sent) == [
         ("studio/sam",)
     ]
-    home.join("lee", "new-route")
+    with closing(open_store(home.store)) as conn:
+        join_participant(
+            conn, "lee", "agent", "new-route", CLOCK, Session(replace_route="local-route")
+        )
     later = _send(home, "@lee after you return")
     assert home.rows(
         "SELECT recipient FROM receipts WHERE message_id = ? ORDER BY recipient", later

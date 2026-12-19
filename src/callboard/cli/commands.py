@@ -2,6 +2,7 @@ import argparse
 import sqlite3
 from collections.abc import Sequence
 from contextlib import closing
+from dataclasses import replace
 from datetime import datetime, timedelta
 
 from callboard.bellhop_client import Caller
@@ -26,13 +27,15 @@ from callboard.conversations import canonical_id, clean_text, set_archived
 from callboard.errors import CallboardError
 from callboard.identity import (
     identity_source,
+    join_whoami,
     live_routes,
+    native_route,
+    reclaimable,
     require_human,
     route_of,
     session_routes,
     validate_handle,
     verified_routes,
-    whoami,
 )
 from callboard.jsonout import ok_payload
 from callboard.mentions import BROADCASTS
@@ -55,6 +58,8 @@ from callboard.store import (
     PruneCandidate,
     Session,
     away_of,
+    binding_guard,
+    check_route_replacement,
     end_away,
     join_participant,
     open_readonly,
@@ -66,6 +71,9 @@ from callboard.store import (
     prune_candidates,
     prune_participants,
     read_transaction,
+    reclaim_binding_is_active,
+    route_binding,
+    route_conflict,
     set_away,
 )
 
@@ -78,9 +86,9 @@ def describe(member: Participant) -> str:
     return "human, no route" if member.kind == "human" else "no route"
 
 
-def _session(bell: Caller) -> BellhopSession:
+def _session(bell: Caller) -> tuple[BellhopSession, str | None]:
     try:
-        return whoami(bell)
+        return join_whoami(bell)
     except CallboardError as error:
         if error.code != "not_in_session":
             raise
@@ -111,9 +119,76 @@ def join(args: argparse.Namespace, runtime: Runtime) -> int:
         )
     env = runtime.env
     handle = validate_handle(args.handle)
+    config = settings(runtime)
     kind: ParticipantKind = "human" if args.human else "agent"
-    session = None if args.human else _session(bellhop(runtime, settings(runtime)))
+    caller = None if args.human else bellhop(runtime, config)
+    session, claimant_harness = (None, None) if caller is None else _session(caller)
     route = None if session is None else route_of(session)
+    reclaim_route: str | None = None
+    reclaim_revision: int | None = None
+    if kind == "agent":
+        path = store_path(env)
+        try:
+            readonly = open_readonly(path)
+        except ValueError as error:
+            raise CallboardError(
+                f"cannot read store {path}: {error}", code="store_unavailable"
+            ) from error
+        binding: tuple[ParticipantKind | None, str | None] = (None, None)
+        active = False
+        revision: int | None = None
+        provenance: str | None = None
+        if readonly is not None:
+            with closing(readonly), read_transaction(readonly):
+                binding = route_binding(readonly, handle)
+                if handle in config.auto_reclaim_handles:
+                    active = reclaim_binding_is_active(readonly, handle)
+                    revision, provenance = binding_guard(readonly, handle)
+        if binding[0] == "human":
+            raise CallboardError(
+                f"handle '{handle}' is taken by a human; pick another handle", code="handle_taken"
+            )
+        if binding[0] is None and handle in BROADCASTS:
+            raise CallboardError(
+                f"handle '{handle}' is reserved for @{handle} mentions; pick another handle",
+                code="usage",
+            )
+        eligible = (
+            args.replace_route is None
+            and handle in config.auto_reclaim_handles
+            and active
+            and binding[0] == "agent"
+            and binding[1] is not None
+            and binding[1] != route
+            and revision is not None
+            and provenance == binding[1]
+            and session is not None
+            and caller is not None
+            and claimant_harness is not None
+        )
+        if (
+            eligible
+            and caller is not None
+            and session is not None
+            and binding[1] is not None
+            and claimant_harness is not None
+        ):
+            if reclaimable(caller, handle, binding[1], session, claimant_harness):
+                reclaim_route = binding[1]
+                reclaim_revision = revision
+            else:
+                try:
+                    refreshed = open_readonly(path)
+                except ValueError as error:
+                    raise CallboardError(
+                        f"cannot read store {path}: {error}", code="store_unavailable"
+                    ) from error
+                current_route = None
+                if refreshed is not None:
+                    with closing(refreshed):
+                        _, current_route = route_binding(refreshed, handle)
+                raise route_conflict(handle, route, current_route, None)
+        check_route_replacement(handle, kind, route, binding, reclaim_route or args.replace_route)
     with closing(open_store(store_path(env))) as conn:
         previous = participant(conn, handle, include_pruned=True)
         if previous is None and handle in BROADCASTS:
@@ -122,6 +197,13 @@ def join(args: argparse.Namespace, runtime: Runtime) -> int:
                 code="usage",
             )
         checked = _checked(session, previous, runtime)
+        checked = replace(
+            checked,
+            replace_route=args.replace_route,
+            reclaim_route=reclaim_route,
+            reclaim_revision=reclaim_revision,
+            native_route=native_route(session, claimant_harness),
+        )
         outcome = join_participant(conn, handle, kind, route, runtime.clock(), checked)
     current, previous = outcome.current, outcome.previous
     notices = [

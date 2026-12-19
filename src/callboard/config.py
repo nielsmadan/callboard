@@ -12,6 +12,7 @@ from tempfile import NamedTemporaryFile
 from typing import Literal, cast
 
 from callboard.errors import CallboardError
+from callboard.mentions import BROADCASTS
 from callboard.refs import NAME
 from callboard.trusted_paths import read_protected_config, trusted_installer_uids
 
@@ -25,7 +26,9 @@ DEFAULT_FLAG_THRESHOLD = 0.5
 DEFAULT_REJECT_THRESHOLD = 0.9
 MAX_MODEL_LENGTH = 256
 MAX_HELPER_LENGTH = 1024
-KEYS = frozenset({"max_attachment_bytes", "ping_command", "security", "federation"})
+KEYS = frozenset(
+    {"max_attachment_bytes", "ping_command", "security", "federation", "auto_reclaim_handles"}
+)
 SECURITY_KEYS = frozenset(
     {
         "enabled",
@@ -116,6 +119,7 @@ class Config:
     ping_command: tuple[str, ...] = DEFAULT_PING_COMMAND
     security: SecurityConfig = SecurityConfig()
     federation: Federation | None = None
+    auto_reclaim_handles: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -366,11 +370,25 @@ def _parse_config(text: str | None, path: Path) -> ConfigDocument:
     if not isinstance(security, dict):
         raise _table_error(path, "must be a table")
     federation = _federation(raw["federation"], path) if "federation" in raw else None
+    reclaim = raw.get("auto_reclaim_handles", [])
+    if (
+        not isinstance(reclaim, list)
+        or any(
+            not isinstance(item, str) or NAME.fullmatch(item) is None or item in BROADCASTS
+            for item in reclaim
+        )
+        or len(reclaim) != len(set(reclaim))
+    ):
+        raise CallboardError(
+            f"{path}: auto_reclaim_handles must be a list of distinct nonreserved local handles",
+            code="invalid_config",
+        )
     config = Config(
         max_attachment_bytes=limit,
         ping_command=tuple(command),
         security=parse_security(security, path),
         federation=federation,
+        auto_reclaim_handles=tuple(reclaim),
     )
     return ConfigDocument(text, "security" in raw, config)
 

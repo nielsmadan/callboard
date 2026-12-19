@@ -2,7 +2,7 @@ import argparse
 import os
 import sqlite3
 import stat
-from collections.abc import Callable, Sequence
+from collections.abc import Sequence
 from contextlib import closing
 from dataclasses import dataclass
 from datetime import datetime
@@ -14,16 +14,22 @@ from callboard.bellhop_client import Caller, caller_for, executable
 from callboard.cli.presentation import diagnostic, emit
 from callboard.config import Config, Federation, load_config
 from callboard.errors import CallboardError
-from callboard.identity import live_routes
+from callboard.identity import route_inventory, validate_handle
 from callboard.jsonout import error_payload, ok_payload
 from callboard.models import Participant, Runtime
 from callboard.paths import attachments_dir, config_path, data_dir, store_path
 from callboard.ping import ring_messages, ring_remote_messages
 from callboard.store import (
     MIGRATIONS,
+    binding_guard,
     connect_readonly,
+    failed_receipts,
+    open_readonly,
     open_store,
     participants,
+    read_transaction,
+    reclaim_binding_is_active,
+    route_binding,
     schema_version,
 )
 
@@ -57,35 +63,57 @@ def check_data_dir(path: Path, uid: int) -> Check:
     return Check("data_dir", "ok", str(path))
 
 
-def check_store(path: Path, *, upgrade: bool = False) -> tuple[Check, list[Participant]]:
+def check_store(
+    path: Path, *, upgrade: bool = False
+) -> tuple[Check, list[Participant], list[dict[str, object]]]:
     try:
         path.stat()
     except ABSENT:
-        return Check("store", "warn", f"{path} absent; created by the first callboard command"), []
+        return (
+            Check("store", "warn", f"{path} absent; created by the first callboard command"),
+            [],
+            [],
+        )
     except OSError as error:
-        return Check("store", "fail", f"cannot access {path}: {error.strerror}"), []
+        return Check("store", "fail", f"cannot access {path}: {error.strerror}"), [], []
     current = len(MIGRATIONS)
     try:
         with closing(connect_readonly(path)) as conn:
             version = schema_version(conn)
-            members = participants(conn) if version == current else []
+            with read_transaction(conn):
+                members = participants(conn) if version == current else []
+                failures = failed_receipts(conn) if version == current else []
         if upgrade and 0 < version < current:
             with closing(open_store(path)) as conn:
                 version = schema_version(conn)
-                members = participants(conn)
+                with read_transaction(conn):
+                    members = participants(conn)
+                    failures = failed_receipts(conn)
     except CallboardError as error:
-        return Check("store", "fail", str(error)), []
+        return Check("store", "fail", str(error)), [], []
     except sqlite3.Error as error:
-        return Check("store", "fail", f"cannot read {path}: {error}"), []
+        return Check("store", "fail", f"cannot read {path}: {error}"), [], []
     if version > current:
-        return Check(
-            "store", "fail", f"schema version {version} is newer than this callboard ({current})"
-        ), []
+        return (
+            Check(
+                "store",
+                "fail",
+                f"schema version {version} is newer than this callboard ({current})",
+            ),
+            [],
+            [],
+        )
     if version < current:
-        return Check(
-            "store", "warn", f"schema version {version}; migrates to {current} on next use"
-        ), []
-    return Check("store", "ok", f"schema version {version}, {len(members)} participants"), members
+        return (
+            Check("store", "warn", f"schema version {version}; migrates to {current} on next use"),
+            [],
+            [],
+        )
+    return (
+        Check("store", "ok", f"schema version {version}, {len(members)} participants"),
+        members,
+        failures,
+    )
 
 
 def check_config(path: Path) -> tuple[Config, Check]:
@@ -103,23 +131,6 @@ def check_bellhop(bell: Caller) -> Check:
     except CallboardError as error:
         return Check("bellhop", "fail", str(error))
     return Check("bellhop", "ok", found)
-
-
-def check_routes(
-    members: Sequence[Participant], live: Callable[[], frozenset[str]]
-) -> tuple[Check, list[Participant]]:
-    routed = [member for member in members if member.kind == "agent" and member.route]
-    if not routed:
-        return Check("routes", "ok", "no agent routes to check"), []
-    try:
-        resolvable = live()
-    except CallboardError as error:
-        return Check("routes", "warn", f"cannot check routes; {error}"), []
-    unresolved = [member for member in routed if member.route not in resolvable]
-    if unresolved:
-        detail = f"{len(unresolved)} of {len(routed)} routes no longer resolve"
-        return Check("routes", "warn", detail), unresolved
-    return Check("routes", "ok", f"{len(routed)} routes resolve"), []
 
 
 def _lines(checks: Sequence[Check], unresolved: Sequence[Participant]) -> list[str]:
@@ -173,13 +184,119 @@ def _pruned_line(pruned: Pruned | None) -> str:
     )
 
 
+def reclaim_diagnosis(args: argparse.Namespace, runtime: Runtime) -> int:
+    if args.reping or args.prune or args.as_handle is not None:
+        raise CallboardError(
+            "--reclaim-handle cannot be combined with --reping, --prune or --as", code="usage"
+        )
+    handle = validate_handle(args.reclaim_handle)
+    config = load_config(config_path(runtime.env))
+    designated = handle in config.auto_reclaim_handles
+    path = store_path(runtime.env)
+    provenance = "unknown"
+    eligibility = "unknown"
+    reason = "store unavailable"
+    binding: tuple[str | None, str | None] = (None, None)
+    revision: int | None = None
+    try:
+        conn = open_readonly(path)
+        if conn is None:
+            provenance, eligibility, reason = "no_binding", "ineligible", "no binding"
+        else:
+            with closing(conn), read_transaction(conn):
+                binding = route_binding(conn, handle)
+                active = reclaim_binding_is_active(conn, handle)
+                revision, recorded = binding_guard(conn, handle)
+            if binding[0] is None or binding[1] is None:
+                provenance, eligibility, reason = "no_binding", "ineligible", "no binding"
+            else:
+                provenance = (
+                    "enrolled"
+                    if active
+                    and binding[1] is not None
+                    and revision is not None
+                    and recorded == binding[1]
+                    else "unverified"
+                )
+                if not designated:
+                    eligibility, reason = "ineligible", "handle is not designated"
+                elif provenance != "enrolled":
+                    eligibility, reason = "ineligible", "current binding is not enrolled"
+                elif binding[1] is not None and revision is not None:
+                    eligibility, reason = (
+                        "unknown",
+                        "claimant identity cannot be established read-only",
+                    )
+    except (CallboardError, sqlite3.Error, ValueError) as error:
+        reason = str(error)
+    if not designated:
+        eligibility, reason = "ineligible", "handle is not designated"
+    result = {
+        "handle": handle,
+        "designated": designated,
+        "provenance": provenance,
+        "eligibility": eligibility,
+        "reason": reason,
+    }
+    emit(
+        ok_payload({"reclaim": result}),
+        [
+            f"{handle}: designated={str(designated).lower()} provenance={provenance} eligibility={eligibility} ({reason})"
+        ],
+        json_mode=args.json,
+    )
+    return 0
+
+
 def doctor(args: argparse.Namespace, runtime: Runtime) -> int:
+    if args.reclaim_handle is not None:
+        return reclaim_diagnosis(args, runtime)
     env = runtime.env
     config, config_check = check_config(config_path(env))
     bell = caller_for(config.ping_command, env, runtime.deadline)
-    store_check, members = check_store(store_path(env), upgrade=args.reping)
+    store_check, members, failures = check_store(store_path(env), upgrade=args.reping)
     bellhop_check = check_bellhop(bell)
-    routes_check, unresolved = check_routes(members, lambda: live_routes(bell))
+    routed = [member for member in members if member.kind == "agent" and member.route]
+    listed, configured, complete, inventory_warnings = (
+        route_inventory(bell) if routed else (set(), set(), True, [])
+    )
+    routes = [
+        {
+            "handle": member.handle,
+            "route": member.route,
+            "status": (
+                "configured"
+                if member.route in configured
+                else "listed"
+                if member.route in listed
+                else "not_listed"
+                if complete
+                else "unknown"
+            ),
+        }
+        for member in routed
+    ]
+    unresolved = [
+        member
+        for member, route in zip(routed, routes, strict=True)
+        if route["status"] == "not_listed"
+    ]
+    if inventory_warnings:
+        routes_check = Check(
+            "routes", "warn", f"cannot check routes; {'; '.join(inventory_warnings)}"
+        )
+    elif unresolved:
+        routes_check = Check(
+            "routes",
+            "warn",
+            f"{len(unresolved)} of {len(routed)} routes not listed in this snapshot",
+        )
+    else:
+        routes_check = Check(
+            "routes",
+            "ok",
+            f"{len(routed)} routes listed or configured" if routed else "no agent routes to check",
+        )
     checks = [
         check_data_dir(data_dir(env), os.getuid()),
         store_check,
@@ -192,8 +309,12 @@ def doctor(args: argparse.Namespace, runtime: Runtime) -> int:
             {"name": check.name, "status": check.status, "detail": check.detail} for check in checks
         ],
         "unresolved": [{"handle": member.handle, "route": member.route} for member in unresolved],
+        "routes": routes,
+        "failed_receipts": failures,
     }
     lines = _lines(checks, unresolved)
+    lines.extend(f"route: {row['handle']} ({row['route']}): {row['status']}" for row in routes)
+    lines.extend(f"failed receipt: {row['message_id']} to {row['recipient']}" for row in failures)
     warnings: list[str] = []
     if args.reping:
         reping = _reping(runtime, bell, config.federation) if store_check.status == "ok" else None

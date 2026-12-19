@@ -618,6 +618,37 @@ SCHEMA_V19: tuple[str, ...] = (
     "CREATE INDEX thread_follows_handle ON thread_follows (handle)",
 )
 
+SCHEMA_V20: tuple[str, ...] = (
+    "CREATE TABLE binding_guard (handle TEXT PRIMARY KEY, revision INTEGER NOT NULL, native_route TEXT)",
+    "INSERT INTO binding_guard (handle, revision) SELECT handle, 0 FROM participants WHERE peer IS NULL",
+    """CREATE TRIGGER binding_guard_insert AFTER INSERT ON participants
+    WHEN NEW.peer IS NULL BEGIN
+      INSERT INTO binding_guard (handle, revision, native_route) VALUES (NEW.handle, 1, NULL)
+      ON CONFLICT (handle) DO UPDATE SET revision = revision + 1, native_route = NULL;
+    END""",
+    """CREATE TRIGGER binding_guard_update AFTER UPDATE OF kind, route, pruned_at ON participants
+    WHEN OLD.peer IS NULL AND NEW.peer IS NULL AND OLD.handle IS NEW.handle AND
+      (OLD.kind IS NOT NEW.kind OR OLD.route IS NOT NEW.route OR OLD.pruned_at IS NOT NEW.pruned_at) BEGIN
+      INSERT INTO binding_guard (handle, revision, native_route) VALUES (NEW.handle, 1, NULL)
+      ON CONFLICT (handle) DO UPDATE SET revision = revision + 1, native_route = NULL;
+    END""",
+    """CREATE TRIGGER binding_guard_delete AFTER DELETE ON participants
+    WHEN OLD.peer IS NULL BEGIN
+      INSERT INTO binding_guard (handle, revision, native_route) VALUES (OLD.handle, 1, NULL)
+      ON CONFLICT (handle) DO UPDATE SET revision = revision + 1, native_route = NULL;
+    END""",
+    """CREATE TRIGGER binding_guard_move_old AFTER UPDATE OF handle, peer ON participants
+    WHEN OLD.peer IS NULL AND (OLD.handle IS NOT NEW.handle OR NEW.peer IS NOT NULL) BEGIN
+      INSERT INTO binding_guard (handle, revision, native_route) VALUES (OLD.handle, 1, NULL)
+      ON CONFLICT (handle) DO UPDATE SET revision = revision + 1, native_route = NULL;
+    END""",
+    """CREATE TRIGGER binding_guard_move_new AFTER UPDATE OF handle, peer ON participants
+    WHEN NEW.peer IS NULL AND (OLD.handle IS NOT NEW.handle OR OLD.peer IS NOT NULL) BEGIN
+      INSERT INTO binding_guard (handle, revision, native_route) VALUES (NEW.handle, 1, NULL)
+      ON CONFLICT (handle) DO UPDATE SET revision = revision + 1, native_route = NULL;
+    END""",
+)
+
 
 MIGRATIONS: tuple[tuple[str, ...], ...] = (
     SCHEMA_V1,
@@ -639,6 +670,7 @@ MIGRATIONS: tuple[tuple[str, ...], ...] = (
     SCHEMA_V17,
     SCHEMA_V18,
     SCHEMA_V19,
+    SCHEMA_V20,
 )
 
 
@@ -1020,6 +1052,17 @@ def _has_participant_activity(conn: sqlite3.Connection) -> bool:
         ).fetchone()
         is not None
     )
+
+
+def failed_receipts(conn: sqlite3.Connection) -> list[dict[str, object]]:
+    rows = conn.execute(
+        "SELECT r.message_id, r.recipient, r.ping_state, r.bellhop_id FROM receipts r "
+        "JOIN participants p ON p.handle = r.recipient "
+        "WHERE r.ping_state = 'failed' AND p.kind = 'agent' "
+        "AND p.peer IS NULL "
+        "ORDER BY r.message_id, r.recipient"
+    ).fetchall()
+    return [dict(row) for row in rows]
 
 
 def participants(conn: sqlite3.Connection) -> list[Participant]:
@@ -1405,6 +1448,94 @@ class Session:
     live_routes: frozenset[str] | None = None
     unknown: str = "not checked"
     session_id: str | None = None
+    replace_route: str | None = None
+    reclaim_route: str | None = None
+    reclaim_revision: int | None = None
+    native_route: str | None = None
+
+
+def check_route_replacement(
+    handle: str,
+    kind: ParticipantKind,
+    route: str | None,
+    binding: tuple[ParticipantKind | None, str | None],
+    expected_route: str | None,
+) -> None:
+    previous_kind, current_route = binding
+    conflict = kind == "agent" and previous_kind == "agent"
+    if (expected_route is not None and expected_route != current_route) or (
+        conflict and current_route is not None and current_route != route and expected_route is None
+    ):
+        raise route_conflict(handle, route, current_route, expected_route)
+
+
+def route_conflict(
+    handle: str, requested: str | None, current: str | None, expected: str | None
+) -> CallboardError:
+    return CallboardError(
+        f"handle '{handle}' current route is {current or '-'}; report the conflict to the operator",
+        code="handle_taken",
+        extra={
+            "handle": handle,
+            "current_route": current,
+            "requested_route": requested,
+            "expected_route": expected,
+        },
+    )
+
+
+def route_binding(
+    conn: sqlite3.Connection, handle: str
+) -> tuple[ParticipantKind | None, str | None]:
+    row = conn.execute(
+        "SELECT kind, route FROM participants WHERE handle = ?", (handle,)
+    ).fetchone()
+    return (None, None) if row is None else (row["kind"], row["route"])
+
+
+def binding_guard(conn: sqlite3.Connection, handle: str) -> tuple[int | None, str | None]:
+    present = conn.execute(
+        "SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'binding_guard'"
+    ).fetchone()
+    if present is None:
+        return None, None
+    row = conn.execute(
+        "SELECT revision, native_route FROM binding_guard WHERE handle = ?", (handle,)
+    ).fetchone()
+    return (None, None) if row is None else (row["revision"], row["native_route"])
+
+
+PRUNING_SCHEMA_VERSION = 4
+FEDERATION_SCHEMA_VERSION = 6
+
+
+def reclaim_binding_is_active(conn: sqlite3.Connection, handle: str) -> bool:
+    columns = {row["name"] for row in conn.execute("PRAGMA table_info(participants)")}
+    version, preview = _migration_state(conn)
+    screening_v4 = version == PRUNING_SCHEMA_VERSION and has_screening_audit(conn)
+    if (
+        version >= PRUNING_SCHEMA_VERSION
+        and "pruned_at" not in columns
+        and not preview
+        and not screening_v4
+    ) or (version >= FEDERATION_SCHEMA_VERSION and "peer" not in columns):
+        return False
+    binding = route_binding(conn, handle)
+    if binding[0] != "agent":
+        return False
+    if (
+        "pruned_at" in columns
+        and conn.execute(
+            "SELECT pruned_at FROM participants WHERE handle = ?", (handle,)
+        ).fetchone()[0]
+        is not None
+    ):
+        return False
+    return (
+        "peer" not in columns
+        or conn.execute("SELECT peer FROM participants WHERE handle = ?", (handle,)).fetchone()[0]
+        is None
+    )
 
 
 def join_participant(
@@ -1420,9 +1551,35 @@ def join_participant(
     routes = dict.fromkeys([*([route] if route else []), *session.routes])
     with write(conn):
         previous = participant(conn, handle, include_pruned=True)
+        if session.reclaim_route is not None and (
+            previous is None
+            or previous.kind != "agent"
+            or previous.pruned_at is not None
+            or previous.route != session.reclaim_route
+            or session.reclaim_revision is None
+            or binding_guard(conn, handle) != (session.reclaim_revision, session.reclaim_route)
+        ):
+            raise CallboardError(
+                f"handle '{handle}' changed while checking its route; "
+                f"current route is {previous.route if previous and previous.route else '-'}",
+                code="handle_taken",
+                extra={
+                    "handle": handle,
+                    "current_route": previous.route if previous else None,
+                    "requested_route": route,
+                    "expected_route": session.reclaim_route,
+                },
+            )
         refusal = taken(handle, kind, previous, session)
         if refusal:
             raise CallboardError(refusal, code="handle_taken")
+        check_route_replacement(
+            handle,
+            kind,
+            route,
+            (previous.kind, previous.route) if previous else (None, None),
+            session.reclaim_route if session.reclaim_route is not None else session.replace_route,
+        )
         displaced = tuple(
             dict.fromkeys(
                 other.handle
@@ -1442,6 +1599,12 @@ def join_participant(
             " last_active_at = max(coalesce(last_active_at, created_at), excluded.last_active_at)",
             (handle, kind, route, now, now),
         )
+        if binding_guard(conn, handle)[0] is not None:
+            conn.execute(
+                "UPDATE binding_guard SET revision = revision + 1, native_route = ? "
+                "WHERE handle = ? AND native_route IS NOT ?",
+                (session.native_route, handle, session.native_route),
+            )
         if session.session_id is not None:
             conn.execute(
                 "UPDATE invitations SET recipient = ? WHERE session_id = ? AND recipient IS NULL",

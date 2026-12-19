@@ -73,7 +73,7 @@ in this envelope too, whenever `--json` appears on the command line.
 - `outbox_capacity` means the store's outgoing queue is full. Sync peers to clear space before
   retrying the command.
 - `handle_taken`: `join --human` named an agent's handle whose route still resolves in bellhop
-  (a live session or a configured agent; also when bellhop cannot say), or `join` from an agent
+  (a live session or a configured agent; also when bellhop cannot say), or an agent join conflicts with an existing route or a stale `--replace-route`, or `join` from an agent
   session named a human's handle.
 - `attachment_missing`: an attachment row exists but its file is gone from `attachments/`.
 - `screening_rejected`: the score reached the rejection threshold.
@@ -304,7 +304,9 @@ stored delivery state and the latest saved `recipient` and `read_at`.
 
 `participant` is the handle as joined. `previous` is the same handle as it was before, or `null`
 for a new one. `displaced` lists other handles this session held, which lose their route.
-`warnings` repeats what the text mode prints on stderr about them.
+`warnings` repeats what the text mode prints on stderr about them. A route conflict returns
+`handle_taken` with `handle`, `current_route`, `requested_route`, and `expected_route`; the
+last three can be null when no route exists or was expected.
 
 ## `callboard prune --dry-run --json`
 
@@ -429,15 +431,70 @@ state and warning count. The fields are for people and may grow.
 
 ```json
 {
-  "schema_version": 1, "status": "ok", "warnings": [],
+  "schema_version": 1,
+  "status": "ok",
+  "warnings": [],
   "checks": [
-    {"name": "data_dir", "status": "ok", "detail": "/home/u/.local/share/callboard"},
-    {"name": "store", "status": "ok", "detail": "schema version 18, 3 participants"},
-    {"name": "bellhop", "status": "ok", "detail": "/usr/local/bin/bellhop"},
-    {"name": "routes", "status": "warn", "detail": "1 of 2 routes no longer resolve"},
-    {"name": "config", "status": "ok", "detail": "/home/u/.config/callboard/config.toml"}
+    {
+      "name": "data_dir",
+      "status": "ok",
+      "detail": "/var/folders/lc/vlsgsdm90bv0zythw30qtd5h0000gn/T/cb-qa-doctor-j3ygqs5l/data/callboard"
+    },
+    {
+      "name": "store",
+      "status": "ok",
+      "detail": "schema version 20, 6 participants"
+    },
+    {
+      "name": "bellhop",
+      "status": "ok",
+      "detail": "/Users/nielsmadan/fleet/work/callboard/explicit-handle-replacement/tests/fakes/bellhop"
+    },
+    {
+      "name": "routes",
+      "status": "warn",
+      "detail": "1 of 5 routes not listed in this snapshot"
+    },
+    {
+      "name": "config",
+      "status": "ok",
+      "detail": "/var/folders/lc/vlsgsdm90bv0zythw30qtd5h0000gn/T/cb-qa-doctor-j3ygqs5l/config/callboard/config.toml absent; using the defaults"
+    }
   ],
-  "unresolved": [{"handle": "gone", "route": "0b0b0b0b-dead-4c8e-9d3b-1f6a2e8c0d47"}]
+  "unresolved": [
+    {
+      "handle": "missing",
+      "route": "deadbeef-0000-4000-8000-000000000000"
+    }
+  ],
+  "routes": [
+    {
+      "handle": "alias",
+      "route": "scribe",
+      "status": "listed"
+    },
+    {
+      "handle": "missing",
+      "route": "deadbeef-0000-4000-8000-000000000000",
+      "status": "not_listed"
+    },
+    {
+      "handle": "named",
+      "route": "enki",
+      "status": "configured"
+    },
+    {
+      "handle": "other",
+      "route": "2e20ffff-0000-4000-8000-000000000002",
+      "status": "listed"
+    },
+    {
+      "handle": "sleeping",
+      "route": "nanna",
+      "status": "configured"
+    }
+  ],
+  "failed_receipts": []
 }
 ```
 
@@ -451,15 +508,31 @@ An explicit `--reping` upgrades a supported older store before retrying its rece
 
 Each check's `status` is `ok`, `warn` or `fail`. A `config` file that cannot be read or has an
 invalid value is a failed check; the other checks then run with the defaults. When any check fails, the object is the error
-envelope (`doctor_failed`, exit 1) with `checks` and `unresolved` still present. A route resolves
-when it is a live session id or agent name in `bellhop sessions --json`, or an agent listed in
-`bellhop agents --json`. A configured agent that is not running counts as resolved: an `idle`
-or `now` ping asks bellhop to start it (`--wake`), with the ping as its first prompt. The receipt
+envelope (`doctor_failed`, exit 1) with `checks` and route information still present. `routes`
+lists each local active agent route with status `configured`, `listed`, `not_listed`, or `unknown`.
+A configured name is wakeable; a bound-only alias counts as listed only when its session appears
+in the snapshot. An incomplete inventory yields `unknown` for routes not positively identified.
+`unresolved` retains the routes classified `not_listed`. `failed_receipts` lists message identifiers,
+recipients, states and Bellhop identifiers without message bodies. A configured agent that is not
+running can be started by an `idle` or `now` ping (`--wake`), with the ping as its first prompt. The receipt
 is `pending` until the agent is up, `sent` once it is, and `confirmed` when bellhop finds the
 ping in the new session's transcript; an inline ping that started its recipient is then read.
 When bellhop cannot start the agent, the receipt stays `pending` and bellhop's warning is passed
 on; when the agent's last start failed, bellhop answers `launch_failed` and the receipt is
 `failed`.
+
+## `callboard doctor --reclaim-handle <handle> --json`
+
+```json
+{"schema_version": 1, "status": "ok", "warnings": [], "reclaim": {"handle": "desk", "designated": true, "provenance": "enrolled", "eligibility": "unknown", "reason": "claimant identity cannot be established read-only"}}
+```
+
+`designated` is the configuration decision. `provenance` is `enrolled`, `unverified`,
+`no_binding`, or `unknown`; it describes the current stored binding independently of Bellhop
+availability. `eligibility` is `ineligible` or `unknown`, with a human-readable `reason`. A
+designated, enrolled binding has unknown eligibility because claimant identity cannot be established
+read-only. Inspection makes no Bellhop calls. This snapshot is not authorization for a later join. `--reping`, `--prune`
+and `--as` cannot be combined with this inspection.
 
 ## `callboard dm|group send|mail send|mail reply … --json`
 

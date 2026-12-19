@@ -75,7 +75,10 @@ def test_routes_that_no_longer_resolve_are_listed(
         {"handle": "gone", "route": "0b0b0b0b-dead-4c8e-9d3b-1f6a2e8c0d47"},
         {"handle": "stranger", "route": "nergal"},
     ]
-    assert bellhop.calls() == [["sessions", "--json"], ["agents", "--json"]]
+    assert bellhop.calls() == [
+        ["sessions", "--json", "--read-only", "--no-probe"],
+        ["agents", "--json", "--read-only"],
+    ]
 
 
 def test_all_routes_resolving_passes_in_text(
@@ -90,8 +93,9 @@ def test_all_routes_resolving_passes_in_text(
             f"ok    data_dir  {data_dir(os.environ)}\n"
             f"ok    store     schema version {len(MIGRATIONS)}, 1 participants\n"
             f"ok    bellhop   {FAKES / 'bellhop'}\n"
-            "ok    routes    1 routes resolve\n"
+            "ok    routes    1 routes listed or configured\n"
             f"ok    config    {config_path(os.environ)} absent; using the defaults\n"
+            "route: enki (enki): configured\n"
         ),
         "",
     )
@@ -110,7 +114,8 @@ def test_a_failing_bellhop_sessions_call_is_a_warning(
         "status": "warn",
         "detail": (
             "cannot check routes; bellhop sessions printed no schema_version 1 JSON (exit 2):"
-            " fake bellhop: no fixture for 'sessions'"
+            " fake bellhop: no fixture for 'sessions'; bellhop agents printed no schema_version 1 JSON"
+            " (exit 2): fake bellhop: no fixture for 'agents'"
         ),
     }
 
@@ -186,6 +191,7 @@ def test_store_checks(tmp_path: Path) -> None:
     assert check_store(path) == (
         Check("store", "ok", f"schema version {current}, 0 participants"),
         [],
+        [],
     )
     with closing(sqlite3.connect(path)) as conn:
         conn.execute("UPDATE meta SET value = ? WHERE key = 'schema_version'", (current + 1,))
@@ -197,16 +203,18 @@ def test_store_checks(tmp_path: Path) -> None:
             f"schema version {current + 1} is newer than this callboard ({current})",
         ),
         [],
+        [],
     )
     empty = tmp_path / "empty.sqlite"
     sqlite3.connect(empty).close()
     assert check_store(empty) == (
         Check("store", "warn", f"schema version 0; migrates to {current} on next use"),
         [],
+        [],
     )
     corrupt = tmp_path / "corrupt.sqlite"
     corrupt.write_bytes(b"definitely not sqlite" * 50)
-    check, members = check_store(corrupt)
+    check, members, _ = check_store(corrupt)
     assert (check.status, members) == ("fail", [])
     assert check.detail.startswith(f"cannot read {corrupt}: ")
 
@@ -304,3 +312,166 @@ def test_a_broken_config_is_a_failed_check_and_the_rest_still_runs(
         f"{path}: ping_command must be a non-empty list of strings; got 'bellhop';"
         " using the defaults"
     )
+
+
+def test_doctor_classifies_inventory_and_does_not_change_store(
+    cb: Callboard, bellhop_routes: FakeBellhop
+) -> None:
+    seed(("sleeping", "nanna"), ("bound", "scribe"), ("missing", "missing"), ("person", None))
+    before = rows("SELECT * FROM participants ORDER BY handle")
+    result = cb("doctor", "--json")
+    assert {row["handle"]: row["status"] for row in result.json()["routes"]} == {
+        "bound": "listed",
+        "missing": "not_listed",
+        "sleeping": "configured",
+    }
+    assert rows("SELECT * FROM participants ORDER BY handle") == before
+    bellhop_routes.respond(
+        "sessions",
+        {"schema_version": 1, "status": "ok", "warnings": ["incomplete"], "sessions": []},
+    )
+    result = cb("doctor", "--json")
+    assert {row["handle"]: row["status"] for row in result.json()["routes"]} == {
+        "bound": "unknown",
+        "missing": "unknown",
+        "sleeping": "configured",
+    }
+
+
+def test_failed_ring_is_stored_and_diagnosed_without_replay(
+    cb: Callboard, bellhop_routes: FakeBellhop
+) -> None:
+    seed(("sender", None), ("recipient", "old-session"))
+    bellhop_routes.replay("send", "send-target-not-found.json")
+    sent = cb("--as", "sender", "dm", "recipient", "private content", "--json")
+    assert sent.code == 0
+    message_id = sent.json()["message"]["id"]
+    assert rows("SELECT body FROM messages WHERE id = ?", message_id) == [("private content",)]
+    before = rows("SELECT * FROM receipts")
+    calls = len([call for call in bellhop_routes.calls() if call[0] == "send"])
+    result = cb("doctor", "--json")
+    assert result.json()["failed_receipts"] == [
+        {
+            "message_id": message_id,
+            "recipient": "recipient",
+            "ping_state": "failed",
+            "bellhop_id": None,
+        }
+    ]
+    assert "private content" not in result.out
+    assert rows("SELECT * FROM receipts") == before
+    assert len([call for call in bellhop_routes.calls() if call[0] == "send"]) == calls
+
+
+def test_old_bellhop_is_unknown_without_mutating_fallback(
+    cb: Callboard, bellhop_routes: FakeBellhop, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seed(("recipient", "old-session"))
+    monkeypatch.setenv("FAKE_BELLHOP_OLD_INVENTORY", "1")
+    result = cb("doctor", "--json")
+    assert result.code == 0
+    assert result.json()["routes"][0]["status"] == "unknown"
+    assert "unrecognized arguments" in result.json()["checks"][3]["detail"]
+    assert bellhop_routes.calls() == [
+        ["sessions", "--json", "--read-only", "--no-probe"],
+        ["agents", "--json", "--read-only"],
+    ]
+
+
+def test_partial_inventory_keeps_positive_evidence(
+    cb: Callboard, bellhop_routes: FakeBellhop
+) -> None:
+    seed(("sleeping", "nanna"), ("other", "missing"))
+    payload = json.loads((Path(__file__).parent / "contract" / "agents.json").read_text())
+    payload["warnings"] = ["incomplete discovery"]
+    bellhop_routes.respond("agents", payload)
+    result = cb("doctor", "--json")
+    assert {row["handle"]: row["status"] for row in result.json()["routes"]} == {
+        "other": "unknown",
+        "sleeping": "configured",
+    }
+
+
+def test_doctor_reports_receipt_table_failure_as_store_check(cb: Callboard) -> None:
+    seed(("person", None))
+    with closing(sqlite3.connect(store_path(os.environ))) as conn:
+        conn.execute("DROP TABLE receipts")
+        conn.commit()
+    result = cb("doctor", "--json")
+    assert result.json()["error"]["code"] == "doctor_failed"
+    assert result.json()["checks"][1]["status"] == "fail"
+
+
+def test_inventory_nonzero_ok_response_is_unknown(
+    cb: Callboard, bellhop_routes: FakeBellhop, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seed(("session", "2e2042a9-937c-4e03-ba25-74b5ba14a58f"), ("sleeper", "nanna"))
+    monkeypatch.setenv("FAKE_BELLHOP_SESSIONS_EXIT", "1")
+    result = cb("doctor", "--json")
+    assert {row["handle"]: row["status"] for row in result.json()["routes"]} == {
+        "session": "unknown",
+        "sleeper": "configured",
+    }
+    assert "exited 1 despite an ok response" in result.json()["checks"][3]["detail"]
+
+
+def test_agent_inventory_nonzero_ok_does_not_hide_listed_sessions(
+    cb: Callboard, bellhop_routes: FakeBellhop, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seed(("session", "2e2042a9-937c-4e03-ba25-74b5ba14a58f"), ("sleeper", "nanna"))
+    monkeypatch.setenv("FAKE_BELLHOP_AGENTS_EXIT", "1")
+    result = cb("doctor", "--json")
+    assert {row["handle"]: row["status"] for row in result.json()["routes"]} == {
+        "session": "listed",
+        "sleeper": "unknown",
+    }
+    assert "exited 1 despite an ok response" in result.json()["checks"][3]["detail"]
+
+
+def test_impossible_agent_inventory_keeps_positives_but_not_absence(
+    bellhop: FakeBellhop, capsys: pytest.CaptureFixture[str]
+) -> None:
+    bellhop.replay("sessions", "sessions.json")
+    fixture = json.loads((Path(__file__).parent / "contract" / "agents.json").read_text())
+    fixture["agents"].append({"agent": "invalid", "configured": False, "binding": None})
+    bellhop.respond("agents", fixture)
+    _seed(("named", "nanna"), ("gone", "missing-route"))
+    code, payload = _doctor(capsys)
+    assert code == 0
+    assert payload["routes"] == [
+        {"handle": "gone", "route": "missing-route", "status": "unknown"},
+        {"handle": "named", "route": "nanna", "status": "configured"},
+    ]
+    assert payload["unresolved"] == []
+    assert _statuses(payload)["routes"] == "warn"
+
+
+def test_duplicate_agent_inventory_keeps_each_positive_binding(
+    bellhop: FakeBellhop, capsys: pytest.CaptureFixture[str]
+) -> None:
+    bellhop.replay("sessions", "sessions.json")
+    fixture = json.loads((Path(__file__).parent / "contract" / "agents.json").read_text())
+    fixture["agents"].append(
+        {
+            "agent": "scribe",
+            "configured": False,
+            "binding": {"state": "live", "session_id": "missing"},
+        }
+    )
+    fixture["agents"].append(
+        {
+            "agent": "failed",
+            "configured": False,
+            "binding": {"state": "failed"},
+        }
+    )
+    bellhop.respond("agents", fixture)
+    _seed(("bound", "scribe"), ("gone", "missing-route"))
+    code, payload = _doctor(capsys)
+    assert code == 0
+    assert payload["routes"] == [
+        {"handle": "bound", "route": "scribe", "status": "listed"},
+        {"handle": "gone", "route": "missing-route", "status": "unknown"},
+    ]
+    assert payload["unresolved"] == []
+    assert _statuses(payload)["routes"] == "warn"

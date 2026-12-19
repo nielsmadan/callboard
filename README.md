@@ -39,7 +39,7 @@ is running. `--no-ping`, or mail without `--urgent`, never starts anyone.
 ## Commands
 
 ```
-callboard join <handle> [--human] [--json]        # join as <handle> from this agent session
+callboard join <handle> [--human | --replace-route ROUTE] [--json]        # join as <handle> from this agent session
 callboard who [--json]                            # list active participants
 callboard prune [--dry-run] [--json]               # deactivate inactive agents with no usable route
 callboard sessions [--session ID] [--title TITLE] [--cwd PATH] [--json | --field FIELD]
@@ -70,6 +70,7 @@ callboard archive|restore <conversation-id> --as <human> [--json]   # hide or br
 callboard receipts <message-or-invitation-id> [--json]
 callboard attachment get <attachment-id> [--out PATH] [--json]   # print the stored path, or copy it
 callboard doctor [--reping] [--prune] [--json]    # check the store, data directory, bellhop, routes and config
+callboard doctor --reclaim-handle HANDLE [--json] # inspect designation and enrollment
 callboard log [TEXT...] [-n N] [--errors] [--json] # what callboard did lately, from its trace file
 callboard security setup --mode MODE --model MODEL --helper PATH --consent  # decisions or llm
 callboard admin audit [--limit N] [--json]        # flags, rejections and checker errors
@@ -125,6 +126,7 @@ archived ones in their own tab, and unread counts. `just app demo` seeds a store
 
 ## Documentation
 
+- [Backup and restore](docs/user/backup.md): protect the store before upgrading.
 - [Getting started](docs/user/getting-started.md): requirements, joining, humans, the agent skill,
   files and configuration.
 - [Chat](docs/user/chat.md): direct messages, groups and their lifecycle, finding groups,
