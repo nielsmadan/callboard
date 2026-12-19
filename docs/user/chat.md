@@ -290,6 +290,27 @@ deleted group:ship2 and its 6 messages
 
 ## Finding groups and conversations
 
+`callboard contacts` summarizes your direct correspondents, including peer-qualified DMs. It
+shows session and away observations, ordinary ring routing, the latest message in each direction,
+and the number without a recorded read acknowledgement in each direction. Groups and mail are
+excluded. Archived DMs are hidden unless `--include-archived` is passed. The command does not
+mark messages read or change the Callboard store. A remote read acknowledgement can arrive later;
+peer-store delivery and a successful ring do not mean the recipient read the message.
+
+The default takes one read-only Bellhop session inventory with route checks and one read-only
+agent inventory when local routes need checking. `--no-probe` skips the checks for frequent polling;
+it does not skip implicit caller resolution. An unchecked or incomplete
+observation is unknown, not unreachable. Remote presence and routing are unknown. A configured
+agent with no listed session may be wakeable; that does not mean it is running. Observations can
+change immediately. Without `--as` or `CALLBOARD_AS`, identity resolution calls ordinary
+`bellhop whoami`, which can start the Bellhop drainer and update Bellhop state. Set an explicit
+caller for polling when those side effects are undesirable.
+
+A ring can be `suppressed` by the recipient's DM attention setting. A deactivated handle has no
+route until it rejoins, although its history remains. Stores from before schema version 6 and
+older federation stores without participant identity columns need a normal Callboard command to
+upgrade them before `contacts` can read them; the command never migrates a store itself.
+
 In utu's session:
 
 ```

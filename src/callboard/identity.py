@@ -55,7 +55,9 @@ def _bellhop(name: str, caller: Caller) -> dict[str, object]:
     return require_ok(call(caller, [name, "--json"]), name)
 
 
-def whoami(caller: Caller) -> BellhopSession:
+def whoami(caller: Caller, *, strict_deadline: bool = False) -> BellhopSession:
+    if strict_deadline:
+        return parse_whoami(require_ok(call(caller, ["whoami", "--json"], worst=0), "whoami"))
     return parse_whoami(_bellhop("whoami", caller))
 
 
@@ -120,6 +122,57 @@ def route_inventory(caller: Caller) -> tuple[set[str], set[str], bool, list[str]
             warnings.append(str(error))
     listed.update(name for name, session_id in bindings.items() if session_id in session_ids)
     return listed, configured, not warnings, warnings
+
+
+def contact_inventory(
+    caller: Caller, name: str, flags: list[str]
+) -> tuple[list[dict[str, object]], bool, list[str]]:
+    try:
+        reply = call(caller, [name, "--json", "--read-only", *flags], worst=0)
+        payload = require_ok(reply, name)
+        rows = payload.get(name)
+        raw_warnings = payload.get("warnings")
+        if (
+            reply.exit_code
+            or not isinstance(rows, list)
+            or any(not isinstance(row, dict) for row in rows)
+            or not isinstance(raw_warnings, list)
+            or any(not isinstance(warning, str) for warning in raw_warnings)
+        ):
+            raise CallboardError(
+                f"bellhop {name} returned invalid inventory", code="bellhop_failed"
+            )
+        warnings = warnings_of(payload)
+        validator = parse_session_inventory if name == "sessions" else parse_agent_inventory
+        try:
+            validator(payload)
+            complete = True
+        except CallboardError:
+            complete = False
+        validated: list[dict[str, object]] = []
+        for row in rows:
+            try:
+                validator({name: [row], "warnings": []})
+            except CallboardError:
+                warnings.append(f"bellhop {name} returned an invalid row")
+                complete = False
+            else:
+                validated.append(row)
+        if name == "agents":
+            issues = agent_inventory_issues({"agents": validated, "warnings": []})
+            warnings.extend(issues)
+            complete = complete and not issues
+        else:
+            ids = [row["session_id"] for row in validated]
+            if len(ids) != len(set(ids)):
+                warnings.append("bellhop sessions returned duplicate session ids")
+                complete = False
+                validated = [row for row in validated if ids.count(row["session_id"]) == 1]
+        if not complete and not warnings:
+            warnings.append(f"bellhop {name} returned an incomplete inventory")
+        return validated, complete, warnings
+    except CallboardError as error:
+        return [], False, [str(error)]
 
 
 def _native_id(value: str) -> bool:
@@ -316,9 +369,9 @@ def session_routes(session: BellhopSession) -> tuple[str, ...]:
     return tuple(route for route in (session.agent, session.session_id) if route)
 
 
-def caller_session(caller: Caller) -> BellhopSession:
+def caller_session(caller: Caller, *, strict_deadline: bool = False) -> BellhopSession:
     try:
-        return whoami(caller)
+        return whoami(caller, strict_deadline=strict_deadline)
     except CallboardError as error:
         if error.code != "not_in_session":
             raise
@@ -327,12 +380,18 @@ def caller_session(caller: Caller) -> BellhopSession:
         ) from error
 
 
-def resolve_caller(conn: sqlite3.Connection, as_handle: str | None, caller: Caller) -> Participant:
+def resolve_caller(
+    conn: sqlite3.Connection,
+    as_handle: str | None,
+    caller: Caller,
+    *,
+    strict_deadline: bool = False,
+) -> Participant:
     if as_handle:
         return _explicit(conn, as_handle, "--as")
     if caller.env.get("CALLBOARD_AS"):
         return _explicit(conn, caller.env["CALLBOARD_AS"], "CALLBOARD_AS")
-    found = participant_for_session(conn, caller_session(caller))
+    found = participant_for_session(conn, caller_session(caller, strict_deadline=strict_deadline))
     if found is None:
         raise CallboardError(
             f"this session has not joined callboard; {JOIN_HINT}", code="identity_not_found"

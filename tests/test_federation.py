@@ -1575,3 +1575,33 @@ def test_notice_requests_for_a_human_create_an_unrung_receipt(cb: Callboard) -> 
     receipt = cb("--as", "sam", "receipts", history[0]["id"], "--json").json()["receipts"][0]
     assert (receipt["recipient"], receipt["ping"], receipt["ping_state"]) == ("sam", "none", None)
     assert cb("--as", "sam", "inbox").out == "@laptop/alex  1 unread\n"
+
+
+def test_contacts_report_only_recorded_remote_read_ack(cb: Callboard, bellhop: FakeBellhop) -> None:
+    config = _paired_sender()
+    store = store_path(os.environ).resolve()
+    sent = cb("--as", "alex", "dm", "studio/sam", "hello", "--no-ping", "--json")
+    assert sent.code == 0
+    message_id = sent.json()["message"]["id"]
+    before = cb("--as", "alex", "contacts", "--json")
+    assert before.code == 0, before.err
+    row = before.json()["contacts"][0]
+    assert (row["handle"], row["presence"], row["away"], row["ring"]) == (
+        "studio/sam",
+        "unknown",
+        None,
+        "unknown",
+    )
+    assert row["unread_by_them"] == 1
+    wire_id = rows("SELECT wire_id FROM message_origins WHERE message_id = ?", message_id)[0][0]
+    payload = {
+        "origin": {"machine": "laptop", "id": wire_id},
+        "reader": "studio/sam",
+        "read_at": CLOCK,
+    }
+    received = _receive(config, store, encode_request("studio", READ_ACK, payload), peer="studio")
+    assert received.returncode == 0
+    after = cb("--as", "alex", "contacts", "--json")
+    assert after.code == 0
+    assert after.json()["contacts"][0]["unread_by_them"] == 0
+    assert bellhop.calls() == []

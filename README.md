@@ -65,6 +65,7 @@ callboard attention [<ref> [all|mentions|mute]] [--json]   # what rings you, per
 callboard away [NOTE] [--for 30m|2h|1d | --until TIME] [--json]   # hold your rings; senders are told to mail
 callboard back [--json]                           # end away and count what is waiting
 callboard conversations [--include-archived] [--json]   # your own chats and mail threads
+callboard contacts [--include-archived] [--no-probe] [--json]   # direct correspondent status
 callboard search [query] [--in REF] [--from HANDLE] [--since DAY] [--before DAY|MESSAGE] [--after MESSAGE] [--mentions HANDLE] [--replies-to HANDLE] [--has-attachment] [--include-archived] [--limit N] [--json]
 callboard archive|restore <conversation-id> --as <human> [--json]   # hide or bring back; a human only
 callboard receipts <message-or-invitation-id> [--json]

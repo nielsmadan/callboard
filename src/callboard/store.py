@@ -201,6 +201,52 @@ def has_archive(conn: sqlite3.Connection) -> bool:
     )
 
 
+def contact_rows(
+    conn: sqlite3.Connection, caller: str, *, include_archived: bool
+) -> list[sqlite3.Row]:
+    query = """SELECT p.handle, p.kind, p.route, p.pruned_at, other.attention,
+           a.handle AS away_handle, a.ends_at AS away_ends_at,
+           MAX(CASE WHEN m.sender = :caller THEN m.created_at END) AS last_sent_at,
+           MAX(CASE WHEN m.sender = p.handle THEN m.created_at END) AS last_received_at,
+           COUNT(DISTINCT CASE WHEN m.sender = :caller AND recipient_read.message_id IS NOT NULL
+                     AND recipient_read.read_at IS NULL
+                     THEN m.id END) AS unread_by_them,
+           COUNT(DISTINCT CASE WHEN m.sender = p.handle AND caller_read.message_id IS NOT NULL
+                     AND caller_read.read_at IS NULL
+                     THEN m.id END) AS unread_by_me
+           FROM conversations c
+           JOIN members own ON own.conversation_id = c.id AND own.handle = :caller
+           JOIN members other ON other.conversation_id = c.id AND other.handle != :caller
+           JOIN participants p ON p.handle = other.handle
+           LEFT JOIN away a ON a.handle = p.handle
+           LEFT JOIN messages m ON m.conversation_id = c.id
+           LEFT JOIN receipts recipient_read ON recipient_read.message_id = m.id
+                 AND recipient_read.recipient = p.handle
+           LEFT JOIN receipts caller_read ON caller_read.message_id = m.id
+                 AND caller_read.recipient = :caller
+           WHERE c.kind = 'dm' AND (:include_archived OR c.archived = 0)
+           GROUP BY p.handle ORDER BY MAX(m.created_at) DESC, p.handle"""
+    version = schema_version(conn)
+    archive_schema, attention_schema, away_schema = 16, 17, 18
+    if version < away_schema:
+        query = query.replace(
+            "a.handle AS away_handle, a.ends_at AS away_ends_at",
+            "NULL AS away_handle, NULL AS away_ends_at",
+        )
+        query = query.replace("LEFT JOIN away a ON a.handle = p.handle", "")
+    if version < attention_schema:
+        query = query.replace("other.attention", "NULL AS attention")
+    if version < archive_schema:
+        query = query.replace("AND (:include_archived OR c.archived = 0)", "")
+    return conn.execute(query, {"caller": caller, "include_archived": include_archived}).fetchall()
+
+
+def contacts_schema_usable(conn: sqlite3.Connection) -> bool:
+    columns = {row[1] for row in conn.execute("PRAGMA table_info(participants)")}
+    identity_schema = 6
+    return schema_version(conn) >= identity_schema and {"pruned_at", "peer"} <= columns
+
+
 def insert_audit(
     conn: sqlite3.Connection, message: Message, recipients: Iterable[str], outcome: AuditOutcome
 ) -> None:

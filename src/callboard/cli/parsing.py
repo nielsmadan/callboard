@@ -392,6 +392,12 @@ def _add_mail(commands: "argparse._SubParsersAction[_Parser]") -> None:
 
 
 def _add_reading(commands: "argparse._SubParsersAction[_Parser]") -> None:
+    contacts = commands.add_parser(
+        "contacts", parents=[_as_flag()], help="summarize your direct correspondents"
+    )
+    contacts.add_argument("--include-archived", action="store_true", help="include archived DMs")
+    contacts.add_argument("--no-probe", action="store_true", help="skip route checks")
+    contacts.add_argument("--json", action="store_true", help="print one JSON object")
     inbox = commands.add_parser(
         "inbox", parents=[_as_flag()], help="unread counts per conversation"
     )
@@ -710,6 +716,10 @@ def reclaim_inspection(argv: Sequence[str]) -> bool:
     return _operation(argv, (("doctor",),)) is not None and any(
         arg == "--reclaim-handle" or arg.startswith("--reclaim-handle=") for arg in argv
     )
+
+
+def contacts_inspection(argv: Sequence[str]) -> bool:
+    return _operation(argv, (("contacts",),)) is not None
 
 
 def text_operation(argv: Sequence[str]) -> tuple[str, ...] | None:
