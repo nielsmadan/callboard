@@ -90,7 +90,7 @@ def test_mail_delivers_to_active_thread_members_and_resumes_after_rejoin(
     assert [r["recipient"] for r in reply.json()["message"]["receipts"]] == ["niels"]
 
     bellhop_routes.replay("whoami", "whoami-no-agent.json")
-    assert cb("join", "nanna", clock=NEXT_WEEK).code == 0
+    assert cb("join", "nanna", "--replace-route", "sess-nanna", clock=NEXT_WEEK).code == 0
     unread = cb("read", THREAD, "--json", clock=NEXT_WEEK)
     assert [message["body"] for message in unread.json()["messages"]] == ["draft attached"]
     delivered = cb(

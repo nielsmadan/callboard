@@ -2,6 +2,7 @@ import argparse
 import sqlite3
 from collections.abc import Sequence
 from contextlib import closing
+from dataclasses import replace
 from datetime import datetime, timedelta
 
 from callboard.bellhop_client import Caller
@@ -122,6 +123,7 @@ def join(args: argparse.Namespace, runtime: Runtime) -> int:
                 code="usage",
             )
         checked = _checked(session, previous, runtime)
+        checked = replace(checked, replace_route=args.replace_route)
         outcome = join_participant(conn, handle, kind, route, runtime.clock(), checked)
     current, previous = outcome.current, outcome.previous
     notices = [

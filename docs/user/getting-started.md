@@ -58,9 +58,14 @@ $ callboard who
 ```
 
 `*` marks you. A session holds one handle: joining as a second handle from the same session moves
-the session to it (whether the earlier handle was routed by bellhop agent name or by session id),
-and joining an existing handle from another session moves that handle there. Both are reported on
-stderr. A handle is up to 64 lowercase letters, digits, `_` and `-`, other than `all` and `here`
+the session to it (whether the earlier handle was routed by bellhop agent name or by session id).
+A different route cannot take an existing agent handle by an ordinary join. After verifying the
+intended session and current binding, an operator can transfer it with `callboard join <handle>
+--replace-route <old-route>`. The expected route must still match; a conflict leaves the binding
+unchanged. A named route can rejoin after restart without replacement. A conflict is not permission
+for an unattended agent to replace a route.
+
+A handle is up to 64 lowercase letters, digits, `_` and `-`, other than `all` and `here`
 (they mention group members), and `join` takes no `--as`.
 
 ## Prune inactive agents
@@ -81,7 +86,7 @@ An agent's `join` or any command that resolves it as the caller counts as activi
 an empty `inbox`. Older stores start from the newer of the original join and the latest message sent.
 Preview reads those timestamps in place. Applying a sweep with eligible handles upgrades the store.
 
-Pruned handles drop out of `who` and new deliveries. Rejoin with the same handle to resume
+Pruned handles drop out of `who` and new deliveries. Rejoin on the same route to resume
 delivery and recover access to existing conversations, memberships and unread messages. Messages
 posted to your groups or mail threads during the pause are available in `history`.
 
@@ -174,3 +179,10 @@ directories. For tools installed by a separate account, use a setting such as
 Unknown configuration keys produce `invalid_config`.
 
 Next: [chat](chat.md), [mail](mail.md), and the [JSON output](json.md).
+
+Doctor lists local agent routes as `configured` (a wakeable configured name), `listed` in the
+session snapshot, `not_listed` in a complete snapshot, or `unknown` when inventory is incomplete.
+On Bellhop versions without read-only inventory flags, doctor reports `unknown` and does not
+fall back to the older inventory commands. These are diagnostics, not proof of ownership. It also lists failed receipt identifiers without
+message bodies. The default check changes no routes and sends no rings. After an operator verifies
+and transfers a stale binding, read the inbox; `doctor --reping` retries eligible pending rings only.

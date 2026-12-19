@@ -1022,6 +1022,17 @@ def _has_participant_activity(conn: sqlite3.Connection) -> bool:
     )
 
 
+def failed_receipts(conn: sqlite3.Connection) -> list[dict[str, object]]:
+    rows = conn.execute(
+        "SELECT r.message_id, r.recipient, r.ping_state, r.bellhop_id FROM receipts r "
+        "JOIN participants p ON p.handle = r.recipient "
+        "WHERE r.ping_state = 'failed' AND p.kind = 'agent' "
+        "AND p.peer IS NULL "
+        "ORDER BY r.message_id, r.recipient"
+    ).fetchall()
+    return [dict(row) for row in rows]
+
+
 def participants(conn: sqlite3.Connection) -> list[Participant]:
     with nullcontext() if conn.in_transaction else read_transaction(conn):
         query = (
@@ -1405,6 +1416,7 @@ class Session:
     live_routes: frozenset[str] | None = None
     unknown: str = "not checked"
     session_id: str | None = None
+    replace_route: str | None = None
 
 
 def join_participant(
@@ -1423,6 +1435,25 @@ def join_participant(
         refusal = taken(handle, kind, previous, session)
         if refusal:
             raise CallboardError(refusal, code="handle_taken")
+        current_route = previous.route if previous is not None else None
+        conflict = kind == "agent" and previous is not None and previous.kind == "agent"
+        if (session.replace_route is not None and session.replace_route != current_route) or (
+            conflict
+            and current_route is not None
+            and current_route != route
+            and session.replace_route is None
+        ):
+            raise CallboardError(
+                f"handle '{handle}' current route is {current_route or '-'}; "
+                "report the conflict to the operator",
+                code="handle_taken",
+                extra={
+                    "handle": handle,
+                    "current_route": current_route,
+                    "requested_route": route,
+                    "expected_route": session.replace_route,
+                },
+            )
         displaced = tuple(
             dict.fromkeys(
                 other.handle

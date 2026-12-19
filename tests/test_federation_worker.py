@@ -846,7 +846,7 @@ def test_notice_checks_current_route_and_unread_state_before_submission(
         routes.append(args[1])
         if len(routes) == 1:
             if change == "route":
-                seed(("sam", "beta"))
+                seed(("sam", "beta"), replace_route="alpha")
             else:
                 with closing(open_store(store)) as other, durable_write(other):
                     mark_read(other, ["cb_f00000000002"], "sam", CLOCK)

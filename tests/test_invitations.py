@@ -154,7 +154,7 @@ def test_another_session_cannot_read_the_invitation(cb: Callboard, directory: Fa
     directory.replay("whoami", "whoami.json")
     assert cb("join", "worker").code == 0
     directory.replay("whoami", "whoami-no-agent.json")
-    assert cb("join", "worker").code == 0
+    assert cb("join", "worker", "--replace-route", "enki").code == 0
     for command in ("read", "receipts"):
         for identity in ((), ("--as", "worker")):
             denied = cb(command, identifier, "--json", *identity)

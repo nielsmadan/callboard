@@ -78,7 +78,7 @@ def test_join_again_from_another_session_rebinds_and_says_so(
     assert _callboard("join", "enki") == 0
     bellhop.replay("whoami", "whoami-no-agent.json")
     capsys.readouterr()
-    assert _callboard("join", "enki") == 0
+    assert _callboard("join", "enki", "--replace-route", "enki") == 0
     assert capsys.readouterr() == (
         f"joined as enki (route {UNNAMED_SESSION})\n",
         f"callboard: rebound 'enki' from route enki to route {UNNAMED_SESSION}\n",
@@ -94,7 +94,7 @@ def test_a_new_session_joining_an_away_handle_ends_away_and_says_so(
     assert _callboard("--as", "enki", "away", "restarting") == 0
     bellhop.replay("whoami", "whoami-no-agent.json")
     capsys.readouterr()
-    assert _callboard("join", "enki", "--json") == 0
+    assert _callboard("join", "enki", "--replace-route", "enki", "--json") == 0
     assert json.loads(capsys.readouterr().out)["warnings"] == [
         f"rebound 'enki' from route enki to route {UNNAMED_SESSION}",
         "'enki' is no longer away",
@@ -144,7 +144,7 @@ def test_a_participant_that_already_holds_a_broadcast_word_can_join_again(
 ) -> None:
     seed(("all", "old-route"))
     bellhop.replay("whoami", "whoami-no-agent.json")
-    assert _callboard("join", "all") == 0
+    assert _callboard("join", "all", "--replace-route", "old-route") == 0
     assert _rows() == [("all", "agent", UNNAMED_SESSION, "2026-11-14T09:00:00Z")]
 
 
@@ -967,7 +967,7 @@ def test_rejoining_as_the_same_handle_restores_direct_history_and_unread_mailbox
     assert (claim.code, claim.json()["error"]["code"]) == (1, "handle_taken")
 
     bellhop_routes.replay("whoami", "whoami-no-agent.json")
-    rejoin = cb("join", "gone", "--json", clock=NEXT_WEEK)
+    rejoin = cb("join", "gone", "--replace-route", "old-session", "--json", clock=NEXT_WEEK)
     assert (rejoin.code, rejoin.json()["participant"]) == (
         0,
         {"handle": "gone", "kind": "agent", "route": UNNAMED_SESSION, "created_at": CLOCK},
@@ -1115,3 +1115,26 @@ def test_archive_errors_name_what_is_missing(cb: Callboard, ringing: FakeBellhop
     )
     gone = cb("--as", "operator", "restore", "group:gone", "--json")
     assert (gone.code, gone.json()["error"]["code"]) == (3, "conversation_not_found")
+
+
+def test_conflicting_join_and_stale_replacement_leave_bindings_unchanged(
+    cb: Callboard, bellhop: FakeBellhop
+) -> None:
+    seed(("enki", "old-route"), ("other", UNNAMED_SESSION))
+    bellhop.replay("whoami", "whoami-no-agent.json")
+
+    def snapshot() -> list[str]:
+        with closing(sqlite3.connect(store_path(os.environ))) as conn:
+            return list(conn.iterdump())
+
+    before = snapshot()
+    conflict = cb("join", "enki", "--json")
+    assert (conflict.code, conflict.json()["current_route"]) == (1, "old-route")
+    assert snapshot() == before
+    stale = cb("join", "enki", "--replace-route", "older-route", "--json")
+    assert (stale.code, stale.json()["expected_route"]) == (1, "older-route")
+    assert snapshot() == before
+    transfer = cb("join", "enki", "--replace-route", "old-route", "--json")
+    assert (transfer.code, transfer.json()["participant"]["route"]) == (0, UNNAMED_SESSION)
+    competing = cb("join", "enki", "--replace-route", "old-route", "--json")
+    assert (competing.code, competing.json()["current_route"]) == (1, UNNAMED_SESSION)

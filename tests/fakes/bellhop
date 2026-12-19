@@ -17,6 +17,22 @@ if log:
 
 time.sleep(float(os.environ.get("FAKE_BELLHOP_SLEEP", "0")))
 command = arguments[0] if arguments else ""
+if (
+    command in {"sessions", "agents"}
+    and os.environ.get("FAKE_BELLHOP_OLD_INVENTORY")
+    and "--read-only" in arguments
+):
+    print(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "status": "error",
+                "exit_code": 2,
+                "error": {"code": "usage", "message": "unrecognized arguments: --read-only"},
+            }
+        )
+    )
+    sys.exit(2)
 if command == "sessions" and os.environ.get("FAKE_BELLHOP_LEGACY_SESSIONS") and arguments[2:]:
     message = "unrecognized arguments: " + " ".join(arguments[2:])
     print(

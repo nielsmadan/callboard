@@ -1363,7 +1363,7 @@ def test_remote_notice_retry_checks_current_policy_and_route(
     _accepted(store, config, _direct(ping="now"))
     assert cb("doctor", "--reping", "--json").json()["repinged"] == 0
     _receiver_config()
-    seed(("sam", "beta"))
+    seed(("sam", "beta"), replace_route="alpha")
     bellhop.replay("send", "send-confirmed.json")
     assert cb("doctor", "--reping", "--json").json()["repinged"] == 1
     first, second = _bellhop_send_calls(bellhop)
