@@ -46,6 +46,7 @@ from helpers import CLOCK, NEXT_WEEK
 TABLES = [
     "attachments",
     "away",
+    "binding_guard",
     "conversation_aliases",
     "conversations",
     "federation_capacity",

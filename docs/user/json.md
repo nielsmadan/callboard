@@ -438,12 +438,12 @@ state and warning count. The fields are for people and may grow.
     {
       "name": "data_dir",
       "status": "ok",
-      "detail": "/var/folders/lc/vlsgsdm90bv0zythw30qtd5h0000gn/T/cb-qa-9k2qeusj/data/callboard"
+      "detail": "/var/folders/lc/vlsgsdm90bv0zythw30qtd5h0000gn/T/cb-qa-doctor-j3ygqs5l/data/callboard"
     },
     {
       "name": "store",
       "status": "ok",
-      "detail": "schema version 19, 7 participants"
+      "detail": "schema version 20, 6 participants"
     },
     {
       "name": "bellhop",
@@ -458,7 +458,7 @@ state and warning count. The fields are for people and may grow.
     {
       "name": "config",
       "status": "ok",
-      "detail": "/var/folders/lc/vlsgsdm90bv0zythw30qtd5h0000gn/T/cb-qa-9k2qeusj/config/callboard/config.toml absent; using the defaults"
+      "detail": "/var/folders/lc/vlsgsdm90bv0zythw30qtd5h0000gn/T/cb-qa-doctor-j3ygqs5l/config/callboard/config.toml absent; using the defaults"
     }
   ],
   "unresolved": [
@@ -484,8 +484,8 @@ state and warning count. The fields are for people and may grow.
       "status": "configured"
     },
     {
-      "handle": "nono",
-      "route": "7f00aa11-0000-4000-8000-000000000003",
+      "handle": "other",
+      "route": "2e20ffff-0000-4000-8000-000000000002",
       "status": "listed"
     },
     {
@@ -520,6 +520,19 @@ ping in the new session's transcript; an inline ping that started its recipient 
 When bellhop cannot start the agent, the receipt stays `pending` and bellhop's warning is passed
 on; when the agent's last start failed, bellhop answers `launch_failed` and the receipt is
 `failed`.
+
+## `callboard doctor --reclaim-handle <handle> --json`
+
+```json
+{"schema_version": 1, "status": "ok", "warnings": [], "reclaim": {"handle": "desk", "designated": true, "provenance": "enrolled", "eligibility": "unknown", "reason": "claimant identity cannot be established read-only"}}
+```
+
+`designated` is the configuration decision. `provenance` is `enrolled`, `unverified`,
+`no_binding`, or `unknown`; it describes the current stored binding independently of Bellhop
+availability. `eligibility` is `ineligible` or `unknown`, with a human-readable `reason`. A
+designated, enrolled binding has unknown eligibility because claimant identity cannot be established
+read-only. Inspection makes no Bellhop calls. This snapshot is not authorization for a later join. `--reping`, `--prune`
+and `--as` cannot be combined with this inspection.
 
 ## `callboard dm|group send|mail send|mail reply … --json`
 

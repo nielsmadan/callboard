@@ -14,18 +14,22 @@ from callboard.bellhop_client import Caller, caller_for, executable
 from callboard.cli.presentation import diagnostic, emit
 from callboard.config import Config, Federation, load_config
 from callboard.errors import CallboardError
-from callboard.identity import route_inventory
+from callboard.identity import route_inventory, validate_handle
 from callboard.jsonout import error_payload, ok_payload
 from callboard.models import Participant, Runtime
 from callboard.paths import attachments_dir, config_path, data_dir, store_path
 from callboard.ping import ring_messages, ring_remote_messages
 from callboard.store import (
     MIGRATIONS,
+    binding_guard,
     connect_readonly,
     failed_receipts,
+    open_readonly,
     open_store,
     participants,
     read_transaction,
+    reclaim_binding_is_active,
+    route_binding,
     schema_version,
 )
 
@@ -180,7 +184,73 @@ def _pruned_line(pruned: Pruned | None) -> str:
     )
 
 
+def reclaim_diagnosis(args: argparse.Namespace, runtime: Runtime) -> int:
+    if args.reping or args.prune or args.as_handle:
+        raise CallboardError(
+            "--reclaim-handle cannot be combined with --reping, --prune or --as", code="usage"
+        )
+    handle = validate_handle(args.reclaim_handle)
+    config = load_config(config_path(runtime.env))
+    designated = handle in config.auto_reclaim_handles
+    path = store_path(runtime.env)
+    provenance = "unknown"
+    eligibility = "unknown"
+    reason = "store unavailable"
+    binding: tuple[str | None, str | None] = (None, None)
+    revision: int | None = None
+    try:
+        conn = open_readonly(path)
+        if conn is None:
+            provenance, eligibility, reason = "no_binding", "ineligible", "no binding"
+        else:
+            with closing(conn), read_transaction(conn):
+                binding = route_binding(conn, handle)
+                active = reclaim_binding_is_active(conn, handle)
+                revision, recorded = binding_guard(conn, handle)
+            if binding[0] is None:
+                provenance, eligibility, reason = "no_binding", "ineligible", "no binding"
+            else:
+                provenance = (
+                    "enrolled"
+                    if active
+                    and binding[1] is not None
+                    and revision is not None
+                    and recorded == binding[1]
+                    else "unverified"
+                )
+                if not designated:
+                    eligibility, reason = "ineligible", "handle is not designated"
+                elif provenance != "enrolled":
+                    eligibility, reason = "ineligible", "current binding is not enrolled"
+                elif binding[1] is not None and revision is not None:
+                    eligibility, reason = (
+                        "unknown",
+                        "claimant identity cannot be established read-only",
+                    )
+    except (CallboardError, sqlite3.Error, ValueError) as error:
+        reason = str(error)
+    if not designated:
+        eligibility, reason = "ineligible", "handle is not designated"
+    result = {
+        "handle": handle,
+        "designated": designated,
+        "provenance": provenance,
+        "eligibility": eligibility,
+        "reason": reason,
+    }
+    emit(
+        ok_payload({"reclaim": result}),
+        [
+            f"{handle}: designated={str(designated).lower()} provenance={provenance} eligibility={eligibility} ({reason})"
+        ],
+        json_mode=args.json,
+    )
+    return 0
+
+
 def doctor(args: argparse.Namespace, runtime: Runtime) -> int:
+    if args.reclaim_handle is not None:
+        return reclaim_diagnosis(args, runtime)
     env = runtime.env
     config, config_check = check_config(config_path(env))
     bell = caller_for(config.ping_command, env, runtime.deadline)

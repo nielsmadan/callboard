@@ -7,8 +7,18 @@ from typing import Any
 import pytest
 
 from callboard.errors import CallboardError
+from callboard.models import RosterEntry
 from callboard.paths import config_path, store_path
-from callboard.store import MIGRATIONS, Session, connect, join_participant, migrate, open_store
+from callboard.store import (
+    MIGRATIONS,
+    Session,
+    binding_guard,
+    connect,
+    join_participant,
+    migrate,
+    open_store,
+    replace_peer_snapshot,
+)
 from helpers import CLOCK, Callboard, FakeBellhop, rows, seed
 
 OLD = "11111111-1111-4111-8111-111111111111"
@@ -21,6 +31,11 @@ def configure(text: str = 'auto_reclaim_handles = ["desk"]\n') -> None:
     path.write_text(text)
 
 
+def enroll(handle: str, route: str) -> None:
+    with closing(open_store(store_path(os.environ))) as conn:
+        join_participant(conn, handle, "agent", route, CLOCK, Session(native_route=route))
+
+
 @pytest.fixture
 def inventory(bellhop_routes: FakeBellhop) -> FakeBellhop:
     bellhop_routes.replay("whoami", "whoami-no-agent.json")
@@ -31,7 +46,8 @@ def test_designated_missing_session_reclaims_and_rings_new_route(
     cb: Callboard, inventory: FakeBellhop
 ) -> None:
     configure()
-    seed(("desk", OLD), ("sender", None))
+    enroll("desk", OLD)
+    seed(("sender", None))
     result = cb("join", "desk", "--json")
     assert (result.code, result.json()["participant"]["route"]) == (0, NEW)
     assert result.json()["previous"]["route"] == OLD
@@ -118,7 +134,7 @@ def test_reclaim_fails_closed(
             else 'auto_reclaim_handles = ["desk"]\n'
         )
     handle = "nanna" if mode == "configured_handle" else "desk"
-    seed((handle, "old-route" if mode == "bad_old" else OLD))
+    enroll(handle, "old-route" if mode == "bad_old" else OLD)
     fixture = Path(__file__).parent / "contract"
     sessions = json.loads((fixture / "sessions.json").read_text())
     agents = json.loads((fixture / "agents.json").read_text())
@@ -169,11 +185,19 @@ def test_reclaim_fails_closed(
 
 
 def test_reclaim_compare_rejects_changed_binding() -> None:
-    seed(("desk", OLD))
+    enroll("desk", OLD)
     with closing(open_store(store_path(os.environ))) as conn:
+        revision, _ = binding_guard(conn, "desk")
         join_participant(conn, "desk", "agent", NEW, CLOCK, Session(replace_route=OLD))
         with pytest.raises(CallboardError, match="changed while checking"):
-            join_participant(conn, "desk", "agent", OLD, CLOCK, Session(reclaim_route=OLD))
+            join_participant(
+                conn,
+                "desk",
+                "agent",
+                OLD,
+                CLOCK,
+                Session(reclaim_route=OLD, reclaim_revision=revision),
+            )
     assert rows("SELECT route FROM participants WHERE handle = 'desk'") == [(NEW,)]
 
 
@@ -181,7 +205,7 @@ def test_changed_binding_between_inventory_and_transaction_is_refused(
     cb: Callboard, inventory: FakeBellhop, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     configure()
-    seed(("desk", OLD))
+    enroll("desk", OLD)
     other = "22222222-2222-4222-8222-222222222222"
 
     def compete(*_args: object) -> bool:
@@ -218,7 +242,7 @@ def test_same_route_and_explicit_replacement_skip_reclaim_inventory(
 
 
 @pytest.mark.parametrize("screening_v4", [False, True])
-def test_legacy_store_reclaims_binding(
+def test_legacy_store_requires_explicit_enrollment(
     cb: Callboard, inventory: FakeBellhop, screening_v4: bool
 ) -> None:
     configure()
@@ -229,13 +253,17 @@ def test_legacy_store_reclaims_binding(
         migrate(conn, migrations)
         conn.execute("INSERT INTO participants VALUES ('desk', 'agent', ?, ?)", (OLD, CLOCK))
     result = cb("join", "desk", "--json")
+    assert (result.code, result.json()["error"]["code"]) == (1, "handle_taken")
+    assert rows("SELECT value FROM meta WHERE key = 'schema_version'") == [(str(len(migrations)),)]
+    result = cb("join", "desk", "--replace-route", OLD, "--json")
     assert (result.code, result.json()["participant"]["route"]) == (0, NEW)
     assert rows("SELECT route FROM participants WHERE handle = 'desk'") == [(NEW,)]
+    assert rows("SELECT native_route FROM binding_guard WHERE handle = 'desk'") == [(NEW,)]
 
 
 def test_failed_binding_with_null_session_is_valid(cb: Callboard, inventory: FakeBellhop) -> None:
     configure()
-    seed(("desk", OLD))
+    enroll("desk", OLD)
     fixture = Path(__file__).parent / "contract" / "agents.json"
     agents = json.loads(fixture.read_text())
     agents["agents"][0]["binding"] = {"state": "failed", "session_id": None}
@@ -248,7 +276,7 @@ def test_stale_explicit_replacement_never_auto_reclaims(
     cb: Callboard, inventory: FakeBellhop
 ) -> None:
     configure()
-    seed(("desk", OLD))
+    enroll("desk", OLD)
     result = cb("join", "desk", "--replace-route", "wrong", "--json")
     assert (result.code, result.json()["current_route"]) == (1, OLD)
     assert rows("SELECT route FROM participants WHERE handle = 'desk'") == [(OLD,)]
@@ -273,7 +301,7 @@ def test_reclaim_rejects_contradictory_evidence(
     cb: Callboard, inventory: FakeBellhop, mode: str
 ) -> None:
     configure()
-    seed(("desk", OLD))
+    enroll("desk", OLD)
     fixture = Path(__file__).parent / "contract"
     whoami = json.loads((fixture / "whoami-no-agent.json").read_text())
     sessions = json.loads((fixture / "sessions.json").read_text())
@@ -309,7 +337,7 @@ def test_refused_inventory_reports_current_binding_without_retry(
     cb: Callboard, inventory: FakeBellhop, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     configure()
-    seed(("desk", OLD))
+    enroll("desk", OLD)
     other = "22222222-2222-4222-8222-222222222222"
     calls: list[int] = []
 
@@ -324,3 +352,192 @@ def test_refused_inventory_reports_current_binding_without_retry(
     assert (result.code, result.json()["current_route"]) == (1, other)
     assert calls == [1]
     assert rows("SELECT route FROM participants WHERE handle = 'desk'") == [(other,)]
+
+
+@pytest.mark.parametrize("change", ["route", "prune", "delete", "displace", "rename"])
+def test_reclaim_rejects_binding_changed_then_restored(
+    cb: Callboard, inventory: FakeBellhop, monkeypatch: pytest.MonkeyPatch, change: str
+) -> None:
+    configure()
+    enroll("desk", OLD)
+    other = "22222222-2222-4222-8222-222222222222"
+
+    def compete(*_args: object) -> bool:
+        with closing(open_store(store_path(os.environ))) as conn:
+            if change == "route":
+                conn.execute("UPDATE participants SET route = ? WHERE handle = 'desk'", (other,))
+                conn.execute("UPDATE participants SET route = ? WHERE handle = 'desk'", (OLD,))
+            elif change == "prune":
+                conn.execute(
+                    "UPDATE participants SET pruned_at = ? WHERE handle = 'desk'", (CLOCK,)
+                )
+                conn.execute("UPDATE participants SET pruned_at = NULL WHERE handle = 'desk'")
+            elif change == "delete":
+                conn.execute("DELETE FROM participants WHERE handle = 'desk'")
+                conn.execute(
+                    "INSERT INTO participants (handle, kind, route, created_at) VALUES ('desk', 'agent', ?, ?)",
+                    (OLD, CLOCK),
+                )
+            elif change == "rename":
+                conn.execute("UPDATE participants SET handle = 'renamed' WHERE handle = 'desk'")
+                conn.execute("UPDATE participants SET handle = 'desk' WHERE handle = 'renamed'")
+            else:
+                join_participant(conn, "other", "agent", OLD, CLOCK)
+                conn.execute("UPDATE participants SET route = ? WHERE handle = 'desk'", (OLD,))
+            join_participant(conn, "desk", "agent", OLD, CLOCK, Session(native_route=OLD))
+        return True
+
+    monkeypatch.setattr("callboard.cli.commands.reclaimable", compete)
+    result = cb("join", "desk", "--json")
+    assert (result.code, result.json()["current_route"]) == (1, OLD)
+    assert rows("SELECT route FROM participants WHERE handle = 'desk'") == [(OLD,)]
+
+
+def test_unrelated_activity_does_not_invalidate_reclaim(
+    cb: Callboard, inventory: FakeBellhop, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    configure()
+    enroll("desk", OLD)
+    seed(("other", None))
+
+    def activity(*_args: object) -> bool:
+        with closing(open_store(store_path(os.environ))) as conn:
+            conn.execute("UPDATE participants SET last_active_at = 'later' WHERE handle = 'desk'")
+            conn.execute("UPDATE participants SET route = 'other-route' WHERE handle = 'other'")
+        return True
+
+    monkeypatch.setattr("callboard.cli.commands.reclaimable", activity)
+    result = cb("join", "desk", "--json")
+    assert (result.code, result.json()["participant"]["route"]) == (0, NEW)
+
+
+def test_legacy_same_route_join_enrolls_without_guessing(
+    cb: Callboard, inventory: FakeBellhop
+) -> None:
+    configure()
+    seed(("desk", OLD))
+    before = cb("doctor", "--reclaim-handle", "desk", "--json").json()["reclaim"]
+    assert (before["designated"], before["provenance"], before["eligibility"]) == (
+        True,
+        "unverified",
+        "ineligible",
+    )
+    fixture = Path(__file__).parent / "contract" / "whoami-no-agent.json"
+    whoami = json.loads(fixture.read_text())
+    whoami["session"]["session_id"] = OLD
+    inventory.respond("whoami", whoami)
+    assert cb("join", "desk", "--json").code == 0
+    assert rows("SELECT native_route FROM binding_guard WHERE handle = 'desk'") == [(OLD,)]
+    inventory.replay("whoami", "whoami-no-agent.json")
+    result = cb("join", "desk", "--json")
+    assert (result.code, result.json()["participant"]["route"]) == (0, NEW)
+
+
+@pytest.mark.parametrize("mode", ["named_uuid", "warning", "missing_agent"])
+def test_same_route_requires_verified_unnamed_identity_for_enrollment(
+    cb: Callboard, inventory: FakeBellhop, mode: str
+) -> None:
+    configure()
+    seed(("desk", OLD))
+    fixture = Path(__file__).parent / "contract" / "whoami-no-agent.json"
+    whoami = json.loads(fixture.read_text())
+    whoami["session"]["session_id"] = OLD
+    if mode == "named_uuid":
+        whoami["session"]["agent"] = OLD
+    elif mode == "warning":
+        whoami["warnings"] = ["incomplete discovery"]
+    else:
+        del whoami["session"]["agent"]
+    inventory.respond("whoami", whoami)
+    assert cb("join", "desk", "--json").code == 0
+    assert rows("SELECT native_route FROM binding_guard WHERE handle = 'desk'") == [(None,)]
+
+
+def test_inspection_is_read_only_without_a_store(cb: Callboard) -> None:
+    configure()
+    result = cb("doctor", "--reclaim-handle", "desk", "--json")
+    assert result.json()["reclaim"] == {
+        "handle": "desk",
+        "designated": True,
+        "provenance": "no_binding",
+        "eligibility": "ineligible",
+        "reason": "no binding",
+    }
+    assert not store_path(os.environ).exists()
+    for flag in ("--reping", "--prune"):
+        assert cb("doctor", "--reclaim-handle", "desk", flag, "--json").code == 2
+        assert not store_path(os.environ).exists()
+
+
+def test_inspection_retains_enrollment_when_bellhop_is_unavailable(cb: Callboard) -> None:
+    configure()
+    enroll("desk", OLD)
+    before = rows("SELECT * FROM binding_guard ORDER BY handle")
+    result = cb("doctor", "--reclaim-handle", "desk", "--json")
+    entry = result.json()["reclaim"]
+    assert (entry["designated"], entry["provenance"], entry["eligibility"]) == (
+        True,
+        "enrolled",
+        "unknown",
+    )
+    assert rows("SELECT * FROM binding_guard ORDER BY handle") == before
+
+
+def test_inspection_reports_candidate_without_ringing(
+    cb: Callboard, inventory: FakeBellhop
+) -> None:
+    configure()
+    enroll("desk", OLD)
+    before = rows("SELECT * FROM binding_guard ORDER BY handle")
+    result = cb("doctor", "--reclaim-handle", "desk", "--json")
+    entry = result.json()["reclaim"]
+    assert (entry["designated"], entry["provenance"], entry["eligibility"]) == (
+        True,
+        "enrolled",
+        "unknown",
+    )
+    assert entry["reason"] == "claimant identity cannot be established read-only"
+    assert rows("SELECT * FROM binding_guard ORDER BY handle") == before
+    assert inventory.calls() == []
+
+
+def test_inspection_does_not_migrate_legacy_store(cb: Callboard) -> None:
+    configure()
+    path = store_path(os.environ)
+    path.parent.mkdir(parents=True)
+    with closing(connect(path)) as conn:
+        migrate(conn, MIGRATIONS[:1])
+        conn.execute("INSERT INTO participants VALUES ('desk', 'agent', ?, ?)", (OLD, CLOCK))
+        before = list(conn.iterdump())
+    entry = cb("doctor", "--reclaim-handle", "desk", "--json").json()["reclaim"]
+    assert (entry["designated"], entry["provenance"], entry["eligibility"]) == (
+        True,
+        "unverified",
+        "ineligible",
+    )
+    with closing(connect(path)) as conn:
+        assert list(conn.iterdump()) == before
+
+
+def test_older_binary_schema_gate_rejects_upgraded_store() -> None:
+    enroll("desk", OLD)
+    with (
+        closing(open_store(store_path(os.environ))) as conn,
+        pytest.raises(CallboardError) as caught,
+    ):
+        migrate(conn, MIGRATIONS[:19])
+    assert caught.value.code == "schema_too_new"
+    assert rows("SELECT route FROM participants WHERE handle = 'desk'") == [(OLD,)]
+
+
+def test_peer_roster_churn_does_not_create_binding_guards() -> None:
+    enroll("desk", OLD)
+    with closing(open_store(store_path(os.environ))) as conn:
+        for name in ("one", "two", "three"):
+            replace_peer_snapshot(
+                conn, "shed", (RosterEntry(name, "agent"),), CLOCK, machine="studio"
+            )
+        replace_peer_snapshot(conn, "shed", (), CLOCK, machine="studio")
+        assert [
+            row[0] for row in conn.execute("SELECT handle FROM binding_guard ORDER BY handle")
+        ] == ["desk"]

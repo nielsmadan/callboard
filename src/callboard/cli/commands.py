@@ -29,6 +29,7 @@ from callboard.identity import (
     identity_source,
     join_whoami,
     live_routes,
+    native_route,
     reclaimable,
     require_human,
     route_of,
@@ -57,6 +58,7 @@ from callboard.store import (
     PruneCandidate,
     Session,
     away_of,
+    binding_guard,
     check_route_replacement,
     end_away,
     join_participant,
@@ -123,6 +125,7 @@ def join(args: argparse.Namespace, runtime: Runtime) -> int:
     session, claimant_harness = (None, None) if caller is None else _session(caller)
     route = None if session is None else route_of(session)
     reclaim_route: str | None = None
+    reclaim_revision: int | None = None
     if kind == "agent":
         path = store_path(env)
         try:
@@ -133,11 +136,14 @@ def join(args: argparse.Namespace, runtime: Runtime) -> int:
             ) from error
         binding: tuple[ParticipantKind | None, str | None] = (None, None)
         active = False
+        revision: int | None = None
+        provenance: str | None = None
         if readonly is not None:
             with closing(readonly), read_transaction(readonly):
                 binding = route_binding(readonly, handle)
                 if handle in config.auto_reclaim_handles:
                     active = reclaim_binding_is_active(readonly, handle)
+                    revision, provenance = binding_guard(readonly, handle)
         if binding[0] == "human":
             raise CallboardError(
                 f"handle '{handle}' is taken by a human; pick another handle", code="handle_taken"
@@ -154,6 +160,8 @@ def join(args: argparse.Namespace, runtime: Runtime) -> int:
             and binding[0] == "agent"
             and binding[1] is not None
             and binding[1] != route
+            and revision is not None
+            and provenance == binding[1]
             and session is not None
             and caller is not None
             and claimant_harness is not None
@@ -167,6 +175,7 @@ def join(args: argparse.Namespace, runtime: Runtime) -> int:
         ):
             if reclaimable(caller, handle, binding[1], session, claimant_harness):
                 reclaim_route = binding[1]
+                reclaim_revision = revision
             else:
                 try:
                     refreshed = open_readonly(path)
@@ -188,7 +197,13 @@ def join(args: argparse.Namespace, runtime: Runtime) -> int:
                 code="usage",
             )
         checked = _checked(session, previous, runtime)
-        checked = replace(checked, replace_route=args.replace_route, reclaim_route=reclaim_route)
+        checked = replace(
+            checked,
+            replace_route=args.replace_route,
+            reclaim_route=reclaim_route,
+            reclaim_revision=reclaim_revision,
+            native_route=native_route(session, claimant_harness),
+        )
         outcome = join_participant(conn, handle, kind, route, runtime.clock(), checked)
     current, previous = outcome.current, outcome.previous
     notices = [

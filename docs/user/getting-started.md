@@ -166,19 +166,42 @@ auto_reclaim_handles = []         # exact local handles eligible for automatic r
 ```
 
 `auto_reclaim_handles` defaults to an empty list. An operator may list exact nonreserved local
-handles for their own sessions. For a listed handle, an unnamed session with a full native
-UUID can reclaim an active agent binding to a different full native UUID only if complete read-only
+handles for their own sessions. Before automatic reclaim, the current binding must be enrolled
+with verified native-route provenance. An unnamed session with a full native UUID can reclaim an
+enrolled agent binding to a different full native UUID only if complete read-only
 Bellhop inventories list the claimant, do not list the old ID, and identify no relevant configured
 agent. A listed but unreachable old session still blocks reclaim. Partial, unavailable or unsupported
-inventories and ambiguous identities refuse the join; a binding change during the check is refused.
+inventories and ambiguous identities refuse the join; any binding change during the check is refused,
+even if the earlier route is restored.
 The absence of a session does not authenticate continuity. Explicit `--replace-route` remains available
 to an operator after verifying the intended session. Do not list fleet-managed handles.
 Use the same Bellhop and Hooklinesinker inventory scope for every session sharing a Callboard store;
 separate state roots can hide a live holder. Inventory is a snapshot: an old session can return after
 the check without changing the saved route, so absence is not a guarantee of continued absence.
 
-Older Callboard versions reject unknown config keys. Upgrade the Callboard binaries on every machine
-that reads this config before adding `auto_reclaim_handles`; remove the key before rolling back.
+Existing bindings have unverified provenance after the upgrade; Callboard never guesses their origin.
+A running holder can enroll its current native route with an ordinary `callboard join <handle>`
+from that session. For an already-ended holder, an operator verifies the intended receiving session
+and uses `callboard join <handle> --replace-route <old-route>` from it. Check the result with:
+
+```sh
+callboard doctor --reclaim-handle <handle>
+callboard doctor --reclaim-handle <handle> --json
+```
+
+The `reclaim` JSON object separates `designated` (boolean), `provenance` (`enrolled`,
+`unverified`, `no_binding`, or `unknown`) and `eligibility` (`ineligible` or `unknown`), with a
+`reason`. A designated, enrolled binding has unknown eligibility because claimant identity cannot
+be established read-only. This inspection makes no Bellhop calls. A binding change or an accepted
+same-route join with ambiguous identity clears enrollment; inventory failure or a refused join does
+not. Enroll again using the commands above. This is a read-only snapshot, not authorization;
+`--reping`, `--prune` and `--as` cannot be combined with this inspection.
+
+This upgrade migrates the store to schema version 20. Callboard 0.3.0 and 0.4.0 cannot read it.
+Take a SQLite-consistent pre-upgrade backup before opening the store with the new version; rolling
+back requires restoring that copy and loses changes made since it. Follow the [backup and restore
+procedure](backup.md). Older Callboard versions also reject unknown config keys: upgrade every
+binary that reads the config before adding `auto_reclaim_handles`, and remove the key on rollback.
 
 The optional `[security]` table enables message screening. Running
 `callboard security setup --mode llm --model <provider/model> --consent` agrees to send message

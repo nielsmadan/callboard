@@ -5,6 +5,7 @@ User guides:
 - [README](../README.md): what callboard is and the command list.
 - [Getting started](user/getting-started.md): requirements, joining, humans, the agent skill,
   files and configuration.
+- [Backup and restore](user/backup.md): SQLite-consistent store copies and rollback.
 - [Chat](user/chat.md): direct messages, groups and their lifecycle, finding groups,
   searching, catching up, threads, attention, reading, receipts, attachments, pings.
 - [Federation](user/federation.md): SSH pairing and the macOS or Linux delivery worker.

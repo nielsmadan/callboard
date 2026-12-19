@@ -124,9 +124,15 @@ def _native_id(value: str) -> bool:
         return False
 
 
+def native_route(session: BellhopSession | None, harness: str | None) -> str | None:
+    if session is None or harness is None or session.agent is not None:
+        return None
+    return session.session_id if _native_id(session.session_id) else None
+
+
 def reclaimable(
     caller: Caller, handle: str, old_route: str, claimant: BellhopSession, harness: str
-) -> bool:
+) -> bool | None:
     if (
         claimant.agent is not None
         or not _native_id(old_route)
@@ -136,10 +142,10 @@ def reclaimable(
     try:
         sessions_reply = call(caller, ["sessions", "--json", "--read-only", "--no-probe"])
         if sessions_reply.exit_code:
-            return False
+            return None
         sessions_payload = require_ok(sessions_reply, "sessions")
         if sessions_payload.get("warnings") != []:
-            return False
+            return None
         sessions = parse_session_inventory(sessions_payload)
         harnesses = reclaim_session_harnesses(sessions_payload)
         ids = [session.session_id for session in sessions]
@@ -159,13 +165,13 @@ def reclaimable(
             return False
         agents_reply = call(caller, ["agents", "--json", "--read-only"])
         if agents_reply.exit_code:
-            return False
+            return None
         agents_payload = require_ok(agents_reply, "agents")
         if agents_payload.get("warnings") != []:
-            return False
+            return None
         names, configured, bound = reclaim_agent_inventory(agents_payload)
     except CallboardError:
-        return False
+        return None
     return (
         handle not in configured
         and old_route not in names

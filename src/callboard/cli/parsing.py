@@ -96,6 +96,7 @@ def build_parser() -> argparse.ArgumentParser:
         "doctor", parents=[_as_flag()], help="check the store, data directory and bellhop"
     )
     doctor.add_argument("--json", action="store_true", help="print one JSON object")
+    doctor.add_argument("--reclaim-handle", metavar="HANDLE", help="inspect reclaim enrollment")
     doctor.add_argument(
         "--reping", action="store_true", help="ring receipts that bellhop never accepted"
     )
