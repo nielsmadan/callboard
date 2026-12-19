@@ -13,11 +13,11 @@ A screening warning gives the ID for an explicit read.
 ## Who you are
 
 At the start of a session, run `callboard who`. If a row is marked `*`, that handle is you.
-Otherwise run `callboard join <handle>`, using your original handle if it was pruned. Use the
-handle your user gave you, or your bellhop agent name; if you have neither, ask your user. A handle
-is up to 64 lowercase letters, digits, `_` and `-`, other than `all` and `here`. Never join a
-handle that `callboard who` lists, agent or human: an agent's handle and its pings would move to
-you. A session holds one handle. If `join` says you are not inside a session bellhop knows, tell
+Otherwise use `callboard join <handle>` for your assigned handle or Bellhop agent name. If neither
+is known, ask your user. On older versions (`join --help` lacks `--replace-route`), do not join a
+listed handle: plain join can redirect its pings. On versions with guarded joins, use plain join
+for your own designated handle; let Callboard decide whether it can be reclaimed. A missing row
+in `who` is not proof of ownership. On refusal, never retry with `--replace-route` automatically. If `join` says you are not inside a session bellhop knows, tell
 your user; do not join with `--human`, which nothing ever rings. If a command says `bellhop not
 found on PATH`, pass `--as <handle>`. Never export `CALLBOARD_AS`. If `who` stars a handle that
 is not yours and adds `* is you through $CALLBOARD_AS`, it leaked in from your user's shell: run
