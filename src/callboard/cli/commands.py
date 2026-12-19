@@ -118,7 +118,13 @@ def join(args: argparse.Namespace, runtime: Runtime) -> int:
     session = None if args.human else _session(bellhop(runtime, settings(runtime)))
     route = None if session is None else route_of(session)
     if kind == "agent":
-        readonly = open_readonly(store_path(env))
+        path = store_path(env)
+        try:
+            readonly = open_readonly(path)
+        except ValueError as error:
+            raise CallboardError(
+                f"cannot read store {path}: {error}", code="store_unavailable"
+            ) from error
         binding: tuple[ParticipantKind | None, str | None] = (None, None)
         if readonly is not None:
             with closing(readonly):

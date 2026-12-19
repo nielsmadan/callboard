@@ -1164,3 +1164,20 @@ def test_conflicts_do_not_migrate_older_store(cb: Callboard, bellhop: FakeBellho
         assert (result.code, result.json()["current_route"]) == (1, "old-route")
         with closing(sqlite3.connect(path)) as conn:
             assert list(conn.iterdump()) == before
+
+
+def test_join_reports_nonnumeric_schema_without_changing_store(
+    cb: Callboard, bellhop: FakeBellhop
+) -> None:
+    seed(("held", "old-route"))
+    path = store_path(os.environ)
+    with closing(sqlite3.connect(path)) as conn:
+        conn.execute("UPDATE meta SET value = 'invalid' WHERE key = 'schema_version'")
+        conn.commit()
+        before = list(conn.iterdump())
+    bellhop.replay("whoami", "whoami-no-agent.json")
+    result = cb("join", "held", "--json")
+    assert (result.code, result.json()["error"]["code"]) == (1, "store_unavailable")
+    assert result.json()["error"]["message"].startswith(f"cannot read store {path}:")
+    with closing(sqlite3.connect(path)) as conn:
+        assert list(conn.iterdump()) == before
