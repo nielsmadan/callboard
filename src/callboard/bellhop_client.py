@@ -383,10 +383,45 @@ def parse_configured_agents(payload: Mapping[str, object]) -> frozenset[str]:
     )
 
 
+def has_unconfigured_unbound_agent(payload: Mapping[str, object]) -> bool:
+    return any(
+        row.get("configured") is False and row.get("binding") is None
+        for row in _inventory_rows(payload, "agents")
+    )
+
+
+def agent_inventory_issues(payload: Mapping[str, object]) -> list[str]:
+    rows = _inventory_rows(payload, "agents")
+    names = [row.get("agent") for row in rows]
+    issues: list[str] = []
+    if has_unconfigured_unbound_agent(payload):
+        issues.append("bellhop agents returned an unconfigured agent without a binding")
+    if len(names) != len(set(names)):
+        issues.append("bellhop agents returned duplicate names")
+    if any(
+        isinstance(binding := row.get("binding"), dict) and "session_id" not in binding
+        for row in rows
+    ):
+        issues.append("bellhop agents returned a binding without session_id")
+    return issues
+
+
+def listed_agent_bindings(payload: Mapping[str, object], session_ids: set[str]) -> set[str]:
+    return {
+        str(row["agent"])
+        for row in _inventory_rows(payload, "agents")
+        if isinstance(binding := row.get("binding"), dict)
+        and binding.get("state") == "live"
+        and binding.get("session_id") in session_ids
+    }
+
+
 def reclaim_agent_inventory(
     payload: Mapping[str, object],
 ) -> tuple[frozenset[str], frozenset[str], frozenset[str]]:
     parse_agent_inventory(payload)
+    if has_unconfigured_unbound_agent(payload):
+        raise CallboardError("unconfigured agent has no binding", code="bellhop_failed")
     found: set[str] = set()
     names: set[str] = set()
     configured: set[str] = set()
@@ -399,8 +434,6 @@ def reclaim_agent_inventory(
             configured.add(name)
         binding = row["binding"]
         if binding is None:
-            if not row["configured"]:
-                raise CallboardError("unconfigured agent has no binding", code="bellhop_failed")
             continue
         if not isinstance(binding, dict):
             raise CallboardError("invalid configured binding", code="bellhop_failed")

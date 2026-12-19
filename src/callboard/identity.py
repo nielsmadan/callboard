@@ -1,12 +1,15 @@
 import sqlite3
 from collections import defaultdict
 from collections.abc import Callable, Mapping, Sequence
+from time import monotonic
 from uuid import UUID
 
 from callboard.bellhop_client import (
     Caller,
+    agent_inventory_issues,
     call,
     error_code,
+    listed_agent_bindings,
     parse_agent_inventory,
     parse_agents,
     parse_configured_agents,
@@ -111,6 +114,8 @@ def route_inventory(caller: Caller) -> tuple[set[str], set[str], bool, list[str]
             else:
                 _, bindings = parse_agent_inventory(payload)
                 configured.update(parse_configured_agents(payload))
+                listed.update(listed_agent_bindings(payload, session_ids))
+                warnings.extend(agent_inventory_issues(payload))
         except CallboardError as error:
             warnings.append(str(error))
     listed.update(name for name, session_id in bindings.items() if session_id in session_ids)
@@ -140,7 +145,7 @@ def reclaimable(
     ):
         return False
     try:
-        sessions_reply = call(caller, ["sessions", "--json", "--read-only", "--no-probe"])
+        sessions_reply = call(caller, ["sessions", "--json", "--read-only", "--no-probe"], worst=0)
         if sessions_reply.exit_code:
             return None
         sessions_payload = require_ok(sessions_reply, "sessions")
@@ -163,7 +168,7 @@ def reclaimable(
             or claimant.session_id in aliases
         ):
             return False
-        agents_reply = call(caller, ["agents", "--json", "--read-only"])
+        agents_reply = call(caller, ["agents", "--json", "--read-only"], worst=0)
         if agents_reply.exit_code:
             return None
         agents_payload = require_ok(agents_reply, "agents")
@@ -173,7 +178,8 @@ def reclaimable(
     except CallboardError:
         return None
     return (
-        handle not in configured
+        monotonic() < caller.deadline
+        and handle not in configured
         and old_route not in names
         and claimant.session_id not in names
         and old_route not in bound

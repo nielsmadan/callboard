@@ -185,7 +185,7 @@ def _pruned_line(pruned: Pruned | None) -> str:
 
 
 def reclaim_diagnosis(args: argparse.Namespace, runtime: Runtime) -> int:
-    if args.reping or args.prune or args.as_handle:
+    if args.reping or args.prune or args.as_handle is not None:
         raise CallboardError(
             "--reclaim-handle cannot be combined with --reping, --prune or --as", code="usage"
         )
@@ -207,7 +207,7 @@ def reclaim_diagnosis(args: argparse.Namespace, runtime: Runtime) -> int:
                 binding = route_binding(conn, handle)
                 active = reclaim_binding_is_active(conn, handle)
                 revision, recorded = binding_guard(conn, handle)
-            if binding[0] is None:
+            if binding[0] is None or binding[1] is None:
                 provenance, eligibility, reason = "no_binding", "ineligible", "no binding"
             else:
                 provenance = (

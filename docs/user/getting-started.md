@@ -154,8 +154,8 @@ skills folder, for example `~/.claude/skills/callboard` for Claude Code or
   name, exit code and any stable error code. Sent events record the receipts and warning count. `callboard log`
   prints the last 40 events, `callboard log cb_1e84944a8cea` filters to one message, and
   `callboard log --errors` shows failed commands and sends with warnings. `CALLBOARD_TRACE=off`
-  stops a command from writing to the trace. Both `callboard log` and `callboard prune --dry-run`
-  skip tracing.
+  stops a command from writing to the trace. `callboard log`, `callboard prune --dry-run` and
+  `callboard doctor --reclaim-handle <handle>` skip tracing.
   What each ring did inside bellhop is in bellhop's own trace (`bellhop log`).
 - Config, optional: `$XDG_CONFIG_HOME/callboard/config.toml` (default `~/.config/callboard`).
 

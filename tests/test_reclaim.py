@@ -6,6 +6,7 @@ from typing import Any
 
 import pytest
 
+from callboard import bellhop_client, identity
 from callboard.errors import CallboardError
 from callboard.models import RosterEntry
 from callboard.paths import config_path, store_path
@@ -541,3 +542,47 @@ def test_peer_roster_churn_does_not_create_binding_guards() -> None:
         assert [
             row[0] for row in conn.execute("SELECT handle FROM binding_guard ORDER BY handle")
         ] == ["desk"]
+
+
+def test_displaced_null_route_has_no_binding(cb: Callboard) -> None:
+    configure()
+    enroll("desk", OLD)
+    with closing(open_store(store_path(os.environ))) as conn:
+        join_participant(conn, "other", "agent", OLD, CLOCK)
+    entry = cb("doctor", "--reclaim-handle", "desk", "--json").json()["reclaim"]
+    assert (entry["provenance"], entry["eligibility"], entry["reason"]) == (
+        "no_binding",
+        "ineligible",
+        "no binding",
+    )
+
+
+def test_inspection_rejects_empty_as(cb: Callboard) -> None:
+    for value in ("", "desk"):
+        result = cb("--as", value, "doctor", "--reclaim-handle", "desk", "--json")
+        assert (result.code, result.json()["error"]["code"]) == (2, "usage")
+        assert not store_path(os.environ).exists()
+
+
+def test_final_inventory_success_after_deadline_does_not_reclaim(
+    cb: Callboard, inventory: FakeBellhop, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    configure()
+    enroll("desk", OLD)
+    before = rows("SELECT handle, route FROM participants ORDER BY handle")
+    original_call = bellhop_client.call
+    limits: list[float] = []
+
+    def late(caller: Any, arguments: Any, **kwargs: Any) -> Any:
+        if arguments[0] != "whoami":
+            limits.append(kwargs["worst"])
+        result = original_call(caller, arguments, **kwargs)
+        if arguments[0] == "agents":
+            monkeypatch.setattr(identity, "monotonic", lambda: caller.deadline)
+        return result
+
+    monkeypatch.setattr(identity, "call", late)
+    result = cb("join", "desk", "--json")
+    assert (result.code, result.json()["error"]["code"]) == (1, "handle_taken")
+    assert limits == [0, 0]
+    assert rows("SELECT handle, route FROM participants ORDER BY handle") == before

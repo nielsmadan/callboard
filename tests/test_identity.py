@@ -5,6 +5,7 @@ from pathlib import Path
 
 import pytest
 
+from callboard import bellhop_client
 from callboard.bellhop_client import Caller, caller_for
 from callboard.errors import CallboardError
 from callboard.identity import (
@@ -278,3 +279,20 @@ def test_a_caller_in_more_than_one_session_gets_no_join_hint(
         3,
         "bellhop whoami: the caller runs inside more than one live session",
     )
+
+
+def test_inventory_call_cap_preserves_ordinary_send_timeout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    observed: list[float] = []
+
+    def fake_run(*args: object) -> bellhop_client.Reply:
+        assert isinstance(args[3], float)
+        observed.append(args[3])
+        return bellhop_client.Reply(0, {"schema_version": 1, "status": "ok"})
+
+    monkeypatch.setattr(bellhop_client, "run", fake_run)
+    caller = bellhop_client.Caller(("bellhop",), {}, deadline=100.0, budget=20.0)
+    bellhop_client.call(caller, ["agents"], now=lambda: 99.0, worst=0)
+    bellhop_client.call(caller, ["send"], now=lambda: 99.0)
+    assert observed == [1.0, 10.0]

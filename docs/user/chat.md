@@ -741,4 +741,6 @@ exits 1 with `bellhop not found on PATH`. Each command gives bellhop 20 seconds 
 copying attachments and storing the message do not count against it. A bellhop call is never
 given less than bellhop's own worst case for it (10 seconds, or 20 for a send that may start an
 agent), so a call that starts late may run past the 20 seconds; no call starts once they are
-spent. A ping's `--confirm` wait is what is left after bellhop's 10 seconds, up to 5.
+spent. Automatic reclaim inventory calls are capped at the remaining budget and cannot authorize
+a transfer after it expires. A ping's `--confirm` wait is what is left after bellhop's 10 seconds,
+up to 5.

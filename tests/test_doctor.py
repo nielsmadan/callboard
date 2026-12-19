@@ -426,3 +426,52 @@ def test_agent_inventory_nonzero_ok_does_not_hide_listed_sessions(
         "sleeper": "unknown",
     }
     assert "exited 1 despite an ok response" in result.json()["checks"][3]["detail"]
+
+
+def test_impossible_agent_inventory_keeps_positives_but_not_absence(
+    bellhop: FakeBellhop, capsys: pytest.CaptureFixture[str]
+) -> None:
+    bellhop.replay("sessions", "sessions.json")
+    fixture = json.loads((Path(__file__).parent / "contract" / "agents.json").read_text())
+    fixture["agents"].append({"agent": "invalid", "configured": False, "binding": None})
+    bellhop.respond("agents", fixture)
+    _seed(("named", "nanna"), ("gone", "missing-route"))
+    code, payload = _doctor(capsys)
+    assert code == 0
+    assert payload["routes"] == [
+        {"handle": "gone", "route": "missing-route", "status": "unknown"},
+        {"handle": "named", "route": "nanna", "status": "configured"},
+    ]
+    assert payload["unresolved"] == []
+    assert _statuses(payload)["routes"] == "warn"
+
+
+def test_duplicate_agent_inventory_keeps_each_positive_binding(
+    bellhop: FakeBellhop, capsys: pytest.CaptureFixture[str]
+) -> None:
+    bellhop.replay("sessions", "sessions.json")
+    fixture = json.loads((Path(__file__).parent / "contract" / "agents.json").read_text())
+    fixture["agents"].append(
+        {
+            "agent": "scribe",
+            "configured": False,
+            "binding": {"state": "live", "session_id": "missing"},
+        }
+    )
+    fixture["agents"].append(
+        {
+            "agent": "failed",
+            "configured": False,
+            "binding": {"state": "failed"},
+        }
+    )
+    bellhop.respond("agents", fixture)
+    _seed(("bound", "scribe"), ("gone", "missing-route"))
+    code, payload = _doctor(capsys)
+    assert code == 0
+    assert payload["routes"] == [
+        {"handle": "bound", "route": "scribe", "status": "listed"},
+        {"handle": "gone", "route": "missing-route", "status": "unknown"},
+    ]
+    assert payload["unresolved"] == []
+    assert _statuses(payload)["routes"] == "warn"

@@ -706,6 +706,12 @@ def _operation(argv: Sequence[str], commands: Sequence[tuple[str, ...]]) -> tupl
     return next((command for command in commands if tuple(words[: len(command)]) == command), None)
 
 
+def reclaim_inspection(argv: Sequence[str]) -> bool:
+    return _operation(argv, (("doctor",),)) is not None and any(
+        arg == "--reclaim-handle" or arg.startswith("--reclaim-handle=") for arg in argv
+    )
+
+
 def text_operation(argv: Sequence[str]) -> tuple[str, ...] | None:
     return _operation(argv, TEXT_COMMANDS)
 

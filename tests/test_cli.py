@@ -5,6 +5,7 @@ import re
 import subprocess
 import sys
 from importlib.metadata import PackageNotFoundError
+from pathlib import Path
 
 import pytest
 
@@ -12,6 +13,7 @@ from callboard import __version__
 from callboard.bellhop_client import caller_for
 from callboard.cli import main, random_token, read_stdin, utc_now
 from callboard.models import Runtime
+from callboard.paths import data_dir
 
 
 def test_version_prints_the_package_version(capsys: pytest.CaptureFixture[str]) -> None:
@@ -151,3 +153,26 @@ def test_version_without_installed_metadata_is_unknown(
     monkeypatch.setattr("callboard.cli.dispatch.version", missing)
     assert main(["--version"]) == 0
     assert capsys.readouterr().out == "callboard 0+unknown\n"
+
+
+def test_reclaim_inspection_does_not_trace_with_production_tracer(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    directory = data_dir(os.environ)
+    assert main(["doctor", "--reclaim-handle", "desk", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["reclaim"]["provenance"] == "no_binding"
+    assert not directory.exists()
+    directory.mkdir(parents=True)
+    trace = directory / "trace.jsonl"
+    trace.write_bytes(b"existing trace\n")
+    assert main(["doctor", "--reclaim-handle=desk", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["reclaim"]["provenance"] == "no_binding"
+    assert trace.read_bytes() == b"existing trace\n"
+    for args in (
+        ["doctor", "--reclaim-handle", "--json"],
+        ["doctor", "--reclaim-handle=desk", "unexpected", "--json"],
+    ):
+        assert main(args) == 2
+        capsys.readouterr()
+        assert trace.read_bytes() == b"existing trace\n"
+    assert sorted(p.name for p in Path(directory).iterdir()) == ["trace.jsonl"]
