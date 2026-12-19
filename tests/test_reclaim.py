@@ -67,7 +67,7 @@ def identity_case(
         whoami["warnings"] = ["incomplete discovery"]
         inventory.respond("whoami", whoami)
     elif mode == "ambiguous_claimant":
-        sessions["sessions"].append({"session_id": NEW, "agent": None})
+        sessions["sessions"].append({"session_id": NEW, "agent": None, "harness": "codex"})
     elif mode == "pruned":
         with closing(open_store(store_path(os.environ))) as conn:
             conn.execute("UPDATE participants SET pruned_at = ? WHERE handle = ?", (CLOCK, handle))
@@ -124,7 +124,9 @@ def test_reclaim_fails_closed(
     agents = json.loads((fixture / "agents.json").read_text())
     whoami = json.loads((fixture / "whoami-no-agent.json").read_text())
     if mode == "listed":
-        sessions["sessions"].append({"session_id": OLD, "agent": None, "reachable": False})
+        sessions["sessions"].append(
+            {"session_id": OLD, "agent": None, "harness": "codex", "reachable": False}
+        )
     elif mode == "partial":
         sessions["warnings"] = ["incomplete discovery"]
     elif mode == "nonzero":
@@ -251,3 +253,74 @@ def test_stale_explicit_replacement_never_auto_reclaims(
     assert (result.code, result.json()["current_route"]) == (1, OLD)
     assert rows("SELECT route FROM participants WHERE handle = 'desk'") == [(OLD,)]
     assert inventory.calls() == [["whoami", "--json"]]
+
+
+@pytest.mark.parametrize(
+    "mode",
+    [
+        "whoami_bool",
+        "sessions_bool",
+        "agents_bool",
+        "unconfigured_unbound",
+        "harness_mismatch",
+        "whoami_missing_harness",
+        "whoami_unknown_harness",
+        "sessions_missing_harness",
+        "sessions_unknown_harness",
+    ],
+)
+def test_reclaim_rejects_contradictory_evidence(
+    cb: Callboard, inventory: FakeBellhop, mode: str
+) -> None:
+    configure()
+    seed(("desk", OLD))
+    fixture = Path(__file__).parent / "contract"
+    whoami = json.loads((fixture / "whoami-no-agent.json").read_text())
+    sessions = json.loads((fixture / "sessions.json").read_text())
+    agents = json.loads((fixture / "agents.json").read_text())
+    claimant = next(row for row in sessions["sessions"] if row["session_id"] == NEW)
+    if mode == "whoami_bool":
+        whoami["schema_version"] = True
+    elif mode == "sessions_bool":
+        sessions["schema_version"] = True
+    elif mode == "agents_bool":
+        agents["schema_version"] = True
+    elif mode == "unconfigured_unbound":
+        agents["agents"].append({"agent": "orphan", "configured": False, "binding": None})
+    elif mode == "harness_mismatch":
+        claimant["harness"] = "pi"
+    elif mode == "whoami_missing_harness":
+        del whoami["session"]["harness"]
+    elif mode == "whoami_unknown_harness":
+        whoami["session"]["harness"] = "unknown"
+    elif mode == "sessions_missing_harness":
+        del claimant["harness"]
+    elif mode == "sessions_unknown_harness":
+        claimant["harness"] = "unknown"
+    inventory.respond("whoami", whoami)
+    inventory.respond("sessions", sessions)
+    inventory.respond("agents", agents)
+    result = cb("join", "desk", "--json")
+    assert result.code != 0
+    assert rows("SELECT route FROM participants WHERE handle = 'desk'") == [(OLD,)]
+
+
+def test_refused_inventory_reports_current_binding_without_retry(
+    cb: Callboard, inventory: FakeBellhop, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    configure()
+    seed(("desk", OLD))
+    other = "22222222-2222-4222-8222-222222222222"
+    calls: list[int] = []
+
+    def compete(*_args: object) -> bool:
+        calls.append(1)
+        with closing(open_store(store_path(os.environ))) as conn:
+            join_participant(conn, "desk", "agent", other, CLOCK, Session(replace_route=OLD))
+        return False
+
+    monkeypatch.setattr("callboard.cli.commands.reclaimable", compete)
+    result = cb("join", "desk", "--json")
+    assert (result.code, result.json()["current_route"]) == (1, other)
+    assert calls == [1]
+    assert rows("SELECT route FROM participants WHERE handle = 'desk'") == [(other,)]

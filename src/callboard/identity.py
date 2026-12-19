@@ -15,6 +15,7 @@ from callboard.bellhop_client import (
     parse_sessions,
     parse_whoami,
     reclaim_agent_inventory,
+    reclaim_session_harnesses,
     require_ok,
     warnings_of,
 )
@@ -55,19 +56,22 @@ def whoami(caller: Caller) -> BellhopSession:
     return parse_whoami(_bellhop("whoami", caller))
 
 
-def join_whoami(caller: Caller) -> tuple[BellhopSession, bool]:
+def join_whoami(caller: Caller) -> tuple[BellhopSession, str | None]:
     reply = call(caller, ["whoami", "--json"])
     payload = require_ok(reply, "whoami")
     session = parse_whoami(payload)
     row = payload.get("session")
+    harness = row.get("harness") if isinstance(row, dict) else None
     verified = (
         reply.exit_code == 0
         and payload.get("warnings") == []
         and isinstance(row, dict)
         and "agent" in row
         and row["agent"] is None
+        and isinstance(harness, str)
+        and harness in {"claude", "codex", "pi"}
     )
-    return session, verified
+    return session, harness if verified and isinstance(harness, str) else None
 
 
 def live_routes(caller: Caller) -> frozenset[str]:
@@ -120,7 +124,9 @@ def _native_id(value: str) -> bool:
         return False
 
 
-def reclaimable(caller: Caller, handle: str, old_route: str, claimant: BellhopSession) -> bool:
+def reclaimable(
+    caller: Caller, handle: str, old_route: str, claimant: BellhopSession, harness: str
+) -> bool:
     if (
         claimant.agent is not None
         or not _native_id(old_route)
@@ -135,6 +141,7 @@ def reclaimable(caller: Caller, handle: str, old_route: str, claimant: BellhopSe
         if sessions_payload.get("warnings") != []:
             return False
         sessions = parse_session_inventory(sessions_payload)
+        harnesses = reclaim_session_harnesses(sessions_payload)
         ids = [session.session_id for session in sessions]
         claimant_rows = [
             session for session in sessions if session.session_id == claimant.session_id
@@ -144,6 +151,7 @@ def reclaimable(caller: Caller, handle: str, old_route: str, claimant: BellhopSe
             len(ids) != len(set(ids))
             or len(claimant_rows) != 1
             or claimant_rows[0].agent is not None
+            or harnesses.get(claimant.session_id) != harness
             or old_route in ids
             or old_route in aliases
             or claimant.session_id in aliases

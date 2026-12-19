@@ -1432,17 +1432,22 @@ def check_route_replacement(
     if (expected_route is not None and expected_route != current_route) or (
         conflict and current_route is not None and current_route != route and expected_route is None
     ):
-        raise CallboardError(
-            f"handle '{handle}' current route is {current_route or '-'}; "
-            "report the conflict to the operator",
-            code="handle_taken",
-            extra={
-                "handle": handle,
-                "current_route": current_route,
-                "requested_route": route,
-                "expected_route": expected_route,
-            },
-        )
+        raise route_conflict(handle, route, current_route, expected_route)
+
+
+def route_conflict(
+    handle: str, requested: str | None, current: str | None, expected: str | None
+) -> CallboardError:
+    return CallboardError(
+        f"handle '{handle}' current route is {current or '-'}; report the conflict to the operator",
+        code="handle_taken",
+        extra={
+            "handle": handle,
+            "current_route": current,
+            "requested_route": requested,
+            "expected_route": expected,
+        },
+    )
 
 
 def route_binding(

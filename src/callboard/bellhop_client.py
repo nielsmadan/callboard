@@ -153,7 +153,12 @@ def run(
         payload = json.loads(text)
     except json.JSONDecodeError:
         payload = None
-    if not isinstance(payload, dict) or payload.get("schema_version") != 1:
+    if (
+        not isinstance(payload, dict)
+        or isinstance(payload.get("schema_version"), bool)
+        or not isinstance(payload.get("schema_version"), int)
+        or payload.get("schema_version") != 1
+    ):
         raise CallboardError(
             f"{name} printed no schema_version 1 JSON (exit {returncode}){_last_line(errors)}",
             code="bellhop_failed",
@@ -321,6 +326,20 @@ def parse_session_inventory(payload: Mapping[str, object]) -> list[BellhopSessio
     return sessions
 
 
+def reclaim_session_harnesses(payload: Mapping[str, object]) -> dict[str, str]:
+    sessions = parse_session_inventory(payload)
+    rows = _inventory_rows(payload, "sessions")
+    harnesses: dict[str, str] = {}
+    for session, row in zip(sessions, rows, strict=True):
+        harness = row.get("harness")
+        if not isinstance(harness, str) or harness not in {"claude", "codex", "pi"}:
+            raise CallboardError(
+                "bellhop sessions returned an unsupported harness", code="bellhop_failed"
+            )
+        harnesses[session.session_id] = harness
+    return harnesses
+
+
 def parse_agent_inventory(payload: Mapping[str, object]) -> tuple[frozenset[str], dict[str, str]]:
     protected: set[str] = set()
     live_bindings: dict[str, str] = {}
@@ -380,6 +399,8 @@ def reclaim_agent_inventory(
             configured.add(name)
         binding = row["binding"]
         if binding is None:
+            if not row["configured"]:
+                raise CallboardError("unconfigured agent has no binding", code="bellhop_failed")
             continue
         if not isinstance(binding, dict):
             raise CallboardError("invalid configured binding", code="bellhop_failed")

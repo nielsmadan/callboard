@@ -71,6 +71,7 @@ from callboard.store import (
     read_transaction,
     reclaim_binding_is_active,
     route_binding,
+    route_conflict,
     set_away,
 )
 
@@ -83,7 +84,7 @@ def describe(member: Participant) -> str:
     return "human, no route" if member.kind == "human" else "no route"
 
 
-def _session(bell: Caller) -> tuple[BellhopSession, bool]:
+def _session(bell: Caller) -> tuple[BellhopSession, str | None]:
     try:
         return join_whoami(bell)
     except CallboardError as error:
@@ -119,7 +120,7 @@ def join(args: argparse.Namespace, runtime: Runtime) -> int:
     config = settings(runtime)
     kind: ParticipantKind = "human" if args.human else "agent"
     caller = None if args.human else bellhop(runtime, config)
-    session, claimant_verified = (None, False) if caller is None else _session(caller)
+    session, claimant_harness = (None, None) if caller is None else _session(caller)
     route = None if session is None else route_of(session)
     reclaim_route: str | None = None
     if kind == "agent":
@@ -146,7 +147,7 @@ def join(args: argparse.Namespace, runtime: Runtime) -> int:
                 f"handle '{handle}' is reserved for @{handle} mentions; pick another handle",
                 code="usage",
             )
-        if (
+        eligible = (
             args.replace_route is None
             and handle in config.auto_reclaim_handles
             and active
@@ -155,10 +156,29 @@ def join(args: argparse.Namespace, runtime: Runtime) -> int:
             and binding[1] != route
             and session is not None
             and caller is not None
-            and claimant_verified
-            and reclaimable(caller, handle, binding[1], session)
+            and claimant_harness is not None
+        )
+        if (
+            eligible
+            and caller is not None
+            and session is not None
+            and binding[1] is not None
+            and claimant_harness is not None
         ):
-            reclaim_route = binding[1]
+            if reclaimable(caller, handle, binding[1], session, claimant_harness):
+                reclaim_route = binding[1]
+            else:
+                try:
+                    refreshed = open_readonly(path)
+                except ValueError as error:
+                    raise CallboardError(
+                        f"cannot read store {path}: {error}", code="store_unavailable"
+                    ) from error
+                current_route = None
+                if refreshed is not None:
+                    with closing(refreshed):
+                        _, current_route = route_binding(refreshed, handle)
+                raise route_conflict(handle, route, current_route, None)
         check_route_replacement(handle, kind, route, binding, reclaim_route or args.replace_route)
     with closing(open_store(store_path(env))) as conn:
         previous = participant(conn, handle, include_pruned=True)
