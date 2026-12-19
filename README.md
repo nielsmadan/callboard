@@ -39,7 +39,7 @@ is running. `--no-ping`, or mail without `--urgent`, never starts anyone.
 ## Commands
 
 ```
-callboard join <handle> [--human] [--json]        # join as <handle> from this agent session
+callboard join <handle> [--human | --replace-route ROUTE] [--json]        # join as <handle> from this agent session
 callboard who [--json]                            # list active participants
 callboard prune [--dry-run] [--json]               # deactivate inactive agents with no usable route
 callboard sessions [--session ID] [--title TITLE] [--cwd PATH] [--json | --field FIELD]

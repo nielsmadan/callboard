@@ -143,7 +143,7 @@ def test_group_delivery_skips_pruned_members_and_resumes_after_rejoin(
     assert [r["recipient"] for r in sent.json()["message"]["receipts"]] == ["niels"]
 
     bellhop_routes.replay("whoami", "whoami-no-agent.json")
-    assert cb("join", "nanna", clock=NEXT_WEEK).code == 0
+    assert cb("join", "nanna", "--replace-route", "sess-nanna", clock=NEXT_WEEK).code == 0
     assert cb("inbox", clock=NEXT_WEEK) == (0, "group:ops  1 unread\n", "")
     history = cb("history", "group:ops", "--json", clock=NEXT_WEEK)
     assert [m["body"] for m in history.json()["messages"]] == ["first note", "@nanna next note"]

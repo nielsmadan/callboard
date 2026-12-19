@@ -1022,6 +1022,17 @@ def _has_participant_activity(conn: sqlite3.Connection) -> bool:
     )
 
 
+def failed_receipts(conn: sqlite3.Connection) -> list[dict[str, object]]:
+    rows = conn.execute(
+        "SELECT r.message_id, r.recipient, r.ping_state, r.bellhop_id FROM receipts r "
+        "JOIN participants p ON p.handle = r.recipient "
+        "WHERE r.ping_state = 'failed' AND p.kind = 'agent' "
+        "AND p.peer IS NULL "
+        "ORDER BY r.message_id, r.recipient"
+    ).fetchall()
+    return [dict(row) for row in rows]
+
+
 def participants(conn: sqlite3.Connection) -> list[Participant]:
     with nullcontext() if conn.in_transaction else read_transaction(conn):
         query = (
@@ -1405,6 +1416,41 @@ class Session:
     live_routes: frozenset[str] | None = None
     unknown: str = "not checked"
     session_id: str | None = None
+    replace_route: str | None = None
+
+
+def check_route_replacement(
+    handle: str,
+    kind: ParticipantKind,
+    route: str | None,
+    binding: tuple[ParticipantKind | None, str | None],
+    expected_route: str | None,
+) -> None:
+    previous_kind, current_route = binding
+    conflict = kind == "agent" and previous_kind == "agent"
+    if (expected_route is not None and expected_route != current_route) or (
+        conflict and current_route is not None and current_route != route and expected_route is None
+    ):
+        raise CallboardError(
+            f"handle '{handle}' current route is {current_route or '-'}; "
+            "report the conflict to the operator",
+            code="handle_taken",
+            extra={
+                "handle": handle,
+                "current_route": current_route,
+                "requested_route": route,
+                "expected_route": expected_route,
+            },
+        )
+
+
+def route_binding(
+    conn: sqlite3.Connection, handle: str
+) -> tuple[ParticipantKind | None, str | None]:
+    row = conn.execute(
+        "SELECT kind, route FROM participants WHERE handle = ?", (handle,)
+    ).fetchone()
+    return (None, None) if row is None else (row["kind"], row["route"])
 
 
 def join_participant(
@@ -1423,6 +1469,13 @@ def join_participant(
         refusal = taken(handle, kind, previous, session)
         if refusal:
             raise CallboardError(refusal, code="handle_taken")
+        check_route_replacement(
+            handle,
+            kind,
+            route,
+            (previous.kind, previous.route) if previous else (None, None),
+            session.replace_route,
+        )
         displaced = tuple(
             dict.fromkeys(
                 other.handle

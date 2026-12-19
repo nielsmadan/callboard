@@ -11,7 +11,7 @@ import pytest
 
 from callboard.models import Runtime
 from callboard.paths import config_path, store_path
-from callboard.store import join_participant, open_store
+from callboard.store import Session, join_participant, open_store
 
 FAKES = Path(__file__).resolve().parent / "fakes"
 GOLDEN = Path(__file__).resolve().parent / "golden"
@@ -101,10 +101,17 @@ class Callboard(Protocol):
     ) -> Result: ...
 
 
-def seed(*people: tuple[str, str | None]) -> None:
+def seed(*people: tuple[str, str | None], replace_route: str | None = None) -> None:
     with closing(open_store(store_path(os.environ))) as conn:
         for handle, route in people:
-            join_participant(conn, handle, "agent" if route else "human", route, CLOCK)
+            join_participant(
+                conn,
+                handle,
+                "agent" if route else "human",
+                route,
+                CLOCK,
+                Session(replace_route=replace_route),
+            )
 
 
 def rows(sql: str, *params: object) -> list[tuple[Any, ...]]:

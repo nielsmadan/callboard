@@ -733,13 +733,7 @@ adds a warning (here nanna is an agent with a route). Once bellhop is back on `P
 $ callboard --as enki dm nanna "are you there?"
 callboard: ping nanna for cb_36790a564ee8: bellhop not found on PATH
 sent cb_36790a564ee8 to @nanna
-$ callboard doctor --reping
-ok    data_dir  ~/.local/share/callboard
-ok    store     schema version 18, 2 participants
-ok    bellhop   ~/.local/bin/bellhop
-ok    routes    2 routes resolve
-ok    config    ~/.config/callboard/config.toml absent; using the defaults
-re-rang 1 receipts
+
 ```
 
 Without bellhop, callboard cannot ask which session you are in, so a command without `--as`

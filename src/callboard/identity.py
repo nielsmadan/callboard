@@ -8,6 +8,7 @@ from callboard.bellhop_client import (
     error_code,
     parse_agent_inventory,
     parse_agents,
+    parse_configured_agents,
     parse_live_sessions,
     parse_session_inventory,
     parse_sessions,
@@ -54,6 +55,45 @@ def whoami(caller: Caller) -> BellhopSession:
 
 def live_routes(caller: Caller) -> frozenset[str]:
     return parse_sessions(_bellhop("sessions", caller)) | parse_agents(_bellhop("agents", caller))
+
+
+def route_inventory(caller: Caller) -> tuple[set[str], set[str], bool, list[str]]:
+    listed: set[str] = set()
+    configured: set[str] = set()
+    warnings: list[str] = []
+    session_ids: set[str] = set()
+    bindings: dict[str, str] = {}
+    for name in ("sessions", "agents"):
+        try:
+            flags = ["--read-only", "--no-probe"] if name == "sessions" else ["--read-only"]
+            reply = call(caller, [name, "--json", *flags])
+            if reply.exit_code != 0 and reply.payload.get("status") == "ok":
+                raise CallboardError(
+                    f"bellhop {name} exited {reply.exit_code} despite an ok response",
+                    code="bellhop_failed",
+                )
+            payload = require_ok(reply, name)
+            try:
+                if name == "sessions":
+                    parse_session_inventory(payload)
+                else:
+                    parse_agent_inventory(payload)
+            except CallboardError as error:
+                if not str(error).startswith(f"incomplete bellhop {name} inventory;"):
+                    raise
+                warnings.append(str(error))
+                payload = {**payload, "warnings": []}
+            if name == "sessions":
+                sessions = parse_session_inventory(payload)
+                session_ids = {session.session_id for session in sessions}
+                listed.update(route for session in sessions for route in session_routes(session))
+            else:
+                _, bindings = parse_agent_inventory(payload)
+                configured.update(parse_configured_agents(payload))
+        except CallboardError as error:
+            warnings.append(str(error))
+    listed.update(name for name, session_id in bindings.items() if session_id in session_ids)
+    return listed, configured, not warnings, warnings
 
 
 def verified_routes(caller: Caller) -> frozenset[str]:

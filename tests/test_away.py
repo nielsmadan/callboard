@@ -8,7 +8,7 @@ import pytest
 from callboard.messages import send_direct
 from callboard.models import Message, Ringing
 from callboard.paths import store_path
-from callboard.store import join_participant, open_store
+from callboard.store import Session, join_participant, open_store
 from helpers import CLOCK, Callboard, FakeBellhop, audit, enable, rows, seed
 
 pytestmark = pytest.mark.usefixtures("ringing")
@@ -328,7 +328,9 @@ def test_a_join_ends_away_only_when_it_rebinds_the_handle(
     route: str, ended: bool, left: int
 ) -> None:
     with closing(open_store(store_path(os.environ))) as conn:
-        outcome = join_participant(conn, "nanna", "agent", route, CLOCK)
+        outcome = join_participant(
+            conn, "nanna", "agent", route, CLOCK, Session(replace_route="sess-nanna")
+        )
     assert (outcome.ended_away, rows("SELECT count(*) FROM away")) == (ended, [(left,)])
 
 
@@ -344,7 +346,9 @@ def test_an_unrouted_agent_that_joins_as_a_human_is_no_longer_away(cb: Callboard
 @pytest.mark.usefixtures("nanna_away")
 def test_a_join_after_away_ended_does_not_report_it(cb: Callboard) -> None:
     with closing(open_store(store_path(os.environ))) as conn:
-        outcome = join_participant(conn, "nanna", "agent", "sess-new", LATER)
+        outcome = join_participant(
+            conn, "nanna", "agent", "sess-new", LATER, Session(replace_route="sess-nanna")
+        )
     assert (outcome.ended_away, rows("SELECT count(*) FROM away")) == (False, [(0,)])
 
 

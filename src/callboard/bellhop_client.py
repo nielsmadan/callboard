@@ -357,6 +357,13 @@ def parse_agent_inventory(payload: Mapping[str, object]) -> tuple[frozenset[str]
     return frozenset(protected), live_bindings
 
 
+def parse_configured_agents(payload: Mapping[str, object]) -> frozenset[str]:
+    parse_agent_inventory(payload)
+    return frozenset(
+        str(row["agent"]) for row in _inventory_rows(payload, "agents") if row["configured"]
+    )
+
+
 def parse_message(value: object) -> BellhopMessage | None:
     if not isinstance(value, dict):
         return None
