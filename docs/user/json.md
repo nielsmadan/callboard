@@ -722,6 +722,8 @@ for the polling and caller-resolution constraints.
 false for a listed session and null when there is no uniquely matched session. `away` is null for
 remote contacts. `phase` is `idle`, `working`, `permission`, `compacting`, `unknown`, or null;
 its `phase_observed_at` is Bellhop's observation time, while `as_of` is the report time.
+Inventory diagnostics are generic because Bellhop's machine-wide warnings can describe sessions
+outside the caller's conversations.
 
 ## `callboard conversations --json`
 

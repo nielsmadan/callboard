@@ -294,7 +294,8 @@ deleted group:ship2 and its 6 messages
 shows session and away observations, ordinary ring routing, the latest message in each direction,
 and the number without a recorded read acknowledgement in each direction. Groups and mail are
 excluded. Archived DMs are hidden unless `--include-archived` is passed. The command does not
-mark messages read or change the Callboard store. A remote read acknowledgement can arrive later;
+mark messages read or change Callboard application state. SQLite may create or update its WAL and
+shared-memory coordination files when it opens the store. A remote read acknowledgement can arrive later;
 peer-store delivery and a successful ring do not mean the recipient read the message.
 
 The default takes one read-only Bellhop session inventory with route checks and one read-only

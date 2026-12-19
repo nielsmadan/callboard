@@ -5,7 +5,7 @@ from contextlib import closing
 from callboard.cli.context import bellhop, settings
 from callboard.cli.presentation import diagnostic, emit
 from callboard.errors import CallboardError
-from callboard.identity import contact_inventory, resolve_caller
+from callboard.identity import contact_inventory, resolve_caller, validate_handle
 from callboard.jsonout import ok_payload
 from callboard.models import Runtime
 from callboard.paths import store_path
@@ -178,6 +178,8 @@ def _lines(rows: list[dict[str, object]]) -> list[str]:
 
 
 def contacts(args: argparse.Namespace, runtime: Runtime) -> int:
+    if args.as_handle is not None:
+        validate_handle(args.as_handle, "--as")
     bell = bellhop(runtime, settings(runtime))
     conn = open_readonly(store_path(runtime.env))
     if conn is None:
@@ -190,7 +192,15 @@ def contacts(args: argparse.Namespace, runtime: Runtime) -> int:
                 "store needs upgrading; run another callboard command to migrate it",
                 code="store_unavailable",
             )
-        caller = resolve_caller(conn, args.as_handle, bell, strict_deadline=True)
+        try:
+            caller = resolve_caller(conn, args.as_handle, bell, strict_deadline=True)
+        except CallboardError as error:
+            if args.as_handle is not None or runtime.env.get("CALLBOARD_AS"):
+                raise
+            raise CallboardError(
+                "cannot resolve calling identity; pass --as HANDLE or run: callboard join <handle>",
+                code=error.code,
+            ) from error
         rows = contact_rows(conn, caller.handle, include_archived=args.include_archived)
     sessions: list[dict[str, object]] = []
     agents: list[dict[str, object]] = []

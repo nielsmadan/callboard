@@ -418,3 +418,145 @@ def test_duplicate_session_ids_are_not_positive_evidence(
         "unknown",
     )
     assert result.json()["warnings"]
+
+
+def test_empty_explicit_caller_never_falls_back(
+    cb: Callboard, bellhop: FakeBellhop, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seed(("me", "me"))
+    monkeypatch.setenv("CALLBOARD_AS", "me")
+    bellhop.replay("whoami", "whoami.json")
+    result = cb("--as", "", "contacts", "--json")
+    assert result.code == 2
+    assert result.json()["error"]["code"] == "usage"
+    assert bellhop.calls() == []
+
+
+def test_inventory_diagnostics_do_not_reveal_bellhop_details(
+    cb: Callboard, bellhop: FakeBellhop
+) -> None:
+    seed(("me", "me"), ("other", "target"))
+    _dm("other")
+    bellhop.respond(
+        "sessions",
+        {
+            "schema_version": 1,
+            "status": "ok",
+            "warnings": ["private session /secret/location"],
+            "sessions": [],
+        },
+    )
+    bellhop.respond(
+        "agents",
+        {
+            "schema_version": 1,
+            "status": "error",
+            "error": {"message": "private session /secret/location"},
+        },
+    )
+    result = cb("--as", "me", "contacts", "--json")
+    assert result.code == 0
+    assert result.json()["warnings"] == [
+        "bellhop sessions inventory reported warnings",
+        "bellhop agents inventory unavailable",
+    ]
+    assert (
+        result.err
+        == "callboard: bellhop sessions inventory reported warnings\ncallboard: bellhop agents inventory unavailable\n"
+    )
+
+
+def test_non_object_inventory_row_preserves_positive_evidence(
+    cb: Callboard, bellhop: FakeBellhop
+) -> None:
+    seed(("me", "me"), ("other", "target"), ("missing", "missing"))
+    _dm("other")
+    _dm("missing")
+    bellhop.respond(
+        "sessions",
+        {
+            "schema_version": 1,
+            "status": "ok",
+            "warnings": [],
+            "sessions": [
+                None,
+                {
+                    "session_id": "s1",
+                    "agent": "target",
+                    "reachable": True,
+                    "reachability_checked": True,
+                },
+            ],
+        },
+    )
+    bellhop.respond(
+        "agents",
+        {
+            "schema_version": 1,
+            "status": "ok",
+            "warnings": [],
+            "agents": [
+                {
+                    "agent": "target",
+                    "configured": True,
+                    "binding": {"state": "live", "session_id": "s1"},
+                }
+            ],
+        },
+    )
+    result = cb("--as", "me", "contacts", "--json")
+    assert result.code == 0
+    missing, other = result.json()["contacts"]
+    assert (missing["presence"], missing["ring"]) == ("unknown", "unknown")
+    assert (other["presence"], other["ring"]) == ("running", "reachable")
+    assert result.json()["warnings"] == ["bellhop sessions inventory reported warnings"]
+
+
+def test_contacts_read_committed_wal_without_changing_application_state(
+    cb: Callboard, bellhop: FakeBellhop
+) -> None:
+    seed(("me", None), ("other", None))
+    with closing(open_store(store_path(os.environ))) as writer:
+        _dm("other")
+        wal = store_path(os.environ).with_name("callboard.sqlite-wal")
+        assert wal.exists() and wal.stat().st_size > 0
+        before = list(writer.iterdump())
+        result = cb("--as", "me", "contacts", "--json")
+        assert result.code == 0
+        assert [(row["handle"], row["unread_by_me"]) for row in result.json()["contacts"]] == [
+            ("other", 1)
+        ]
+        assert list(writer.iterdump()) == before
+    assert bellhop.calls() == []
+
+
+def test_contacts_do_not_create_an_absent_store(cb: Callboard, bellhop: FakeBellhop) -> None:
+    path = store_path(os.environ)
+    result = cb("--as", "me", "contacts", "--json")
+    assert result.code == 3
+    assert not path.exists()
+    assert not path.parent.exists()
+    assert bellhop.calls() == []
+
+
+def test_implicit_caller_errors_do_not_expose_bellhop_details(
+    cb: Callboard, bellhop: FakeBellhop
+) -> None:
+    seed(("me", "me"))
+    bellhop.respond(
+        "whoami",
+        {
+            "schema_version": 1,
+            "status": "error",
+            "exit_code": 2,
+            "error": {"message": "private session /secret/location"},
+        },
+    )
+    result = cb("contacts", "--json")
+    assert result.code == 1
+    assert result.json()["error"] == {
+        "code": "bellhop_failed",
+        "message": "cannot resolve calling identity; pass --as HANDLE or run: callboard join <handle>",
+    }
+    assert result.err == ""
+    assert bellhop.calls() == [["whoami", "--json"]]

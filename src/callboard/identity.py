@@ -135,7 +135,6 @@ def contact_inventory(
         if (
             reply.exit_code
             or not isinstance(rows, list)
-            or any(not isinstance(row, dict) for row in rows)
             or not isinstance(raw_warnings, list)
             or any(not isinstance(warning, str) for warning in raw_warnings)
         ):
@@ -151,6 +150,10 @@ def contact_inventory(
             complete = False
         validated: list[dict[str, object]] = []
         for row in rows:
+            if not isinstance(row, dict):
+                warnings.append(f"bellhop {name} returned an invalid row")
+                complete = False
+                continue
             try:
                 validator({name: [row], "warnings": []})
             except CallboardError:
@@ -170,9 +173,10 @@ def contact_inventory(
                 validated = [row for row in validated if ids.count(row["session_id"]) == 1]
         if not complete and not warnings:
             warnings.append(f"bellhop {name} returned an incomplete inventory")
-        return validated, complete, warnings
-    except CallboardError as error:
-        return [], False, [str(error)]
+        public_warnings = [f"bellhop {name} inventory reported warnings"] if warnings else []
+        return validated, complete, public_warnings
+    except CallboardError:
+        return [], False, [f"bellhop {name} inventory unavailable"]
 
 
 def _native_id(value: str) -> bool:
