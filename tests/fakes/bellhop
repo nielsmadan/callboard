@@ -66,4 +66,11 @@ if os.environ.get("FAKE_BELLHOP_KEYED_IDS") and "--key" in arguments:
     payload["message"]["key"] = key
     payload["message"]["id"] = "bh_" + hashlib.sha256(key.encode()).hexdigest()[:12]
 print(json.dumps(payload))
-sys.exit(int(os.environ.get("FAKE_BELLHOP_EXIT", payload.get("exit_code", 0))))
+sys.exit(
+    int(
+        os.environ.get(
+            f"FAKE_BELLHOP_{command.upper()}_EXIT",
+            os.environ.get("FAKE_BELLHOP_EXIT", payload.get("exit_code", 0)),
+        )
+    )
+)

@@ -400,3 +400,29 @@ def test_doctor_reports_receipt_table_failure_as_store_check(cb: Callboard) -> N
     result = cb("doctor", "--json")
     assert result.json()["error"]["code"] == "doctor_failed"
     assert result.json()["checks"][1]["status"] == "fail"
+
+
+def test_inventory_nonzero_ok_response_is_unknown(
+    cb: Callboard, bellhop_routes: FakeBellhop, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seed(("session", "2e2042a9-937c-4e03-ba25-74b5ba14a58f"), ("sleeper", "nanna"))
+    monkeypatch.setenv("FAKE_BELLHOP_SESSIONS_EXIT", "1")
+    result = cb("doctor", "--json")
+    assert {row["handle"]: row["status"] for row in result.json()["routes"]} == {
+        "session": "unknown",
+        "sleeper": "configured",
+    }
+    assert "exited 1 despite an ok response" in result.json()["checks"][3]["detail"]
+
+
+def test_agent_inventory_nonzero_ok_does_not_hide_listed_sessions(
+    cb: Callboard, bellhop_routes: FakeBellhop, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seed(("session", "2e2042a9-937c-4e03-ba25-74b5ba14a58f"), ("sleeper", "nanna"))
+    monkeypatch.setenv("FAKE_BELLHOP_AGENTS_EXIT", "1")
+    result = cb("doctor", "--json")
+    assert {row["handle"]: row["status"] for row in result.json()["routes"]} == {
+        "session": "listed",
+        "sleeper": "unknown",
+    }
+    assert "exited 1 despite an ok response" in result.json()["checks"][3]["detail"]

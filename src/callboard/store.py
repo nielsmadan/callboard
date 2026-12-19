@@ -1419,6 +1419,40 @@ class Session:
     replace_route: str | None = None
 
 
+def check_route_replacement(
+    handle: str,
+    kind: ParticipantKind,
+    route: str | None,
+    binding: tuple[ParticipantKind | None, str | None],
+    expected_route: str | None,
+) -> None:
+    previous_kind, current_route = binding
+    conflict = kind == "agent" and previous_kind == "agent"
+    if (expected_route is not None and expected_route != current_route) or (
+        conflict and current_route is not None and current_route != route and expected_route is None
+    ):
+        raise CallboardError(
+            f"handle '{handle}' current route is {current_route or '-'}; "
+            "report the conflict to the operator",
+            code="handle_taken",
+            extra={
+                "handle": handle,
+                "current_route": current_route,
+                "requested_route": route,
+                "expected_route": expected_route,
+            },
+        )
+
+
+def route_binding(
+    conn: sqlite3.Connection, handle: str
+) -> tuple[ParticipantKind | None, str | None]:
+    row = conn.execute(
+        "SELECT kind, route FROM participants WHERE handle = ?", (handle,)
+    ).fetchone()
+    return (None, None) if row is None else (row["kind"], row["route"])
+
+
 def join_participant(
     conn: sqlite3.Connection,
     handle: str,
@@ -1435,25 +1469,13 @@ def join_participant(
         refusal = taken(handle, kind, previous, session)
         if refusal:
             raise CallboardError(refusal, code="handle_taken")
-        current_route = previous.route if previous is not None else None
-        conflict = kind == "agent" and previous is not None and previous.kind == "agent"
-        if (session.replace_route is not None and session.replace_route != current_route) or (
-            conflict
-            and current_route is not None
-            and current_route != route
-            and session.replace_route is None
-        ):
-            raise CallboardError(
-                f"handle '{handle}' current route is {current_route or '-'}; "
-                "report the conflict to the operator",
-                code="handle_taken",
-                extra={
-                    "handle": handle,
-                    "current_route": current_route,
-                    "requested_route": route,
-                    "expected_route": session.replace_route,
-                },
-            )
+        check_route_replacement(
+            handle,
+            kind,
+            route,
+            (previous.kind, previous.route) if previous else (None, None),
+            session.replace_route,
+        )
         displaced = tuple(
             dict.fromkeys(
                 other.handle

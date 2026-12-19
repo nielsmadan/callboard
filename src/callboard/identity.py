@@ -66,7 +66,13 @@ def route_inventory(caller: Caller) -> tuple[set[str], set[str], bool, list[str]
     for name in ("sessions", "agents"):
         try:
             flags = ["--read-only", "--no-probe"] if name == "sessions" else ["--read-only"]
-            payload = require_ok(call(caller, [name, "--json", *flags]), name)
+            reply = call(caller, [name, "--json", *flags])
+            if reply.exit_code != 0 and reply.payload.get("status") == "ok":
+                raise CallboardError(
+                    f"bellhop {name} exited {reply.exit_code} despite an ok response",
+                    code="bellhop_failed",
+                )
+            payload = require_ok(reply, name)
             try:
                 if name == "sessions":
                     parse_session_inventory(payload)

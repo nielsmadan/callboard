@@ -136,7 +136,7 @@ def test_join_refuses_a_broadcast_word_as_a_new_handle(
     assert capsys.readouterr().err == (
         f"callboard: handle '{handle}' is reserved for @{handle} mentions; pick another handle\n"
     )
-    assert _rows() == []
+    assert not store_path(os.environ).exists()
 
 
 def test_a_participant_that_already_holds_a_broadcast_word_can_join_again(
@@ -1138,3 +1138,29 @@ def test_conflicting_join_and_stale_replacement_leave_bindings_unchanged(
     assert (transfer.code, transfer.json()["participant"]["route"]) == (0, UNNAMED_SESSION)
     competing = cb("join", "enki", "--replace-route", "old-route", "--json")
     assert (competing.code, competing.json()["current_route"]) == (1, UNNAMED_SESSION)
+
+
+def test_stale_replacement_does_not_create_absent_store(
+    cb: Callboard, bellhop: FakeBellhop
+) -> None:
+    bellhop.replay("whoami", "whoami-no-agent.json")
+    result = cb("join", "held", "--replace-route", "old-route", "--json")
+    assert (result.code, result.json()["error"]["code"]) == (1, "handle_taken")
+    assert not store_path(os.environ).exists()
+    assert not store_path(os.environ).parent.exists()
+
+
+def test_conflicts_do_not_migrate_older_store(cb: Callboard, bellhop: FakeBellhop) -> None:
+    path = store_path(os.environ)
+    path.parent.mkdir(parents=True)
+    with closing(connect(path)) as conn:
+        migrate(conn, MIGRATIONS[:1])
+        conn.execute("INSERT INTO participants VALUES ('held', 'agent', 'old-route', ?)", (CLOCK,))
+    bellhop.replay("whoami", "whoami-no-agent.json")
+    with closing(sqlite3.connect(path)) as conn:
+        before = list(conn.iterdump())
+    for options in ((), ("--replace-route", "stale-route")):
+        result = cb("join", "held", *options, "--json")
+        assert (result.code, result.json()["current_route"]) == (1, "old-route")
+        with closing(sqlite3.connect(path)) as conn:
+            assert list(conn.iterdump()) == before
