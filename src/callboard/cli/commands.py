@@ -118,7 +118,8 @@ def _claim_native(args: argparse.Namespace, runtime: Runtime, handle: str) -> in
     route = native_route(session, harness)
     if route is None or route != args.native_session:
         raise CallboardError(
-            "bellhop did not verify the requested native session", code="identity_not_found"
+            "bellhop did not return a usable report matching the requested unnamed native session",
+            code="identity_not_found",
         )
     with closing(open_store(store_path(runtime.env))) as conn:
         current = claim_native_session(conn, handle, route, runtime.clock(), handle in BROADCASTS)

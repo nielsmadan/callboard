@@ -50,8 +50,9 @@ in this envelope too, whenever `--json` appears on the command line.
   `prune` also uses this code for an incomplete route inventory.
 - `not_in_session`: `bellhop whoami` found no session for the caller (`join` fails
   with it).
-- `identity_not_found`: the caller's session has not joined, or a native-session claim could not
-  verify the requested identity. For an unjoined session, the message includes a join hint.
+- `identity_not_found`: the caller's session has not joined, or Bellhop did not return a usable
+  report matching the unnamed native session requested by a claim. For an unjoined session, the
+  message includes a join hint.
 - `identity_ambiguous`: more than one handle is routed to the caller's session, or bellhop places
   the caller in more than one live session; pass `--as`.
 - `unknown_handle`: `--as`, `$CALLBOARD_AS`, a recipient or a group member names no active participant,

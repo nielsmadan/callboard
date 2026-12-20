@@ -26,6 +26,8 @@ def test_exact_claim_and_retry(cb: Callboard, bellhop: FakeBellhop) -> None:
     assert rows("SELECT handle, kind, route, created_at, pruned_at FROM participants") == binding
     assert first.code == retry.code == 0
     assert first.json() == retry.json()
+    assert first.json()["previous"] is None
+    assert first.json()["displaced"] == []
     assert rows("SELECT last_active_at FROM participants") == [("2026-11-21T09:00:00Z",)]
     assert first.json()["participant"] == {
         "handle": "worker",
@@ -118,9 +120,21 @@ def test_competing_cli_processes(bellhop: FakeBellhop, same_handle: bool) -> Non
     assert sorted(result.returncode for result in results) == [0, 1], [
         (r.stdout, r.stderr) for r in results
     ]
-    winner = next(
-        json.loads(result.stdout)["participant"] for result in results if result.returncode == 0
+    losing_pair, loser = next(
+        (pair, result)
+        for pair, result in zip(pairs, results, strict=True)
+        if result.returncode != 0
     )
+    failure = json.loads(loser.stdout)
+    assert failure["error"]["code"] == "handle_taken"
+    assert (failure["handle"], failure["requested_route"]) == losing_pair
+    winning_pair, successful = next(
+        (pair, result)
+        for pair, result in zip(pairs, results, strict=True)
+        if result.returncode == 0
+    )
+    winner = json.loads(successful.stdout)["participant"]
+    assert (winner["handle"], winner["route"]) == winning_pair
     assert rows("SELECT handle, route FROM participants") == [(winner["handle"], winner["route"])]
 
 
