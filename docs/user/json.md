@@ -50,8 +50,8 @@ in this envelope too, whenever `--json` appears on the command line.
   `prune` also uses this code for an incomplete route inventory.
 - `not_in_session`: `bellhop whoami` found no session for the caller (`join` fails
   with it).
-- `identity_not_found`: the caller's session has not joined. The message ends with
-  `run: callboard join <handle>`.
+- `identity_not_found`: the caller's session has not joined, or a native-session claim could not
+  verify the requested identity. For an unjoined session, the message includes a join hint.
 - `identity_ambiguous`: more than one handle is routed to the caller's session, or bellhop places
   the caller in more than one live session; pass `--as`.
 - `unknown_handle`: `--as`, `$CALLBOARD_AS`, a recipient or a group member names no active participant,
@@ -306,7 +306,9 @@ stored delivery state and the latest saved `recipient` and `read_at`.
 for a new one. `displaced` lists other handles this session held, which lose their route.
 `warnings` repeats what the text mode prints on stderr about them. A route conflict returns
 `handle_taken` with `handle`, `current_route`, `requested_route`, and `expected_route`; the
-last three can be null when no route exists or was expected.
+last three can be null when no route exists or was expected. For `--native-session`, both creation
+and retry return `previous: null` and an empty `displaced` list. A reservation conflict returns
+`handle_taken` with `handle` and `requested_route`.
 
 ## `callboard prune --dry-run --json`
 

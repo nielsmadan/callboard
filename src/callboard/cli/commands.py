@@ -60,6 +60,7 @@ from callboard.store import (
     away_of,
     binding_guard,
     check_route_replacement,
+    claim_native_session,
     end_away,
     join_participant,
     open_readonly,
@@ -112,6 +113,23 @@ def _checked(
         return Session(unknown=str(error))
 
 
+def _claim_native(args: argparse.Namespace, runtime: Runtime, handle: str) -> int:
+    session, harness = join_whoami(bellhop(runtime, settings(runtime)))
+    route = native_route(session, harness)
+    if route is None or route != args.native_session:
+        raise CallboardError(
+            "bellhop did not verify the requested native session", code="identity_not_found"
+        )
+    with closing(open_store(store_path(runtime.env))) as conn:
+        current = claim_native_session(conn, handle, route, runtime.clock(), handle in BROADCASTS)
+    emit(
+        ok_payload({"participant": _participant_json(current), "previous": None, "displaced": []}),
+        [f"joined as {handle} ({describe(current)})"],
+        json_mode=args.json,
+    )
+    return 0
+
+
 def join(args: argparse.Namespace, runtime: Runtime) -> int:
     if args.as_handle:
         raise CallboardError(
@@ -119,6 +137,8 @@ def join(args: argparse.Namespace, runtime: Runtime) -> int:
         )
     env = runtime.env
     handle = validate_handle(args.handle)
+    if args.native_session is not None:
+        return _claim_native(args, runtime, handle)
     config = settings(runtime)
     kind: ParticipantKind = "human" if args.human else "agent"
     caller = None if args.human else bellhop(runtime, config)
