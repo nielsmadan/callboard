@@ -64,6 +64,7 @@ def build_parser() -> argparse.ArgumentParser:
     join_mode = join.add_mutually_exclusive_group()
     join_mode.add_argument("--human", action="store_true", help="join as a human, with no route")
     join_mode.add_argument("--replace-route", metavar="ROUTE", help="replace this exact route")
+    join_mode.add_argument("--native-session", metavar="UUID", help="claim this native session")
     join.add_argument("--json", action="store_true", help="print one JSON object")
     who = commands.add_parser("who", parents=[_as_flag()], help="list participants")
     who.add_argument("--json", action="store_true", help="print one JSON object")

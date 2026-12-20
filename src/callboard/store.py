@@ -1584,6 +1584,61 @@ def reclaim_binding_is_active(conn: sqlite3.Connection, handle: str) -> bool:
     )
 
 
+def claim_native_session(
+    conn: sqlite3.Connection, handle: str, route: str, now: str, reserved: bool = False
+) -> Participant:
+    with write(conn):
+        previous = participant(conn, handle, include_pruned=True)
+        holders = conn.execute(
+            "SELECT handle FROM participants WHERE route = ?", (route,)
+        ).fetchall()
+        if previous is not None or holders:
+            if (
+                previous is not None
+                and previous.kind == "agent"
+                and previous.route == route
+                and previous.pruned_at is None
+                and len(holders) == 1
+                and holders[0]["handle"] == handle
+            ):
+                conn.execute(
+                    "UPDATE binding_guard SET revision = revision + 1, native_route = ? "
+                    "WHERE handle = ? AND native_route IS NOT ?",
+                    (route, handle, route),
+                )
+                conn.execute(
+                    "UPDATE participants SET last_active_at = max(coalesce(last_active_at, created_at), ?) WHERE handle = ?",
+                    (now, handle),
+                )
+                conn.execute(
+                    "UPDATE invitations SET recipient = ? WHERE session_id = ? AND recipient IS NULL",
+                    (handle, route),
+                )
+                return previous
+            raise CallboardError(
+                "native session claim conflicts with an existing binding",
+                code="handle_taken",
+                extra={"handle": handle, "requested_route": route},
+            )
+        if reserved:
+            raise CallboardError(f"handle '{handle}' is reserved for mentions", code="usage")
+        conn.execute(
+            "INSERT INTO participants (handle, kind, route, created_at, last_active_at)"
+            " VALUES (?, 'agent', ?, ?, ?)",
+            (handle, route, now, now),
+        )
+        conn.execute(
+            "UPDATE binding_guard SET revision = revision + 1, native_route = ? "
+            "WHERE handle = ? AND native_route IS NOT ?",
+            (route, handle, route),
+        )
+        conn.execute(
+            "UPDATE invitations SET recipient = ? WHERE session_id = ? AND recipient IS NULL",
+            (handle, route),
+        )
+    return Participant(handle, "agent", route, now)
+
+
 def join_participant(
     conn: sqlite3.Connection,
     handle: str,
