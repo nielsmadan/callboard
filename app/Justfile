@@ -5,6 +5,9 @@ app_path := build_dir / "Build/Products/Debug/Callboard.app"
 strict_dir := build_dir / "strict"
 strict_log := build_dir / "strict.log"
 
+# git's /usr/bin shim exports the Command Line Tools SDK, which lacks SwiftUI's macro plugins.
+unexport SDKROOT
+
 [private]
 default:
     @just --list
