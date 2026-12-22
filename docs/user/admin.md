@@ -30,17 +30,27 @@ Before applying, the operator must establish and maintain a maintenance window:
    federation workers and peer receivers, and relays, bridges, screening and export workers that
    could retain a snapshot.
 3. Check known supervisors and jobs, and check open holders of the database and its WAL, SHM and
-   journal files using a local PID-only tool such as `lsof -t`. Finding no open descriptors
-   does not prove that no process holds a snapshot or that a new process cannot launch.
+   journal files. For example, resolve `cb_data` using the [backup guide](backup.md), then run
+   this PID-only inspection on the canonical store directory:
+
+   ```sh
+   cb_store_dir=$(cd -P "$cb_data" && pwd -P) &&
+     lsof -t +D "$cb_store_dir"
+   ```
+
+   Investigate every PID returned, regardless of exit code. Empty or ambiguous output, an
+   inaccessible directory, an incomplete search or an inspection error is not proof of quiescence.
+   Even a complete no-holder result cannot rule out an in-memory snapshot or a later launch.
 4. Apply with both flags, inspect the bounded verification result while exclusion remains in force,
    and verify before reopening. Restart fresh processes using the tested redaction-aware Callboard
    revision and a compatible schema.
 
-Applying to a version 20 store upgrades it to version 21 in the redaction transaction; other
-write-opening commands also migrate the store. Older Callboard versions cannot read the upgraded
-store. Restoring a pre-redaction backup can restore the original body and lose later changes;
-Callboard creates no automatic unredacted rollback copy. No upgrade of unrelated tools or peers
-is implied.
+Apply supports schema versions 20 and 21; version 20 upgrades to 21 in the redaction transaction.
+Older schemas must be upgraded before apply. Preview was tested with schemas 6, 7, 20 and 21;
+newer-than-supported schemas are refused. Other write-opening commands also migrate the store.
+Callboard 0.3.0, 0.4.0 and 0.5.0 cannot read schema 21. Restoring a pre-redaction backup can
+restore the original body and lose later changes; Callboard creates no automatic unredacted
+rollback copy. No upgrade of unrelated tools or peers is implied.
 
 Canceled federation payloads leave existing delivery status unchanged; it may stay pending
 indefinitely or be settled by a late read. Queued replies waiting on that status may also remain
@@ -52,7 +62,8 @@ memory, it scans bounded amounts of other message bodies, queued payloads, and t
 files `trace.jsonl` and `trace.jsonl.1` for the full original body. It checks other messages in the
 same conversation first, then recent messages, within the row and byte limits. Other store fields
 and tables are not scanned. Exit 1 after `applied: true` means the change committed but
-verification is partial. A repeat verifies the tombstone and queue, but cannot repeat the original-body scan. Attachments are not removed.
+verification is partial. A repeat verifies the tombstone and queue, but cannot repeat the
+original-body scan. Attachments are not removed.
 Notifications, remote peers, cached output, backups, SQLite WAL and free pages are outside this
 verification; logical redaction is not physical erasure or recall of delivered content.
 
