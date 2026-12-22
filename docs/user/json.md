@@ -796,6 +796,38 @@ For a flagged message, `warnings` includes a screening warning. Its `message` ob
 `flagged: true`, an empty `body` and an empty `attachments` list. Open the message with
 `callboard read <message-id>` to see the original content.
 
+## `callboard admin redact MESSAGE_ID --json`
+
+The default preview returns `mode: "preview"`, counts for the message, queued payloads,
+attachments, recorded notifications and peer deliveries, and whether an audit record and
+tombstone exist. `peer_locations` lists up to 32 known peer locations; separate fields report
+truncation or locations that could not be represented. An unsupported value is `null`. Preview
+uses a coherent read-only SQLite transaction, including committed WAL data; SQLite may update
+WAL coordination files.
+
+With `--apply --acknowledge-maintenance`, `maintenance` is `"operator_attested"`, not
+independently verified. `mode` is `"apply"`, and `applied` reports whether this invocation
+completed or confirmed an existing redaction. The result includes `queued_canceled`, attachment and delivery counts, and a `verification` object with
+the tombstone and queue state, original scan state and match counts. A bounded scan may be
+partial; `null` match counts mean the original text was unavailable for scanning. External
+copies, physical storage and derivative prefixes have separate unknown or unscanned states.
+Known notifications, delivered or unconfirmed peer work, and canceled queued payloads make the
+result partial because their earlier copies cannot be recalled here.
+`unconfirmed_notifications` counts notification receipts with no Bellhop ID, including pending
+work that may never have been sent; `previously_unconfirmed_notifications` preserves the count
+at redaction for later retries.
+`dependent_payloads_waiting` counts queued payloads waiting on the redacted message's delivery
+or submission state; they can remain pending until an existing late-read path settles that state.
+`peer_locations_as_of` says whether the location list is from the current preview or the original
+redaction; retries cannot safely reconstruct that list without the original content.
+Exit 1 with `applied: true` means verification is partial or unavailable. A repeat reports
+`already_redacted: true` and `original_scan: "not_repeated"`. A rejected apply reports
+`applied: false` and `verification: "not_started"`; storage errors, including a busy database,
+may leave the outcome unknown, with `applied: null` and verification unavailable.
+`outcome` distinguishes `committed_now`, `already_redacted`, `not_applied` and `unknown`.
+`changed_this_run` is true for `committed_now`, false for `already_redacted` or `not_applied`,
+and null for `unknown`. On a repeat, `applied: true` refers to the existing redaction.
+
 ## `callboard admin audit --json`
 
 The object contains `store` and `events`. Events are ordered by `created_at`, with ties in the

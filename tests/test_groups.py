@@ -631,6 +631,104 @@ def test_acknowledgement_can_complete_a_copy_already_dispatching_at_removal(
     assert settled["delivery"] == {"state": "received", "error": None}
 
 
+def test_redaction_preserves_late_group_delivery_confirmation(
+    nodes: tuple[Network, Machine, Machine, Machine],
+) -> None:
+    network, home, studio, shed = nodes
+    _create(home, "studio/sam", "shed/sam")
+    home.ok("federation", "sync")
+    original = _send(shed, "synthetic-redaction-canary", group="laptop/ops")
+    shed.ok("federation", "sync")
+    network.lose_next_ack = GROUP_EVENT
+    assert home.call("federation", "sync", "studio").code == 1
+    (local_id,) = home.rows("SELECT message_id FROM message_origins WHERE relay_peer = ?", "shed")[
+        0
+    ]
+    preview = home.ok("admin", "redact", local_id)
+    assert preview["unconfirmed_peer_deliveries"] == 1
+    assert preview["peer_locations"] == ["shed", "studio"]
+    applied = home.call("admin", "redact", local_id, "--apply", "--acknowledge-maintenance")
+    assert applied.code == 1
+    assert applied.json()["applied"] is True
+    assert applied.json()["unconfirmed_peer_deliveries"] == 1
+    assert applied.json()["peer_locations"] == ["shed", "studio"]
+    repeated = home.call("admin", "redact", local_id, "--apply", "--acknowledge-maintenance")
+    assert repeated.json()["peer_locations"] == ["shed", "studio"]
+    home.ok("federation", "sync", "shed")
+    before = shed.as_("sam", "receipts", original)["receipts"]
+    assert next(item["delivery"] for item in before if item["recipient"] == "studio/sam") == {
+        "state": "queued",
+        "error": None,
+    }
+    _send(home, "unrelated-synthetic-message")
+    home.ok("federation", "sync", "studio")
+    received = studio.history("sam")
+    assert [item["body"] for item in received] == [
+        "synthetic-redaction-canary",
+        "unrelated-synthetic-message",
+    ]
+    (retained,) = [item for item in received if item["body"] == "synthetic-redaction-canary"]
+    studio.as_("sam", "read", retained["id"])
+    studio.ok("federation", "sync")
+    home.ok("federation", "sync", "shed")
+    after = shed.as_("sam", "receipts", original)["receipts"]
+    assert next(item["delivery"] for item in after if item["recipient"] == "studio/sam") == {
+        "state": "received",
+        "error": None,
+    }
+    author_redaction = shed.call(
+        "admin", "redact", original, "--apply", "--acknowledge-maintenance"
+    )
+    assert author_redaction.code == 1
+    assert author_redaction.json()["peer_locations"] == ["laptop", "studio"]
+    assert author_redaction.json()["forwarded_peer_deliveries"] == 2
+
+
+def test_redacted_pending_parent_reports_waiting_reply_and_other_work_progresses(
+    nodes: tuple[Network, Machine, Machine, Machine],
+) -> None:
+    _network, home, studio, _shed = nodes
+    _create(home, "studio/sam")
+    home.ok("federation", "sync", "studio")
+    parent = _send(home, "synthetic-parent")
+    child = _send(home, "synthetic-reply", "--reply-to", parent)
+    applied = home.call("admin", "redact", parent, "--apply", "--acknowledge-maintenance")
+    assert applied.code == 1
+    assert applied.json()["applied"] is True
+    assert applied.json()["dependent_payloads_waiting"] == 1
+    _send(home, "unrelated-synthetic-message")
+    home.ok("federation", "sync", "studio")
+    assert [item["body"] for item in studio.history("sam")] == ["unrelated-synthetic-message"]
+    assert home.rows("SELECT count(*) FROM federation_outbox WHERE message_id = ?", child) == [(1,)]
+    assert home.rows("SELECT body FROM messages WHERE id = ?", parent) == [("[redacted]",)]
+
+
+def test_known_inbound_submission_crosses_redaction_without_restoring_body(
+    nodes: tuple[Network, Machine, Machine, Machine],
+) -> None:
+    network, home, _studio, shed = nodes
+    _create(home, "studio/sam", "shed/sam")
+    home.ok("federation", "sync")
+    _send(shed, "synthetic-redaction-canary", group="laptop/ops")
+    shed.ok("federation", "sync")
+    submission = next(
+        frame.request
+        for frame in network.frames
+        if frame.src == "shed" and frame.dst == "laptop" and frame.request.operation == GROUP_SUBMIT
+    )
+    (local_id,) = home.rows("SELECT message_id FROM message_origins WHERE relay_peer = ?", "shed")[
+        0
+    ]
+    applied = home.call("admin", "redact", local_id, "--apply", "--acknowledge-maintenance")
+    assert applied.json()["applied"] is True
+    assert "synthetic-redaction-canary" not in applied.out + applied.err
+    network.apply("shed", "laptop", submission)
+    assert home.rows("SELECT body FROM messages WHERE id = ?", local_id) == [("[redacted]",)]
+    assert home.rows(
+        "SELECT count(*) FROM federation_outbox WHERE operation IN ('deliver_dm', 'group_submit', 'group_event')"
+    ) == [(0,)]
+
+
 def test_read_proves_delivery_after_lost_acknowledgement_and_removal(
     nodes: tuple[Network, Machine, Machine, Machine],
 ) -> None:
@@ -2205,3 +2303,45 @@ def test_a_blind_members_own_reply_leaves_the_thread_it_cannot_see(
     rows = shed.rows("SELECT body, parent_id, thread_id FROM messages ORDER BY seq")
     assert rows == [("guest sees this", None, None), ("my answer", None, None)]
     assert [item["body"] for item in shed.history("guest")] == ["guest sees this", "my answer"]
+
+
+@pytest.mark.parametrize("body", ['["shed", "studio"]', "shed,studio"])
+def test_redaction_does_not_recreate_body_from_peer_list(
+    nodes: tuple[Network, Machine, Machine, Machine], body: str
+) -> None:
+    _, home, _, shed = nodes
+    _create(home, "studio/sam", "shed/sam")
+    home.ok("federation", "sync")
+    _send(shed, body, group="laptop/ops")
+    shed.ok("federation", "sync")
+    (message_id,) = home.rows(
+        "SELECT message_id FROM message_origins WHERE relay_peer = ?", "shed"
+    )[0]
+    preview = home.call("admin", "redact", message_id)
+    assert preview.code == 0
+    assert preview.json()["peer_locations"] == []
+    assert body not in preview.out + preview.err
+    applied = home.call("admin", "redact", message_id, "--apply", "--acknowledge-maintenance")
+    assert applied.json()["peer_locations"] == []
+    assert body not in applied.out + applied.err
+    [(saved,)] = home.rows(
+        "SELECT peer_locations FROM message_redactions WHERE message_id = ?", message_id
+    )
+    assert body not in saved
+
+
+def test_federation_outbound_with_group_writable_data_ancestor(
+    nodes: tuple[Network, Machine, Machine, Machine],
+) -> None:
+    _, home, studio, _ = nodes
+    _create(home, "studio/sam")
+    home.ok("federation", "sync", "studio")
+    ancestor = home.store.parent.parent
+    previous = ancestor.stat().st_mode & 0o777
+    ancestor.chmod(0o775)
+    try:
+        _send(home, "harmless synthetic message")
+        home.ok("federation", "sync", "studio")
+        assert [item["body"] for item in studio.history("sam")] == ["harmless synthetic message"]
+    finally:
+        ancestor.chmod(previous)

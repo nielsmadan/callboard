@@ -105,6 +105,25 @@ def test_prune_preview_does_not_write_a_trace(traced: Callboard) -> None:
     assert events(traced, "command") == []
 
 
+def test_redaction_commands_do_not_write_or_echo_to_trace(
+    traced: Callboard, bellhop: FakeBellhop
+) -> None:
+    seed(("alice", None), ("bob", None))
+    assert traced("--as", "alice", "dm", "bob", "synthetic-canary", "--no-ping").code == 0
+    path = trace_path(os.environ)
+    before = path.read_bytes()
+    calls = (
+        ("admin", "redact", "cb_000000000001", "--json"),
+        ("admin", "redact", "cb_000000000001", "--apply", "--acknowledge-maintenance", "--json"),
+        ("admin", "redact", "cb_000000000001", "--apply", "--acknowledge-maintenance", "--json"),
+        ("admin", "redact", "synthetic-canary", "--apply", "--acknowledge-maintenance", "--json"),
+        ("admin", "redact", "cb_000000000001", "--unexpected", "synthetic-canary", "--json"),
+    )
+    assert [traced(*args).code for args in calls] == [0, 0, 1, 2, 2]
+    assert path.read_bytes() == before
+    assert b"synthetic-canary" not in path.read_bytes()
+
+
 def test_only_non_message_commands_leave_their_arguments_and_error_details(
     traced: Callboard,
 ) -> None:

@@ -1,12 +1,14 @@
+import json
 import sqlite3
 import stat
 from collections.abc import Iterator
-from contextlib import closing
+from contextlib import closing, contextmanager
 from dataclasses import replace
 from pathlib import Path
 
 import pytest
 
+from callboard import store
 from callboard.conversations import aliases_of, canonical_id, conversation, ensure_dm
 from callboard.errors import CallboardError
 from callboard.messages import message, read_message
@@ -36,6 +38,9 @@ from callboard.store import (
     prune_participants,
     read_transaction,
     record_agent_activity,
+    redact_message,
+    redaction_queue,
+    redaction_scan,
     replace_peer_snapshot,
     require_invitation,
     schema_version,
@@ -65,6 +70,7 @@ TABLES = [
     "members",
     "mentions",
     "message_origins",
+    "message_redactions",
     "messages",
     "meta",
     "observer_messages",
@@ -84,6 +90,188 @@ def _tables(conn: sqlite3.Connection) -> list[str]:
         " ORDER BY name"
     )
     return [row[0] for row in rows]
+
+
+def test_redaction_cancels_origin_linked_work_and_preserves_unrelated_work(tmp_path: Path) -> None:
+    with closing(open_store(tmp_path / "callboard.sqlite")) as conn:
+        conn.execute(
+            "INSERT INTO participants (handle, kind, created_at) VALUES ('alice', 'human', ?)",
+            (CLOCK,),
+        )
+        conn.execute(
+            "INSERT INTO conversations (id, kind, created_by, created_at) VALUES ('dm:alice:alice', 'dm', 'alice', ?)",
+            (CLOCK,),
+        )
+        conn.execute(
+            "INSERT INTO messages (id, conversation_id, sender, body, created_at) VALUES ('cb_000000000001', 'dm:alice:alice', 'alice', 'synthetic canary', ?)",
+            (CLOCK,),
+        )
+        conn.execute(
+            "INSERT INTO message_origins (machine, wire_id, message_id, fingerprint) VALUES ('local', 'wire', 'cb_000000000001', 'fingerprint')"
+        )
+        for wire in ("wire", "other"):
+            payload = json.dumps({"post": {"origin": {"machine": "local", "id": wire}}})
+            conn.execute(
+                "INSERT INTO federation_outbox (peer, operation, payload) VALUES ('peer', 'group_event', ?)",
+                (payload,),
+            )
+        assert len(redaction_queue(conn, "cb_000000000001")) == 1
+        assert redact_message(conn, "cb_000000000001", CLOCK) == (
+            "synthetic canary",
+            1,
+        )
+        assert conn.execute("SELECT body FROM messages").fetchone()[0] == "[redacted]"
+        (remaining,) = conn.execute("SELECT payload FROM federation_outbox").fetchall()
+        assert json.loads(remaining[0]) == {"post": {"origin": {"machine": "local", "id": "other"}}}
+        assert redact_message(conn, "cb_000000000001", CLOCK) == (None, 0)
+
+
+def test_redaction_rolls_back_when_a_queued_payload_cannot_be_inspected(tmp_path: Path) -> None:
+    with closing(open_store(tmp_path / "callboard.sqlite")) as conn:
+        conn.execute(
+            "INSERT INTO participants (handle, kind, created_at) VALUES ('alice', 'human', ?)",
+            (CLOCK,),
+        )
+        conn.execute(
+            "INSERT INTO conversations (id, kind, created_by, created_at) "
+            "VALUES ('dm:alice:alice', 'dm', 'alice', ?)",
+            (CLOCK,),
+        )
+        conn.execute(
+            "INSERT INTO messages (id, conversation_id, sender, body, created_at) "
+            "VALUES ('cb_000000000001', 'dm:alice:alice', 'alice', 'synthetic canary', ?)",
+            (CLOCK,),
+        )
+        conn.execute(
+            "INSERT INTO federation_outbox (peer, operation, payload) "
+            "VALUES ('peer', 'group_event', '{}')"
+        )
+        with pytest.raises(CallboardError, match="cannot inspect queued message payload"):
+            redact_message(conn, "cb_000000000001", CLOCK)
+        assert conn.execute("SELECT body FROM messages").fetchone()[0] == "synthetic canary"
+        assert conn.execute("SELECT count(*) FROM message_redactions").fetchone()[0] == 0
+
+
+def test_redaction_refuses_unlinked_payload_without_an_origin(tmp_path: Path) -> None:
+    with closing(open_store(tmp_path / "callboard.sqlite")) as conn:
+        conn.execute(
+            "INSERT INTO participants (handle, kind, created_at) VALUES ('alice', 'human', ?)",
+            (CLOCK,),
+        )
+        conn.execute(
+            "INSERT INTO conversations (id, kind, created_by, created_at) "
+            "VALUES ('dm:alice:alice', 'dm', 'alice', ?)",
+            (CLOCK,),
+        )
+        conn.execute(
+            "INSERT INTO messages (id, conversation_id, sender, body, created_at) "
+            "VALUES ('cb_000000000001', 'dm:alice:alice', 'alice', 'synthetic', ?)",
+            (CLOCK,),
+        )
+        payload = json.dumps({"post": {"origin": {"machine": "local", "id": "wire"}}})
+        conn.execute(
+            "INSERT INTO federation_outbox (peer, operation, payload) VALUES ('peer', 'group_event', ?)",
+            (payload,),
+        )
+        with pytest.raises(CallboardError, match="cannot identify an unlinked queued message"):
+            redact_message(conn, "cb_000000000001", CLOCK)
+        assert conn.execute("SELECT body FROM messages").fetchone()[0] == "synthetic"
+        assert conn.execute("SELECT count(*) FROM message_redactions").fetchone()[0] == 0
+
+
+def test_redaction_rolls_back_body_and_queue_when_audit_insert_fails(tmp_path: Path) -> None:
+    with closing(open_store(tmp_path / "callboard.sqlite")) as conn:
+        conn.execute(
+            "INSERT INTO participants (handle, kind, created_at) VALUES ('alice', 'human', ?)",
+            (CLOCK,),
+        )
+        conn.execute(
+            "INSERT INTO conversations (id, kind, created_by, created_at) "
+            "VALUES ('dm:alice:alice', 'dm', 'alice', ?)",
+            (CLOCK,),
+        )
+        conn.execute(
+            "INSERT INTO messages (id, conversation_id, sender, body, created_at) "
+            "VALUES ('cb_000000000001', 'dm:alice:alice', 'alice', 'synthetic', ?)",
+            (CLOCK,),
+        )
+        conn.execute(
+            "INSERT INTO message_origins (machine, wire_id, message_id, fingerprint) "
+            "VALUES ('local', 'wire', 'cb_000000000001', 'fingerprint')"
+        )
+        payload = json.dumps({"post": {"origin": {"machine": "local", "id": "wire"}}})
+        conn.execute(
+            "INSERT INTO federation_outbox (peer, operation, payload) VALUES ('peer', 'group_event', ?)",
+            (payload,),
+        )
+        conn.execute(
+            "CREATE TRIGGER fail_redaction BEFORE INSERT ON message_redactions "
+            "BEGIN SELECT RAISE(ABORT, 'synthetic failure'); END"
+        )
+        with pytest.raises(sqlite3.IntegrityError):
+            redact_message(conn, "cb_000000000001", CLOCK)
+        assert conn.execute("SELECT body FROM messages").fetchone()[0] == "synthetic"
+        assert conn.execute("SELECT payload FROM federation_outbox").fetchone()[0] == payload
+        assert conn.execute("SELECT count(*) FROM message_redactions").fetchone()[0] == 0
+
+
+def test_redaction_preserves_unlinked_payload_of_another_known_origin(tmp_path: Path) -> None:
+    with closing(open_store(tmp_path / "callboard.sqlite")) as conn:
+        conn.execute(
+            "INSERT INTO participants (handle, kind, created_at) VALUES ('alice', 'human', ?)",
+            (CLOCK,),
+        )
+        conn.execute(
+            "INSERT INTO conversations (id, kind, created_by, created_at) "
+            "VALUES ('dm:alice:alice', 'dm', 'alice', ?)",
+            (CLOCK,),
+        )
+        for message_id in ("cb_000000000001", "cb_000000000002"):
+            conn.execute(
+                "INSERT INTO messages (id, conversation_id, sender, body, created_at) "
+                "VALUES (?, 'dm:alice:alice', 'alice', 'synthetic', ?)",
+                (message_id, CLOCK),
+            )
+        conn.execute(
+            "INSERT INTO message_origins (machine, wire_id, message_id, fingerprint) "
+            "VALUES ('local', 'wire', 'cb_000000000002', 'fingerprint')"
+        )
+        payload = json.dumps({"post": {"origin": {"machine": "local", "id": "wire"}}})
+        conn.execute(
+            "INSERT INTO federation_outbox (peer, operation, payload) VALUES ('peer', 'group_event', ?)",
+            (payload,),
+        )
+        assert redact_message(conn, "cb_000000000001", CLOCK) == ("synthetic", 0)
+        assert conn.execute("SELECT count(*) FROM federation_outbox").fetchone()[0] == 1
+
+
+def test_redaction_preserves_unconfirmed_started_delivery_state(tmp_path: Path) -> None:
+    with closing(open_store(tmp_path / "callboard.sqlite")) as conn:
+        conn.execute(
+            "INSERT INTO participants (handle, kind, created_at) VALUES ('alice', 'human', ?)",
+            (CLOCK,),
+        )
+        conn.execute(
+            "INSERT INTO conversations (id, kind, created_by, created_at) "
+            "VALUES ('dm:alice:alice', 'dm', 'alice', ?)",
+            (CLOCK,),
+        )
+        conn.execute(
+            "INSERT INTO messages (id, conversation_id, sender, body, created_at) "
+            "VALUES ('cb_000000000001', 'dm:alice:alice', 'alice', 'synthetic', ?)",
+            (CLOCK,),
+        )
+        conn.execute(
+            "INSERT INTO receipts (message_id, recipient, ping) "
+            "VALUES ('cb_000000000001', 'alice', 'none')"
+        )
+        conn.execute(
+            "INSERT INTO federation_deliveries (message_id, recipient, peer, state, dispatch) "
+            "VALUES ('cb_000000000001', 'alice', 'peer', 'queued', 'started')"
+        )
+        redact_message(conn, "cb_000000000001", CLOCK)
+        result = conn.execute("SELECT state, error, dispatch FROM federation_deliveries").fetchone()
+        assert tuple(result) == ("queued", None, "started")
 
 
 def test_open_creates_a_private_store_at_the_current_schema(tmp_path: Path) -> None:
@@ -1001,3 +1189,92 @@ def test_attention_is_only_a_known_level(tmp_path: Path) -> None:
         conn.execute("UPDATE members SET attention = 'mute'")
         with pytest.raises(sqlite3.IntegrityError, match="CHECK"):
             conn.execute("UPDATE members SET attention = 'loud'")
+
+
+@pytest.mark.parametrize("encoding", ["UTF-8", "UTF-16le", "UTF-16be"])
+def test_redaction_scan_decodes_sqlite_text_encoding(tmp_path: Path, encoding: str) -> None:
+    path = tmp_path / "synthetic.sqlite"
+    with closing(sqlite3.connect(path, isolation_level=None)) as conn:
+        conn.execute(f"PRAGMA encoding = '{encoding}'")
+        migrate(conn)
+        conn.execute(
+            "INSERT INTO participants (handle, kind, created_at) VALUES ('alice', 'human', ?)",
+            (CLOCK,),
+        )
+        conn.execute(
+            "INSERT INTO conversations (id, kind, created_by, created_at) VALUES ('dm:alice:alice', 'dm', 'alice', ?)",
+            (CLOCK,),
+        )
+        for ident, body in (("target", "synthetic canary"), ("other", "prefix synthetic canary")):
+            conn.execute(
+                "INSERT INTO messages (id, conversation_id, sender, body, created_at) VALUES (?, 'dm:alice:alice', 'alice', ?, ?)",
+                (ident, body, CLOCK),
+            )
+        conn.execute(
+            "INSERT INTO federation_outbox (peer, operation, payload) VALUES ('peer', 'group_event', ?)",
+            (json.dumps({"body": "synthetic canary"}),),
+        )
+        assert redaction_scan(conn, "target", "synthetic canary") == (1, 1, False)
+
+
+def test_redaction_uses_full_synchronous_transaction(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with closing(open_store(tmp_path / "synthetic.sqlite")) as conn:
+        conn.execute(
+            "INSERT INTO participants (handle, kind, created_at) VALUES ('alice', 'human', ?)",
+            (CLOCK,),
+        )
+        conn.execute(
+            "INSERT INTO conversations (id, kind, created_by, created_at) VALUES ('dm:alice:alice', 'dm', 'alice', ?)",
+            (CLOCK,),
+        )
+        conn.execute(
+            "INSERT INTO messages (id, conversation_id, sender, body, created_at) VALUES ('target', 'dm:alice:alice', 'alice', 'synthetic', ?)",
+            (CLOCK,),
+        )
+        before = conn.execute("PRAGMA synchronous").fetchone()[0]
+        observed: list[int] = []
+        original_write = store.write
+
+        @contextmanager
+        def observe_write(connection: sqlite3.Connection) -> Iterator[sqlite3.Connection]:
+            observed.append(connection.execute("PRAGMA synchronous").fetchone()[0])
+            with original_write(connection) as transaction:
+                yield transaction
+
+        monkeypatch.setattr(store, "write", observe_write)
+        redact_message(conn, "target", CLOCK)
+        assert observed == [2]
+        assert conn.execute("PRAGMA synchronous").fetchone()[0] == before
+        assert (
+            conn.execute("SELECT body FROM messages WHERE id = 'target'").fetchone()[0]
+            == "[redacted]"
+        )
+
+
+def test_redaction_scan_prioritizes_conversation_then_recent_messages(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with closing(open_store(tmp_path / "synthetic.sqlite")) as conn:
+        conn.execute(
+            "INSERT INTO participants (handle, kind, created_at) VALUES ('alice', 'human', ?)",
+            (CLOCK,),
+        )
+        for conversation_id in ("same", "other"):
+            conn.execute(
+                "INSERT INTO conversations (id, kind, created_by, created_at) VALUES (?, 'dm', 'alice', ?)",
+                (conversation_id, CLOCK),
+            )
+        for ident, conversation_id, body in (
+            ("target", "same", "synthetic canary"),
+            ("same-copy", "same", "synthetic canary"),
+            ("older-other", "other", "harmless"),
+            ("newer-other", "other", "synthetic canary"),
+        ):
+            conn.execute(
+                "INSERT INTO messages (id, conversation_id, sender, body, created_at) VALUES (?, ?, 'alice', ?, ?)",
+                (ident, conversation_id, body, CLOCK),
+            )
+        monkeypatch.setattr(store, "REDACTION_SCAN_LIMIT", 2)
+        assert redaction_scan(conn, "target", "synthetic canary") == (2, 0, True)

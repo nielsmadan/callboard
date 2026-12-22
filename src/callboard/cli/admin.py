@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import TextIO
 
 from callboard.cli.presentation import emit
+from callboard.cli.redaction import redact
 from callboard.cli.rendering import (
     admin_messages_json,
     admin_messages_lines,
@@ -378,6 +379,7 @@ def watch(args: argparse.Namespace, runtime: Runtime) -> int:
 
 
 ACTIONS: Mapping[str, Callable[[argparse.Namespace, Runtime], int]] = {
+    "redact": redact,
     "audit": audit,
     "conversations": conversations,
     "history": history,

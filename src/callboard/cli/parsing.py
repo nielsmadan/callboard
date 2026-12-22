@@ -499,10 +499,19 @@ def _add_admin(commands: "argparse._SubParsersAction[_Parser]") -> None:
     admin = commands.add_parser(
         "admin",
         parents=[_rejected_as()],
-        description="Read every conversation in the store. Nothing is marked read.",
+        description="Inspect the local store or redact one message. Nothing is marked read.",
     )
     actions = admin.add_subparsers(dest="action", metavar="ACTION", parser_class=_Parser)
     actions.required = True
+    redact = actions.add_parser("redact", parents=[_rejected_as()], help="redact one local message")
+    redact.add_argument("message_id", metavar="MESSAGE_ID")
+    redact.add_argument("--apply", action="store_true", help="apply the redaction")
+    redact.add_argument(
+        "--acknowledge-maintenance",
+        action="store_true",
+        help="attest that maintenance and quiescence are in effect",
+    )
+    redact.add_argument("--json", action="store_true", help="print one JSON object")
     audit = actions.add_parser(
         "audit", parents=[_rejected_as()], help="list recent message screening events"
     )
@@ -646,6 +655,7 @@ PRIVATE_COMMANDS = (
     ("group", "create"),
     ("group", "describe"),
     ("away",),
+    ("admin", "redact"),
 )
 
 

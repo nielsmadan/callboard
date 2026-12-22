@@ -14,7 +14,8 @@ User guides:
 - [JSON output](user/json.md): the `--json` contract, exit codes and error codes.
 - [Admin](user/admin.md): `admin conversations`, `admin history` and `admin watch`, which
   observe conversations on this machine and mark nothing read, `archive` and `restore`, which
-  move a finished conversation out of the default listings and back, and `group remove --force`,
+  move a finished conversation out of the default listings and back, `admin redact`, which
+  redacts one local message, and `group remove --force`,
   which deletes a local group with its messages.
 
 App:

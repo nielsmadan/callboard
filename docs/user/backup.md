@@ -65,9 +65,10 @@ and retain any data-directory trace logs separately if needed.
 
 ## Restore for rollback
 
-The new store schema cannot be read by Callboard 0.3.0 or 0.4.0. Restoring the pre-upgrade copy
-loses database and attachment changes made after that copy. Stop every Callboard client and
-federation receiver using the store before restoring. If peer exchanges have resumed since the
+The new store schema cannot be read by Callboard 0.3.0, 0.4.0 or 0.5.0. Restoring the pre-upgrade copy
+loses database and attachment changes made after that copy. A backup from before redaction can
+restore the original message body. Redaction creates no automatic unredacted rollback copy. Stop
+every Callboard client and federation receiver using the store before restoring. If peer exchanges have resumed since the
 backup, do not restore one side alone: coordinate peer reconciliation because group positions and
 membership revisions may have diverged. Set `cb_data` as above and `cb_backup` to
 the printed backup directory. Verify the backup and preserve the entire current data directory,

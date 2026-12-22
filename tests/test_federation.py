@@ -18,7 +18,7 @@ from callboard.config import Peer, load_config
 from callboard.federation import receive_direct
 from callboard.federation_wire import DELIVER_DM, READ_ACK, accepted, decode_direct
 from callboard.group_wire import GROUP_LOOKUP
-from callboard.models import SCREENING_WARNING, Notification, RosterEntry
+from callboard.models import SCREENING_WARNING, Notification, RosterEntry, Runtime
 from callboard.paths import attachments_dir, config_path, store_path
 from callboard.ping import ring_one, ring_remote_messages
 from callboard.store import (
@@ -811,6 +811,49 @@ def test_receiver_only_screens_eligible_messages_and_retries_checker_errors(
     _accepted(store, config, _direct())
     assert [call["body"] for call in receiver_scorer.calls()] == [_direct()["body"]] * 2
     assert rows("SELECT action FROM screening_audit ORDER BY seq") == [("error",), ("flag",)]
+
+
+def test_known_inbound_direct_replay_crosses_redaction(
+    cb: Callboard,
+) -> None:
+    config_path_ = _receiver_config()
+    config = load_config(config_path_)
+    store = store_path(os.environ).resolve()
+    seed(("sam", None))
+    payload = _direct()
+    payload["body"] = "synthetic-redaction-canary"
+    _accepted(store, config_path_, payload)
+    [(message_id,)] = rows("SELECT id FROM messages")
+    applied = cb("admin", "redact", message_id, "--apply", "--acknowledge-maintenance", "--json")
+    assert applied.json()["applied"] is True
+    assert applied.json()["peer_locations"] == ["laptop"]
+    assert "synthetic-redaction-canary" not in applied.out + applied.err
+    runtime = Runtime(os.environ, lambda: CLOCK, lambda: "deadbeef0001", lambda: "")
+    frame = encode_request("laptop", DELIVER_DM, payload)
+    assert decode_response(
+        cli._reply(frame, "laptop", config, store, runtime), "studio"
+    ) == accepted(Request(DELIVER_DM, payload))
+    assert rows("SELECT body FROM messages") == [("[redacted]",)]
+    assert rows("SELECT count(*) FROM federation_outbox") == [(0,)]
+
+
+def test_redaction_does_not_echo_body_when_it_equals_a_peer_name(cb: Callboard) -> None:
+    config = _receiver_config()
+    store = store_path(os.environ).resolve()
+    seed(("sam", None))
+    payload = _direct()
+    payload["body"] = "laptop"
+    _accepted(store, config, payload)
+    [(message_id,)] = rows("SELECT id FROM messages")
+    result = cb("admin", "redact", message_id, "--apply", "--acknowledge-maintenance", "--json")
+    assert result.code == 1
+    assert result.json()["applied"] is True
+    assert result.json()["peer_locations"] == []
+    assert result.json()["peer_locations_unknown"] >= 1
+    assert "laptop" not in result.out + result.err
+    repeated = cb("admin", "redact", message_id, "--apply", "--acknowledge-maintenance")
+    assert "peer locations none recorded (incomplete)" in repeated.err
+    assert "laptop" not in repeated.out + repeated.err
 
 
 def test_concurrent_replay_is_one_message_and_conflicting_reuse_is_rejected(cb: Callboard) -> None:
