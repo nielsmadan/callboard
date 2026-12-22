@@ -8,7 +8,7 @@ from collections.abc import Callable, Iterable, Iterator, Sequence
 from contextlib import contextmanager, nullcontext, suppress
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Protocol
+from typing import Protocol, cast
 
 from callboard.errors import CallboardError
 from callboard.models import (
@@ -28,6 +28,13 @@ from callboard.refs import NAME
 BUSY_TIMEOUT_SECONDS = 30.0
 FEDERATION_BUSY_SECONDS = 2.0
 WAL_RETRY_SECONDS = 0.02
+REDACTION_SCHEMA_VERSION = 21
+REDACTION_DELIVERY_SCHEMA_VERSION = 8
+FEDERATION_DISPATCH_SCHEMA_VERSION = 11
+REDACTION_QUEUE_SCHEMA_VERSION = 10
+REDACTION_SCAN_LIMIT = 10_000
+REDACTION_SCAN_BYTES = 16 * 1024 * 1024
+REDACTION_PEER_LIMIT = 32
 
 SCHEMA_V1: tuple[str, ...] = (
     "CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)",
@@ -695,6 +702,18 @@ SCHEMA_V20: tuple[str, ...] = (
     END""",
 )
 
+SCHEMA_V21: tuple[str, ...] = (
+    """CREATE TABLE message_redactions (
+  message_id TEXT PRIMARY KEY REFERENCES messages (id) ON DELETE CASCADE,
+  redacted_at TEXT NOT NULL,
+  queued_canceled INTEGER NOT NULL CHECK (queued_canceled >= 0),
+  peer_locations TEXT NOT NULL,
+  peer_locations_truncated INTEGER NOT NULL CHECK (peer_locations_truncated IN (0, 1)),
+  peer_locations_unknown INTEGER NOT NULL CHECK (peer_locations_unknown >= 0),
+  unconfirmed_notifications INTEGER NOT NULL CHECK (unconfirmed_notifications >= 0)
+)""",
+)
+
 
 MIGRATIONS: tuple[tuple[str, ...], ...] = (
     SCHEMA_V1,
@@ -717,6 +736,7 @@ MIGRATIONS: tuple[tuple[str, ...], ...] = (
     SCHEMA_V18,
     SCHEMA_V19,
     SCHEMA_V20,
+    SCHEMA_V21,
 )
 
 
@@ -951,11 +971,7 @@ def open_receiver_store(path: Path, *, check_same_thread: bool = True) -> sqlite
     try:
         with checked_directory(path.parent, create=True) as directory:
             _require_private_store(directory)
-            for suffix in ("-wal", "-shm", "-journal"):
-                with suppress(FileNotFoundError):
-                    os.close(
-                        open_checked_file(directory, path.name + suffix, os.O_RDONLY, private=True)
-                    )
+            validate_store_sidecars(directory, path.name)
             flags = os.O_CREAT | os.O_RDWR
             os.close(open_checked_file(directory, path.name, flags, private=True))
             # SQLite opens named files in a directory shared with other processes of this user.
@@ -971,6 +987,375 @@ def _require_private_store(directory: int) -> None:
     info = os.fstat(directory)
     if info.st_uid != os.geteuid() or info.st_mode & 0o077:
         raise PermissionError("the store directory must be private")
+
+
+def validate_store_sidecars(directory: int, name: str) -> None:
+    for suffix in ("-wal", "-shm", "-journal"):
+        with suppress(FileNotFoundError):
+            os.close(open_checked_file(directory, name + suffix, os.O_RDONLY, private=True))
+
+
+def redaction_queue(conn: sqlite3.Connection, message_id: str) -> list[int]:
+    origin = conn.execute(
+        "SELECT machine, wire_id FROM message_origins WHERE message_id = ?", (message_id,)
+    ).fetchone()
+    selected = []
+    rows = conn.execute(
+        "SELECT seq, operation, payload, message_id, submission FROM federation_outbox "
+        "WHERE operation IN ('deliver_dm', 'group_submit', 'group_event')"
+    )
+    for row in rows:
+        try:
+            payload = json.loads(row["payload"])
+            post = payload if row["operation"] == "deliver_dm" else payload["post"]
+            wire = post["origin"]
+            machine, wire_id = wire["machine"], wire["id"]
+            if not isinstance(machine, str) or not isinstance(wire_id, str):
+                raise TypeError
+        except (ValueError, TypeError, KeyError) as error:
+            raise CallboardError(
+                "cannot inspect queued message payload", code="store_unavailable"
+            ) from error
+        if origin is None and row["message_id"] is None and row["submission"] is None:
+            mapped = conn.execute(
+                "SELECT message_id FROM message_origins WHERE machine = ? AND wire_id = ?",
+                (machine, wire_id),
+            ).fetchone()
+            if mapped is None:
+                raise CallboardError(
+                    "cannot identify an unlinked queued message", code="store_unavailable"
+                )
+        if (
+            row["message_id"] == message_id
+            or row["submission"] == message_id
+            or (origin is not None and (machine, wire_id) == (origin["machine"], origin["wire_id"]))
+        ):
+            selected.append(row["seq"])
+    return selected
+
+
+def contains_text(value: object, needle: str) -> bool:
+    pending = [value]
+    while pending:
+        item = pending.pop()
+        if isinstance(item, str) and needle in item:
+            return True
+        if isinstance(item, list):
+            pending.extend(item)
+        elif isinstance(item, dict):
+            pending.extend(item.keys())
+            pending.extend(item.values())
+    return False
+
+
+def _redaction_peers(
+    conn: sqlite3.Connection, message_id: str, version: int, selected: Sequence[int], body: str
+) -> tuple[list[str], bool, int]:
+    candidates: list[object] = []
+    truncated = False
+    limit = REDACTION_PEER_LIMIT + 1
+    if version >= REDACTION_DELIVERY_SCHEMA_VERSION:
+        queries = [
+            (
+                "SELECT DISTINCT peer FROM federation_deliveries WHERE message_id = ? LIMIT ?",
+                (message_id, limit),
+            ),
+            (
+                "SELECT relay_peer FROM message_origins WHERE message_id = ? AND relay_peer IS NOT NULL LIMIT ?",
+                (message_id, limit),
+            ),
+            (
+                (
+                    "SELECT o.machine FROM message_origins AS o "
+                    "LEFT JOIN meta AS local ON local.key = 'federation_machine' "
+                    "WHERE o.message_id = ? AND (local.value IS NULL OR o.machine != local.value) LIMIT ?"
+                ),
+                (message_id, limit),
+            ),
+        ]
+        if version >= REDACTION_QUEUE_SCHEMA_VERSION:
+            queries.extend(
+                [
+                    (
+                        "SELECT DISTINCT g.home FROM group_posts AS p JOIN group_instances AS g ON g.id = p.instance_id WHERE p.message_id = ? AND p.submission IS NOT NULL LIMIT ?",
+                        (message_id, limit),
+                    ),
+                    (
+                        "SELECT DISTINCT substr(reader, 1, instr(reader, '/') - 1) FROM group_reports WHERE message_id = ? AND instr(reader, '/') > 0 LIMIT ?",
+                        (message_id, limit),
+                    ),
+                    (
+                        "SELECT DISTINCT peer FROM federation_outbox WHERE seq IN (SELECT value FROM json_each(?)) LIMIT ?",
+                        (json.dumps(list(selected)), limit),
+                    ),
+                ]
+            )
+        for query, params in queries:
+            found = conn.execute(query, params).fetchall()
+            truncated = truncated or len(found) > REDACTION_PEER_LIMIT
+            candidates.extend(row[0] for row in found[:REDACTION_PEER_LIMIT])
+    valid: set[str] = set()
+    unknown = 0
+    for candidate in set(candidates):
+        if (
+            isinstance(candidate, str)
+            and NAME.fullmatch(candidate)
+            and body
+            and body not in candidate
+        ):
+            valid.add(candidate)
+        else:
+            unknown += 1
+    truncated = truncated or len(valid) > REDACTION_PEER_LIMIT
+    peers = sorted(valid)[:REDACTION_PEER_LIMIT]
+    if body and (body in json.dumps(peers) or body in ",".join(peers)):
+        unknown += len(peers)
+        peers = []
+    return peers, truncated, unknown
+
+
+def redaction_inventory(
+    conn: sqlite3.Connection,
+    message_id: str,
+    *,
+    selected_ids: Sequence[int] | None = None,
+    body: str | None = None,
+) -> dict[str, object]:
+    if body is None:
+        message_row = conn.execute(
+            "SELECT body FROM messages WHERE id = ?", (message_id,)
+        ).fetchone()
+        if message_row is None:
+            raise CallboardError("message not found", code="message_not_found")
+        body = message_row["body"]
+    version = schema_version(conn)
+    selected = (
+        (list(selected_ids) if selected_ids is not None else redaction_queue(conn, message_id))
+        if version >= REDACTION_QUEUE_SCHEMA_VERSION
+        else None
+    )
+    queued = len(selected) if selected is not None else None
+    attachments = conn.execute(
+        "SELECT count(*) FROM attachments WHERE message_id = ?", (message_id,)
+    ).fetchone()[0]
+    notifications = conn.execute(
+        "SELECT count(*) FROM receipts WHERE message_id = ? AND bellhop_id IS NOT NULL",
+        (message_id,),
+    ).fetchone()[0]
+    in_flight = conn.execute(
+        "SELECT count(*) FROM receipts WHERE message_id = ? AND ping_state = 'sending'",
+        (message_id,),
+    ).fetchone()[0]
+    pending = conn.execute(
+        "SELECT count(*) FROM receipts WHERE message_id = ? AND ping != 'none' "
+        "AND ping_state = 'pending' AND bellhop_id IS NULL",
+        (message_id,),
+    ).fetchone()[0]
+    unconfirmed_notifications = conn.execute(
+        "SELECT count(*) FROM receipts WHERE message_id = ? AND ping != 'none' AND bellhop_id IS NULL",
+        (message_id,),
+    ).fetchone()[0]
+    delivered = (
+        conn.execute(
+            "SELECT count(*) FROM federation_deliveries WHERE message_id = ? AND state = 'received'",
+            (message_id,),
+        ).fetchone()[0]
+        if version >= REDACTION_DELIVERY_SCHEMA_VERSION
+        else None
+    )
+    failed = (
+        conn.execute(
+            "SELECT count(*) FROM federation_deliveries WHERE message_id = ? AND state = 'failed'",
+            (message_id,),
+        ).fetchone()[0]
+        if version >= REDACTION_DELIVERY_SCHEMA_VERSION
+        else None
+    )
+    unconfirmed = (
+        conn.execute(
+            "SELECT count(*) FROM federation_deliveries WHERE message_id = ? "
+            "AND dispatch IN ('started', 'canceled')",
+            (message_id,),
+        ).fetchone()[0]
+        if version >= FEDERATION_DISPATCH_SCHEMA_VERSION
+        else None
+    )
+    submissions = (
+        conn.execute(
+            "SELECT count(*) FROM group_posts WHERE message_id = ? AND submission = 'received'",
+            (message_id,),
+        ).fetchone()[0]
+        if version >= REDACTION_QUEUE_SCHEMA_VERSION
+        else None
+    )
+    failed_submissions = (
+        conn.execute(
+            "SELECT count(*) FROM group_posts WHERE message_id = ? AND submission = 'failed'",
+            (message_id,),
+        ).fetchone()[0]
+        if version >= REDACTION_QUEUE_SCHEMA_VERSION
+        else None
+    )
+    reports = (
+        conn.execute(
+            "SELECT count(*) FROM group_reports WHERE message_id = ? AND state = 'received'",
+            (message_id,),
+        ).fetchone()[0]
+        if version >= REDACTION_QUEUE_SCHEMA_VERSION
+        else None
+    )
+    failed_reports = (
+        conn.execute(
+            "SELECT count(*) FROM group_reports WHERE message_id = ? AND state = 'failed'",
+            (message_id,),
+        ).fetchone()[0]
+        if version >= REDACTION_QUEUE_SCHEMA_VERSION
+        else None
+    )
+    waiting = (
+        conn.execute(
+            """SELECT count(*) FROM federation_outbox AS q
+               JOIN messages AS child ON child.id = coalesce(q.message_id, q.submission)
+               LEFT JOIN federation_deliveries AS parent
+                 ON parent.message_id = child.parent_id AND parent.recipient = q.recipient
+               LEFT JOIN group_posts AS pending
+                 ON q.submission IS NOT NULL AND pending.message_id = child.parent_id
+               WHERE child.parent_id = ? AND coalesce(parent.state, pending.submission) = 'queued'""",
+            (message_id,),
+        ).fetchone()[0]
+        if version >= REDACTION_QUEUE_SCHEMA_VERSION
+        else None
+    )
+    audit = (
+        conn.execute(
+            "SELECT queued_canceled, peer_locations, peer_locations_truncated, "
+            "peer_locations_unknown, unconfirmed_notifications FROM message_redactions WHERE message_id = ?",
+            (message_id,),
+        ).fetchone()
+        if version >= REDACTION_SCHEMA_VERSION
+        else None
+    )
+    redacted = audit is not None
+    if audit is None:
+        peers, peers_truncated, unknown_peers = _redaction_peers(
+            conn, message_id, version, selected or (), body
+        )
+    else:
+        peers = json.loads(audit["peer_locations"])
+        peers_truncated = bool(audit["peer_locations_truncated"])
+        unknown_peers = int(audit["peer_locations_unknown"])
+    return {
+        "message_count": 1,
+        "queued_payloads": queued,
+        "attachments": attachments,
+        "recorded_notifications": notifications,
+        "notifications_in_flight": in_flight,
+        "pending_notifications": pending,
+        "unconfirmed_notifications": unconfirmed_notifications,
+        "previously_unconfirmed_notifications": audit["unconfirmed_notifications"]
+        if audit is not None
+        else None,
+        "recorded_peer_deliveries": delivered,
+        "failed_peer_deliveries": failed,
+        "unconfirmed_peer_deliveries": unconfirmed,
+        "accepted_peer_submissions": submissions,
+        "failed_peer_submissions": failed_submissions,
+        "forwarded_peer_deliveries": reports,
+        "failed_peer_reports": failed_reports,
+        "dependent_payloads_waiting": waiting,
+        "peer_locations": peers if version >= REDACTION_DELIVERY_SCHEMA_VERSION else None,
+        "peer_locations_as_of": "redaction" if audit is not None else "preview",
+        "peer_locations_truncated": peers_truncated
+        if version >= REDACTION_DELIVERY_SCHEMA_VERSION
+        else None,
+        "peer_locations_unknown": unknown_peers
+        if version >= REDACTION_DELIVERY_SCHEMA_VERSION
+        else None,
+        "previously_canceled_payloads": audit[0] if audit is not None else None,
+        "already_redacted": redacted,
+        "tombstone": redacted and body == "[redacted]",
+    }
+
+
+def redaction_scan(conn: sqlite3.Connection, message_id: str, needle: str) -> tuple[int, int, bool]:
+    messages = payloads = 0
+    limited = False
+    remaining = REDACTION_SCAN_BYTES
+    for table, column, query, params in (
+        (
+            "messages",
+            "body",
+            "SELECT seq FROM messages WHERE id != ? LIMIT ?",
+            (message_id, REDACTION_SCAN_LIMIT + 1),
+        ),
+        (
+            "federation_outbox",
+            "payload",
+            "SELECT seq FROM federation_outbox LIMIT ?",
+            (REDACTION_SCAN_LIMIT + 1,),
+        ),
+    ):
+        for index, row in enumerate(conn.execute(query, params)):
+            with conn.blobopen(table, column, row[0], readonly=True) as blob:
+                size = len(blob)
+                if index == REDACTION_SCAN_LIMIT or size > remaining:
+                    limited = True
+                    break
+                remaining -= size
+                try:
+                    value = blob.read().decode("utf-8")
+                    if table == "messages":
+                        messages += int(needle in value)
+                    else:
+                        payloads += int(contains_text(json.loads(value), needle))
+                except (UnicodeDecodeError, ValueError) as error:
+                    raise CallboardError(
+                        "cannot verify stored content", code="store_unavailable"
+                    ) from error
+    return messages, payloads, limited
+
+
+def redact_message(
+    conn: sqlite3.Connection,
+    message_id: str,
+    now: str,
+) -> tuple[str | None, int]:
+    with durable_write(conn):
+        version = schema_version(conn)
+        if version > len(MIGRATIONS):
+            raise too_new(version, len(MIGRATIONS))
+        if version == REDACTION_SCHEMA_VERSION - 1:
+            _apply_statements(conn, REDACTION_SCHEMA_VERSION, SCHEMA_V21)
+        elif version < REDACTION_SCHEMA_VERSION:
+            raise CallboardError(
+                "store requires an upgrade before redaction", code="store_unavailable"
+            )
+        row = conn.execute("SELECT body FROM messages WHERE id = ?", (message_id,)).fetchone()
+        if row is None:
+            raise CallboardError("message not found", code="message_not_found")
+        if conn.execute(
+            "SELECT 1 FROM message_redactions WHERE message_id = ?", (message_id,)
+        ).fetchone():
+            return None, 0
+        selected = redaction_queue(conn, message_id)
+        inventory = redaction_inventory(conn, message_id, selected_ids=selected, body=row["body"])
+        conn.execute("UPDATE messages SET body = '[redacted]' WHERE id = ?", (message_id,))
+        conn.executemany(
+            "DELETE FROM federation_outbox WHERE seq = ?", ((seq,) for seq in selected)
+        )
+        conn.execute(
+            "INSERT INTO message_redactions VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (
+                message_id,
+                now,
+                len(selected),
+                json.dumps(inventory["peer_locations"]),
+                int(bool(inventory["peer_locations_truncated"])),
+                cast(int, inventory["peer_locations_unknown"]),
+                cast(int, inventory["unconfirmed_notifications"]),
+            ),
+        )
+        return str(row["body"]), len(selected)
 
 
 @contextmanager

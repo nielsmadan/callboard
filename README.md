@@ -86,6 +86,7 @@ callboard doctor --reclaim-handle HANDLE [--json] # inspect designation and enro
 callboard log [TEXT...] [-n N] [--errors] [--json] # what callboard did lately, from its trace file
 callboard security setup --mode MODE --model MODEL --helper PATH --consent  # decisions or llm
 callboard admin audit [--limit N] [--json]        # flags, rejections and checker errors
+callboard admin redact MESSAGE_ID [--apply --acknowledge-maintenance] [--json] # preview or redact one local message
 callboard federation sync [PEER] [--json]        # retry notices, refresh directories and drain outgoing work
 callboard admin conversations [--include-archived] [--json]   # every active local conversation
 callboard --version
@@ -121,6 +122,9 @@ local conversations and mark nothing read; `admin conversations` lists archived 
 as a fresh snapshot. An operator can archive a finished
 conversation (`callboard archive group:ops --as <human>`), which moves it out of the default
 listings and searches but keeps its history, and restore it later. See [Admin](docs/user/admin.md).
+The local operator can preview a single-message redaction or apply it during maintenance with
+`callboard admin redact MESSAGE_ID`;
+the admin guide describes its verification limits.
 
 ## Message screening
 

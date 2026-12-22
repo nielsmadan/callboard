@@ -79,6 +79,7 @@ UNTRACED = frozenset(
         ("federation", "worker"),
         ("log",),
         ("contacts",),
+        ("admin", "redact"),
     }
 )
 
@@ -107,6 +108,20 @@ def _run(argv: Sequence[str], runtime: Runtime) -> tuple[tuple[str, ...], int | 
     except sqlite3.Error as error:
         return command, CallboardError(f"store error: {error}", code="store_unavailable")
     except CallboardError as error:
+        if private_operation(argv) == ("admin", "redact") and error.code == "usage":
+            extra = dict(error.extra)
+            if "--apply" in argv:
+                extra.setdefault("mode", "apply")
+                extra.setdefault("applied", False)
+                extra.setdefault("outcome", "not_applied")
+                extra.setdefault("changed_this_run", False)
+                extra.setdefault("verification", "not_started")
+            message = (
+                "apply requires maintenance acknowledgement"
+                if str(error) == "apply requires maintenance acknowledgement"
+                else "invalid redaction arguments"
+            )
+            return ("admin", "redact"), CallboardError(message, code="usage", extra=extra)
         return command or private_operation(argv) or (), error
 
 

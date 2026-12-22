@@ -1,13 +1,54 @@
 # Admin conversations and history
 
-The `admin` commands read conversations on the local store for the Callboard app and other observers.
+The `admin` commands provide local store access for the Callboard app, observers and operators.
 Shared group history includes messages admitted to local participants. An earlier admission stays
 visible after a local member leaves. Remote authors appear as qualified handles such as `studio/alex`.
 `admin conversations` lists archived conversations only with `--include-archived`.
-The commands mark nothing read and are left out of callboard's own help. Like every command, each
-run appends a line to `trace.jsonl`.
+The commands mark nothing read and are left out of callboard's own help. Admin reads append a line
+to `trace.jsonl`; redaction does not.
 
 The admin commands act as nobody, so they refuse `--as` (exit 2).
+
+## Redacting one message
+
+`callboard admin redact MESSAGE_ID` previews a single message. During a maintenance window, add
+`--apply --acknowledge-maintenance` to replace its body with `[redacted]`. The acknowledgement
+is the operator's attestation; Callboard does not establish or verify quiescence. The ID, sender, thread links, receipts and attachments remain. The command
+cancels queued body-bearing federation work for that message and records a content-free audit.
+It prints counts and verification states, never the original text. `--json` returns one object.
+
+Access relies on the local OS account and a private store; Callboard handles are not operator
+authentication. Only trusted operators should invoke it. Preview makes no logical or administrative
+changes; SQLite may create or update WAL coordination files while reading.
+
+Before applying, the operator must establish and maintain a maintenance window:
+
+1. Prevent launches and ad hoc access, and stop supervisors and jobs from restarting clients.
+2. Stop all clients of this store, including CLI reads and watch, notification processes,
+   federation workers and peer receivers, and relays, bridges, screening and export workers that
+   could retain a snapshot.
+3. Check known supervisors and jobs, and check open holders of the database and its WAL, SHM and
+   journal files using a local PID-only tool such as `lsof -t`. No open file descriptor alone
+   proves that a process holds no snapshot or that a new process cannot launch.
+4. Apply with both flags, inspect the bounded verification result while exclusion remains in force,
+   and verify before reopening. Restart fresh processes using the tested redaction-aware Callboard
+   revision and a compatible schema.
+
+Applying to a version 20 store upgrades it to version 21 in the redaction transaction; other
+write-opening commands also migrate the store. Older Callboard versions cannot read the upgraded
+store. No upgrade of unrelated tools or peers is implied.
+
+Canceled federation payloads leave existing delivery status unchanged; it may stay pending
+indefinitely or be settled by a late read. Queued replies waiting on that status may also remain
+pending; the result counts those dependent payloads. If an unlinked queued message cannot be
+associated with the target by origin, redaction refuses before changing the message.
+
+Apply verifies the committed tombstone and queue by identity, and scans bounded logical store and
+Callboard trace locations for the full original body while it remains in memory. Exit 1 after
+`applied: true` means the change committed but verification is partial. A repeat verifies the
+tombstone and queue, but cannot repeat the original-body scan. Attachments are not removed.
+Notifications, remote peers, cached output, backups, SQLite WAL and free pages are outside this
+verification; logical redaction is not physical erasure or recall of delivered content.
 
 ## Reviewing screening events
 

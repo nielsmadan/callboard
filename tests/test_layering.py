@@ -156,6 +156,7 @@ SIBLING_IMPORTS_ALLOWED: Mapping[str, Mapping[str, frozenset[str]]] = {
     "cli": {
         "parsing": frozenset(),
         "presentation": frozenset(),
+        "redaction": frozenset({"presentation"}),
         "rendering": frozenset(),
         "context": frozenset(),
         "commands": frozenset({"context", "presentation", "rendering"}),
@@ -164,7 +165,7 @@ SIBLING_IMPORTS_ALLOWED: Mapping[str, Mapping[str, frozenset[str]]] = {
         "federation": frozenset({"context", "federation_setup", "presentation"}),
         "federation_setup": frozenset(),
         "log": frozenset({"presentation"}),
-        "admin": frozenset({"presentation", "rendering"}),
+        "admin": frozenset({"presentation", "redaction", "rendering"}),
         "chat": frozenset({"context", "presentation", "rendering"}),
         "reading": frozenset({"context", "invitations", "presentation", "rendering"}),
         "security": frozenset({"parsing", "presentation"}),
