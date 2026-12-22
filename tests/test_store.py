@@ -2,12 +2,13 @@ import json
 import sqlite3
 import stat
 from collections.abc import Iterator
-from contextlib import closing
+from contextlib import closing, contextmanager
 from dataclasses import replace
 from pathlib import Path
 
 import pytest
 
+from callboard import store
 from callboard.conversations import aliases_of, canonical_id, conversation, ensure_dm
 from callboard.errors import CallboardError
 from callboard.messages import message, read_message
@@ -1214,3 +1215,66 @@ def test_redaction_scan_decodes_sqlite_text_encoding(tmp_path: Path, encoding: s
             (json.dumps({"body": "synthetic canary"}),),
         )
         assert redaction_scan(conn, "target", "synthetic canary") == (1, 1, False)
+
+
+def test_redaction_uses_full_synchronous_transaction(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with closing(open_store(tmp_path / "synthetic.sqlite")) as conn:
+        conn.execute(
+            "INSERT INTO participants (handle, kind, created_at) VALUES ('alice', 'human', ?)",
+            (CLOCK,),
+        )
+        conn.execute(
+            "INSERT INTO conversations (id, kind, created_by, created_at) VALUES ('dm:alice:alice', 'dm', 'alice', ?)",
+            (CLOCK,),
+        )
+        conn.execute(
+            "INSERT INTO messages (id, conversation_id, sender, body, created_at) VALUES ('target', 'dm:alice:alice', 'alice', 'synthetic', ?)",
+            (CLOCK,),
+        )
+        before = conn.execute("PRAGMA synchronous").fetchone()[0]
+        observed: list[int] = []
+        original_write = store.write
+
+        @contextmanager
+        def observe_write(connection: sqlite3.Connection) -> Iterator[sqlite3.Connection]:
+            observed.append(connection.execute("PRAGMA synchronous").fetchone()[0])
+            with original_write(connection) as transaction:
+                yield transaction
+
+        monkeypatch.setattr(store, "write", observe_write)
+        redact_message(conn, "target", CLOCK)
+        assert observed == [2]
+        assert conn.execute("PRAGMA synchronous").fetchone()[0] == before
+        assert (
+            conn.execute("SELECT body FROM messages WHERE id = 'target'").fetchone()[0]
+            == "[redacted]"
+        )
+
+
+def test_redaction_scan_prioritizes_conversation_then_recent_messages(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with closing(open_store(tmp_path / "synthetic.sqlite")) as conn:
+        conn.execute(
+            "INSERT INTO participants (handle, kind, created_at) VALUES ('alice', 'human', ?)",
+            (CLOCK,),
+        )
+        for conversation_id in ("same", "other"):
+            conn.execute(
+                "INSERT INTO conversations (id, kind, created_by, created_at) VALUES (?, 'dm', 'alice', ?)",
+                (conversation_id, CLOCK),
+            )
+        for ident, conversation_id, body in (
+            ("target", "same", "synthetic canary"),
+            ("same-copy", "same", "synthetic canary"),
+            ("older-other", "other", "harmless"),
+            ("newer-other", "other", "synthetic canary"),
+        ):
+            conn.execute(
+                "INSERT INTO messages (id, conversation_id, sender, body, created_at) VALUES (?, ?, 'alice', ?, ?)",
+                (ident, conversation_id, body, CLOCK),
+            )
+        monkeypatch.setattr(store, "REDACTION_SCAN_LIMIT", 2)
+        assert redaction_scan(conn, "target", "synthetic canary") == (2, 0, True)

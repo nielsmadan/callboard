@@ -11,6 +11,7 @@ import pytest
 from callboard import store
 from callboard.bellhop_client import BellhopTimeout
 from callboard.cli import redaction
+from callboard.errors import CallboardError
 from callboard.paths import store_path
 from callboard.store import MIGRATIONS, migrate, open_store
 from helpers import Callboard, FakeBellhop, rows, seed
@@ -94,6 +95,7 @@ def test_nonprivate_store_is_refused_without_changing_permissions_or_files(
         assert result.json()["error"]["message"] == "cannot access private store"
         if args:
             assert result.json()["applied"] is False
+            assert result.json()["maintenance"] == "operator_attested"
         assert "synthetic-canary" not in result.out + result.err
         assert path.parent.stat().st_mode & 0o777 == 0o755
         assert path.read_bytes() == before
@@ -337,10 +339,16 @@ def test_redaction_preserves_receipts_threads_and_shared_attachment(
         ).code
         == 0
     )
+    with closing(open_store(store_path(os.environ))) as conn:
+        conn.execute(
+            "UPDATE conversations SET subject = ?, description = ?",
+            ("synthetic subject", "synthetic description"),
+        )
+    metadata_before = rows("SELECT id, subject, description FROM conversations ORDER BY id")
     receipts_before = rows(
         "SELECT message_id, recipient, ping_state, read_at FROM receipts ORDER BY message_id, recipient"
     )
-    files_before = rows("SELECT message_id, sha256 FROM attachments ORDER BY message_id")
+    files_before = rows("SELECT message_id, sha256, filename FROM attachments ORDER BY message_id")
     result = cb(
         "admin", "redact", "cb_000000000001", "--apply", "--acknowledge-maintenance", "--json"
     )
@@ -352,7 +360,11 @@ def test_redaction_preserves_receipts_threads_and_shared_attachment(
         )
         == receipts_before
     )
-    assert rows("SELECT message_id, sha256 FROM attachments ORDER BY message_id") == files_before
+    assert (
+        rows("SELECT message_id, sha256, filename FROM attachments ORDER BY message_id")
+        == files_before
+    )
+    assert rows("SELECT id, subject, description FROM conversations ORDER BY id") == metadata_before
     assert rows("SELECT body, parent_id FROM messages ORDER BY seq") == [
         ("[redacted]", None),
         ("unrelated reply", "cb_000000000001"),
@@ -656,4 +668,33 @@ def test_busy_database_reports_unknown_outcome_with_attestation(
     assert result.json()["applied"] is None
     assert result.json()["maintenance"] == "operator_attested"
     assert rows("SELECT body FROM messages") == [("synthetic-canary",)]
+    assert "synthetic-canary" not in result.out + result.err
+
+
+def test_interruption_with_failed_audit_recheck_reports_unknown(
+    cb: Callboard, bellhop: FakeBellhop, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seed(("alice", None), ("bob", None))
+    assert cb("--as", "alice", "dm", "bob", "synthetic-canary", "--no-ping").code == 0
+    original = store.redact_message
+
+    def interrupt_after_commit(*args: Any, **kwargs: Any) -> None:
+        original(*args, **kwargs)
+        raise KeyboardInterrupt
+
+    def unavailable(*args: Any, **kwargs: Any) -> dict[str, object]:
+        raise CallboardError("synthetic-canary", code="store_unavailable")
+
+    monkeypatch.setattr(redaction, "redact_message", interrupt_after_commit)
+    monkeypatch.setattr(redaction, "redaction_inventory", unavailable)
+    result = cb(
+        "admin", "redact", "cb_000000000001", "--apply", "--acknowledge-maintenance", "--json"
+    )
+    assert result.code == 130
+    assert result.json()["outcome"] == "unknown"
+    assert result.json()["applied"] is None
+    assert result.json()["changed_this_run"] is None
+    assert result.json()["verification"] == "unavailable"
+    assert result.json()["maintenance"] == "operator_attested"
+    assert rows("SELECT body FROM messages") == [("[redacted]",)]
     assert "synthetic-canary" not in result.out + result.err

@@ -1277,26 +1277,49 @@ def redaction_inventory(
     }
 
 
+def _redaction_message_rows(conn: sqlite3.Connection, message_id: str) -> tuple[list[int], bool]:
+    row = conn.execute(
+        "SELECT conversation_id FROM messages WHERE id = ?", (message_id,)
+    ).fetchone()
+    if row is None:
+        raise CallboardError("message not found", code="message_not_found")
+    selected: list[int] = []
+    for index, found in enumerate(
+        conn.execute(
+            "SELECT seq FROM messages WHERE conversation_id = ? AND id != ? ORDER BY seq DESC LIMIT ?",
+            (row[0], message_id, REDACTION_SCAN_LIMIT + 1),
+        )
+    ):
+        if index == REDACTION_SCAN_LIMIT:
+            return selected, True
+        selected.append(found[0])
+    known = set(selected)
+    budget = REDACTION_SCAN_LIMIT - len(selected)
+    for index, found in enumerate(
+        conn.execute("SELECT seq, id FROM messages ORDER BY seq DESC LIMIT ?", (budget + 1,))
+    ):
+        if index == budget:
+            return selected, True
+        if found[0] not in known and found[1] != message_id:
+            selected.append(found[0])
+    return selected, False
+
+
 def redaction_scan(conn: sqlite3.Connection, message_id: str, needle: str) -> tuple[int, int, bool]:
     messages = payloads = 0
     limited = False
     remaining = REDACTION_SCAN_BYTES
     encoding = conn.execute("PRAGMA encoding").fetchone()[0]
-    for table, column, query, params in (
-        (
-            "messages",
-            "body",
-            "SELECT seq FROM messages WHERE id != ? LIMIT ?",
-            (message_id, REDACTION_SCAN_LIMIT + 1),
-        ),
-        (
-            "federation_outbox",
-            "payload",
-            "SELECT seq FROM federation_outbox LIMIT ?",
-            (REDACTION_SCAN_LIMIT + 1,),
-        ),
+    message_rows, limited = _redaction_message_rows(conn, message_id)
+    outbox_rows = conn.execute(
+        "SELECT seq FROM federation_outbox ORDER BY seq DESC LIMIT ?",
+        (REDACTION_SCAN_LIMIT + 1,),
+    )
+    for table, column, rows in (
+        ("messages", "body", ((seq,) for seq in message_rows)),
+        ("federation_outbox", "payload", outbox_rows),
     ):
-        for index, row in enumerate(conn.execute(query, params)):
+        for index, row in enumerate(rows):
             with conn.blobopen(table, column, row[0], readonly=True) as blob:
                 size = len(blob)
                 if index == REDACTION_SCAN_LIMIT or size > remaining:

@@ -13,9 +13,11 @@ The admin commands act as nobody, so they refuse `--as` (exit 2).
 
 `callboard admin redact MESSAGE_ID` previews a single message. During a maintenance window, add
 `--apply --acknowledge-maintenance` to replace its body with `[redacted]`. The acknowledgement
-is the operator's attestation; Callboard does not establish or verify quiescence. The ID, sender, thread links, receipts and attachments remain. The command
-cancels queued body-bearing federation work for that message and records a content-free audit.
-It prints counts and verification states, never the original text. `--json` returns one object.
+is the operator's attestation; Callboard does not establish or verify quiescence. The ID, sender,
+thread links, receipts and attachments remain. Conversation subjects and descriptions and attachment
+filenames and contents also remain and can contain sensitive text. The command cancels queued
+body-bearing federation work for that message and records a content-free audit. It prints counts
+and verification states, never the original text. `--json` returns one object.
 
 Access relies on the local OS account and a private store; Callboard handles are not operator
 authentication. Only trusted operators should invoke it. Preview makes no logical or administrative
@@ -36,7 +38,9 @@ Before applying, the operator must establish and maintain a maintenance window:
 
 Applying to a version 20 store upgrades it to version 21 in the redaction transaction; other
 write-opening commands also migrate the store. Older Callboard versions cannot read the upgraded
-store. No upgrade of unrelated tools or peers is implied.
+store. Restoring a pre-redaction backup can restore the original body and lose later changes;
+Callboard creates no automatic unredacted rollback copy. No upgrade of unrelated tools or peers
+is implied.
 
 Canceled federation payloads leave existing delivery status unchanged; it may stay pending
 indefinitely or be settled by a late read. Queued replies waiting on that status may also remain
@@ -45,10 +49,10 @@ associated with the target by origin, redaction refuses before changing the mess
 
 Apply verifies the committed tombstone and queue by identity. While the original body remains in
 memory, it scans bounded amounts of other message bodies, queued payloads, and the Callboard trace
-files `trace.jsonl` and `trace.jsonl.1` for the full original body. Other store fields and tables
-are not scanned. Exit 1 after
-`applied: true` means the change committed but verification is partial. A repeat verifies the
-tombstone and queue, but cannot repeat the original-body scan. Attachments are not removed.
+files `trace.jsonl` and `trace.jsonl.1` for the full original body. It checks other messages in the
+same conversation first, then recent messages, within the row and byte limits. Other store fields
+and tables are not scanned. Exit 1 after `applied: true` means the change committed but
+verification is partial. A repeat verifies the tombstone and queue, but cannot repeat the original-body scan. Attachments are not removed.
 Notifications, remote peers, cached output, backups, SQLite WAL and free pages are outside this
 verification; logical redaction is not physical erasure or recall of delivered content.
 

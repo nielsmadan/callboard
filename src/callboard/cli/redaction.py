@@ -169,9 +169,16 @@ def _redact(args: argparse.Namespace, runtime: Runtime) -> int:
                 runtime.clock(),
             )
         except KeyboardInterrupt as error:
-            if conn.in_transaction:
-                conn.rollback()
-            applied = bool(redaction_inventory(conn, args.message_id)["already_redacted"])
+            try:
+                if conn.in_transaction:
+                    conn.rollback()
+                applied = bool(redaction_inventory(conn, args.message_id)["already_redacted"])
+            except (Exception, KeyboardInterrupt) as recheck_error:
+                raise CallboardError(
+                    "redaction interrupted; audit recheck unavailable",
+                    code="interrupted",
+                    extra=_apply_fields(None, "unknown", None, "unavailable"),
+                ) from recheck_error
             raise CallboardError(
                 "redaction interrupted; inspect the audit before retrying",
                 code="interrupted",
