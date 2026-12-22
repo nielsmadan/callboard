@@ -1281,6 +1281,7 @@ def redaction_scan(conn: sqlite3.Connection, message_id: str, needle: str) -> tu
     messages = payloads = 0
     limited = False
     remaining = REDACTION_SCAN_BYTES
+    encoding = conn.execute("PRAGMA encoding").fetchone()[0]
     for table, column, query, params in (
         (
             "messages",
@@ -1303,7 +1304,7 @@ def redaction_scan(conn: sqlite3.Connection, message_id: str, needle: str) -> tu
                     break
                 remaining -= size
                 try:
-                    value = blob.read().decode("utf-8")
+                    value = blob.read().decode(encoding)
                     if table == "messages":
                         messages += int(needle in value)
                     else:

@@ -821,9 +821,9 @@ or submission state; they can remain pending until an existing late-read path se
 `peer_locations_as_of` says whether the location list is from the current preview or the original
 redaction; retries cannot safely reconstruct that list without the original content.
 Exit 1 with `applied: true` means verification is partial or unavailable. A repeat reports
-`already_redacted: true` and `original_scan: "not_repeated"`. A busy or rejected apply reports
-`applied: false` and `verification: "not_started"`; if the outcome cannot be determined,
-`applied` is `null` and verification is unavailable.
+`already_redacted: true` and `original_scan: "not_repeated"`. A rejected apply reports
+`applied: false` and `verification: "not_started"`; storage errors, including a busy database,
+may leave the outcome unknown, with `applied: null` and verification unavailable.
 `outcome` distinguishes `committed_now`, `already_redacted`, `not_applied` and `unknown`.
 `changed_this_run` is true for `committed_now`, false for `already_redacted` or `not_applied`,
 and null for `unknown`. On a repeat, `applied: true` refers to the existing redaction.

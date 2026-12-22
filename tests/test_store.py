@@ -39,6 +39,7 @@ from callboard.store import (
     record_agent_activity,
     redact_message,
     redaction_queue,
+    redaction_scan,
     replace_peer_snapshot,
     require_invitation,
     schema_version,
@@ -1187,3 +1188,29 @@ def test_attention_is_only_a_known_level(tmp_path: Path) -> None:
         conn.execute("UPDATE members SET attention = 'mute'")
         with pytest.raises(sqlite3.IntegrityError, match="CHECK"):
             conn.execute("UPDATE members SET attention = 'loud'")
+
+
+@pytest.mark.parametrize("encoding", ["UTF-8", "UTF-16le", "UTF-16be"])
+def test_redaction_scan_decodes_sqlite_text_encoding(tmp_path: Path, encoding: str) -> None:
+    path = tmp_path / "synthetic.sqlite"
+    with closing(sqlite3.connect(path, isolation_level=None)) as conn:
+        conn.execute(f"PRAGMA encoding = '{encoding}'")
+        migrate(conn)
+        conn.execute(
+            "INSERT INTO participants (handle, kind, created_at) VALUES ('alice', 'human', ?)",
+            (CLOCK,),
+        )
+        conn.execute(
+            "INSERT INTO conversations (id, kind, created_by, created_at) VALUES ('dm:alice:alice', 'dm', 'alice', ?)",
+            (CLOCK,),
+        )
+        for ident, body in (("target", "synthetic canary"), ("other", "prefix synthetic canary")):
+            conn.execute(
+                "INSERT INTO messages (id, conversation_id, sender, body, created_at) VALUES (?, 'dm:alice:alice', 'alice', ?, ?)",
+                (ident, body, CLOCK),
+            )
+        conn.execute(
+            "INSERT INTO federation_outbox (peer, operation, payload) VALUES ('peer', 'group_event', ?)",
+            (json.dumps({"body": "synthetic canary"}),),
+        )
+        assert redaction_scan(conn, "target", "synthetic canary") == (1, 1, False)

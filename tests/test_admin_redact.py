@@ -438,6 +438,7 @@ def test_unexpected_error_does_not_echo_content_and_reports_unknown_outcome(
     )
     assert result.code == 1
     assert result.json()["applied"] is None
+    assert result.json()["maintenance"] == "operator_attested"
     assert result.json()["verification"] == "unavailable"
     assert "synthetic-canary" not in result.out + result.err
 
@@ -611,3 +612,48 @@ def test_fresh_home_with_shared_umask_preserves_ordinary_cli_paths(tmp_path: Pat
         )
         assert result.returncode == 0, (args, result.stderr)
     assert (home / ".local" / "share").stat().st_mode & 0o777 == 0o775
+
+
+def test_interruption_reports_operator_attestation(
+    cb: Callboard, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def interrupted(*args: Any, **kwargs: Any) -> None:
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(redaction, "_redact", interrupted)
+    result = cb(
+        "admin", "redact", "cb_000000000001", "--apply", "--acknowledge-maintenance", "--json"
+    )
+    assert result.code == 130
+    assert result.json()["outcome"] == "unknown"
+    assert result.json()["maintenance"] == "operator_attested"
+
+
+def test_busy_database_reports_unknown_outcome_with_attestation(
+    cb: Callboard, bellhop: FakeBellhop, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seed(("alice", None), ("bob", None))
+    assert cb("--as", "alice", "dm", "bob", "synthetic-canary", "--no-ping").code == 0
+    path = store_path(os.environ)
+    monkeypatch.setattr(
+        redaction, "connect", lambda target: store.connect(target, busy_timeout=0.01)
+    )
+    with closing(open_store(path)) as held:
+        held.execute("BEGIN IMMEDIATE")
+        try:
+            result = cb(
+                "admin",
+                "redact",
+                "cb_000000000001",
+                "--apply",
+                "--acknowledge-maintenance",
+                "--json",
+            )
+        finally:
+            held.rollback()
+    assert result.code == 1
+    assert result.json()["outcome"] == "unknown"
+    assert result.json()["applied"] is None
+    assert result.json()["maintenance"] == "operator_attested"
+    assert rows("SELECT body FROM messages") == [("synthetic-canary",)]
+    assert "synthetic-canary" not in result.out + result.err

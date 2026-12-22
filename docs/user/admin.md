@@ -28,8 +28,8 @@ Before applying, the operator must establish and maintain a maintenance window:
    federation workers and peer receivers, and relays, bridges, screening and export workers that
    could retain a snapshot.
 3. Check known supervisors and jobs, and check open holders of the database and its WAL, SHM and
-   journal files using a local PID-only tool such as `lsof -t`. No open file descriptor alone
-   proves that a process holds no snapshot or that a new process cannot launch.
+   journal files using a local PID-only tool such as `lsof -t`. Finding no open descriptors
+   does not prove that no process holds a snapshot or that a new process cannot launch.
 4. Apply with both flags, inspect the bounded verification result while exclusion remains in force,
    and verify before reopening. Restart fresh processes using the tested redaction-aware Callboard
    revision and a compatible schema.
@@ -43,8 +43,10 @@ indefinitely or be settled by a late read. Queued replies waiting on that status
 pending; the result counts those dependent payloads. If an unlinked queued message cannot be
 associated with the target by origin, redaction refuses before changing the message.
 
-Apply verifies the committed tombstone and queue by identity, and scans bounded logical store and
-Callboard trace locations for the full original body while it remains in memory. Exit 1 after
+Apply verifies the committed tombstone and queue by identity. While the original body remains in
+memory, it scans bounded amounts of other message bodies, queued payloads, and the Callboard trace
+files `trace.jsonl` and `trace.jsonl.1` for the full original body. Other store fields and tables
+are not scanned. Exit 1 after
 `applied: true` means the change committed but verification is partial. A repeat verifies the
 tombstone and queue, but cannot repeat the original-body scan. Attachments are not removed.
 Notifications, remote peers, cached output, backups, SQLite WAL and free pages are outside this

@@ -84,6 +84,15 @@ def _apply_fields(
     }
 
 
+def _unknown_apply_fields(args: argparse.Namespace) -> dict[str, object]:
+    if not args.apply:
+        return {}
+    fields = _apply_fields(None, "unknown", None, "unavailable")
+    if args.acknowledge_maintenance:
+        fields["maintenance"] = "operator_attested"
+    return fields
+
+
 def redact(args: argparse.Namespace, runtime: Runtime) -> int:
     try:
         return _redact(args, runtime)
@@ -99,19 +108,15 @@ def redact(args: argparse.Namespace, runtime: Runtime) -> int:
             ) from error
         raise
     except (sqlite3.Error, OSError) as error:
-        extra: dict[str, object] = {}
-        if args.apply:
-            extra = _apply_fields(None, "unknown", None, "unavailable")
-            if args.acknowledge_maintenance:
-                extra["maintenance"] = "operator_attested"
+        extra = _unknown_apply_fields(args)
         raise CallboardError(
             "cannot access store", code="store_unavailable", extra=extra
         ) from error
     except KeyboardInterrupt as error:
-        extra = _apply_fields(None, "unknown", None, "unavailable") if args.apply else {}
+        extra = _unknown_apply_fields(args)
         raise CallboardError("redaction interrupted", code="interrupted", extra=extra) from error
     except Exception as error:
-        extra = _apply_fields(None, "unknown", None, "unavailable") if args.apply else {}
+        extra = _unknown_apply_fields(args)
         raise CallboardError("redaction failed", code="internal_error", extra=extra) from error
 
 
