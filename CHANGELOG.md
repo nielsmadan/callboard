@@ -6,6 +6,20 @@ User-facing changes to callboard. While it is on `0.x`, a minor release may brea
 Don't edit this file by hand or add an `Unreleased` section; `curtains` refuses to release while
 one is present.
 
+## 0.5.0 - 2026-12-22
+
+### Features
+
+- Upgrade store for reclaim; rollback requires a backup
+- View remote stores in the app
+- Support antigravity sessions
+
+### Fixes
+
+- Keep federation paths stable across upgrades
+- Isolate federation renderer test interpreter (#7)
+- Build the app against Xcode's SDK under git hooks
+
 ## 0.4.0 - 2026-12-12
 
 ### Features
