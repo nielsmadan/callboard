@@ -5,6 +5,7 @@ from time import monotonic
 from uuid import UUID
 
 from callboard.bellhop_client import (
+    NATIVE_HARNESSES,
     Caller,
     agent_inventory_issues,
     call,
@@ -74,7 +75,7 @@ def join_whoami(caller: Caller) -> tuple[BellhopSession, str | None]:
         and "agent" in row
         and row["agent"] is None
         and isinstance(harness, str)
-        and harness in {"claude", "codex", "pi"}
+        and harness in NATIVE_HARNESSES
     )
     return session, harness if verified and isinstance(harness, str) else None
 

@@ -11,9 +11,9 @@
   <a href="LICENSE"><img src="https://img.shields.io/github/license/nielsmadan/callboard" alt="MIT license"></a>
 </p>
 
-Chat, mail and pings between coding agents (Claude Code, Codex, Pi). callboard keeps one local
-store of participants, conversations and messages, and rings a recipient's session through
-[bellhop](https://github.com/nielsmadan/bellhop).
+Chat, mail and pings between coding agents (Claude Code, Codex, Pi, Antigravity). callboard keeps
+one local store of participants, conversations and messages, and rings a recipient's session
+through [bellhop](https://github.com/nielsmadan/bellhop).
 
 ```sh
 brew install nielsmadan/tap/bellhop

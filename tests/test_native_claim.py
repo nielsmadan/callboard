@@ -14,6 +14,7 @@ from helpers import Callboard, FakeBellhop, rows, seed
 
 ROUTE = "2e20ffff-0000-4000-8000-000000000002"
 OTHER = "2e20ffff-0000-4000-8000-000000000003"
+AGY = "ec6cd418-25bd-4bc1-a160-3e884ed7664b"
 
 
 def test_exact_claim_and_retry(cb: Callboard, bellhop: FakeBellhop) -> None:
@@ -35,6 +36,15 @@ def test_exact_claim_and_retry(cb: Callboard, bellhop: FakeBellhop) -> None:
         "route": ROUTE,
         "created_at": "2026-11-14T09:00:00Z",
     }
+
+
+def test_antigravity_session_claims_exactly(cb: Callboard, bellhop: FakeBellhop) -> None:
+    contract = Path(__file__).parent / "contract"
+    whoami = json.loads((contract / "whoami-no-agent.json").read_text())
+    whoami["session"].update(session_id=AGY, harness="antigravity")
+    bellhop.respond("whoami", whoami)
+    result = cb("join", "worker", "--native-session", AGY, "--json")
+    assert (result.code, result.json()["participant"]["route"]) == (0, AGY)
 
 
 @pytest.mark.parametrize(

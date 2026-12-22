@@ -20,6 +20,7 @@ STATES: frozenset[str] = frozenset(get_args(PingState.__value__))
 POLL_SECONDS = 0.1
 COMMAND_SECONDS = 10.0
 TEXT_LIMIT = 300
+NATIVE_HARNESSES = frozenset({"claude", "codex", "pi", "antigravity"})
 
 
 class BellhopTimeout(CallboardError):
@@ -332,7 +333,7 @@ def reclaim_session_harnesses(payload: Mapping[str, object]) -> dict[str, str]:
     harnesses: dict[str, str] = {}
     for session, row in zip(sessions, rows, strict=True):
         harness = row.get("harness")
-        if not isinstance(harness, str) or harness not in {"claude", "codex", "pi"}:
+        if not isinstance(harness, str) or harness not in NATIVE_HARNESSES:
             raise CallboardError(
                 "bellhop sessions returned an unsupported harness", code="bellhop_failed"
             )

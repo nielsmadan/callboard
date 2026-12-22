@@ -24,6 +24,7 @@ from helpers import CLOCK, Callboard, FakeBellhop, rows, seed
 
 OLD = "11111111-1111-4111-8111-111111111111"
 NEW = "2e20ffff-0000-4000-8000-000000000002"
+AGY = "ec6cd418-25bd-4bc1-a160-3e884ed7664b"
 
 
 def configure(text: str = 'auto_reclaim_handles = ["desk"]\n') -> None:
@@ -60,6 +61,36 @@ def test_designated_missing_session_reclaims_and_rings_new_route(
     inventory.replay("send", "send-pending.json")
     assert cb("--as", "sender", "dm", "desk", "hello").code == 0
     assert [call[1] for call in inventory.calls() if call[0] == "send"] == [NEW]
+
+
+def antigravity_row() -> dict[str, Any]:
+    return {"session_id": AGY, "harness": "antigravity", "agent": None, "reachable": True}
+
+
+def test_antigravity_session_reclaims_its_handle(cb: Callboard, inventory: FakeBellhop) -> None:
+    configure()
+    enroll("desk", OLD)
+    fixture = Path(__file__).parent / "contract"
+    whoami = json.loads((fixture / "whoami-no-agent.json").read_text())
+    sessions = json.loads((fixture / "sessions.json").read_text())
+    whoami["session"].update(session_id=AGY, harness="antigravity")
+    sessions["sessions"].append(antigravity_row())
+    inventory.respond("whoami", whoami)
+    inventory.respond("sessions", sessions)
+    result = cb("join", "desk", "--json")
+    assert (result.code, result.json()["participant"]["route"]) == (0, AGY)
+
+
+def test_listed_antigravity_session_leaves_reclaim_working(
+    cb: Callboard, inventory: FakeBellhop
+) -> None:
+    configure()
+    enroll("desk", OLD)
+    sessions = json.loads((Path(__file__).parent / "contract" / "sessions.json").read_text())
+    sessions["sessions"].append(antigravity_row())
+    inventory.respond("sessions", sessions)
+    result = cb("join", "desk", "--json")
+    assert (result.code, result.json()["participant"]["route"]) == (0, NEW)
 
 
 def identity_case(

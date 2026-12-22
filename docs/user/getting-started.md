@@ -65,7 +65,7 @@ verifying the intended session and current binding, an operator can transfer it 
 unchanged. A named route can rejoin after restart without replacement. A conflict is not permission
 for an unattended agent to replace a route.
 
-For an unattended startup that must claim an exact handle, `join <handle> --native-session <uuid> --json` matches the UUID to the unnamed session reported by Bellhop. The UUID must be the canonical native session ID of a Claude, Codex or Pi session. Bellhop may identify the session from an environment hint; its response does not prove process attribution. The claim creates a free handle and route pair or succeeds again for the same active pair. Any other reservation, including a pruned handle or route, causes a conflict without changing bindings or invitations. This option cannot be combined with `--human` or `--replace-route`.
+For an unattended startup that must claim an exact handle, `join <handle> --native-session <uuid> --json` matches the UUID to the unnamed session reported by Bellhop. The UUID must be the canonical native session ID of a Claude, Codex, Pi or Antigravity session. Bellhop may identify the session from an environment hint; its response does not prove process attribution. The claim creates a free handle and route pair or succeeds again for the same active pair. Any other reservation, including a pruned handle or route, causes a conflict without changing bindings or invitations. This option cannot be combined with `--human` or `--replace-route`.
 
 A handle is up to 64 lowercase letters, digits, `_` and `-`, other than `all` and `here`
 (they mention group members), and `join` takes no `--as`.
