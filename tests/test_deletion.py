@@ -12,9 +12,10 @@ import pytest
 from callboard.bellhop_client import caller_for
 from callboard.cli import deletion as cli_deletion
 from callboard.deletion import delete_message
+from callboard.models import BellhopMessage
 from callboard.observe import batch, snapshot_with_fingerprint, status_changes
 from callboard.paths import config_path, store_path
-from callboard.ping import KEY_MISMATCH, record, ring_notices
+from callboard.ping import KEY_MISMATCH, Ring, Rung, record, ring_notices
 from callboard.store import (
     MIGRATIONS,
     Session,
@@ -1009,7 +1010,26 @@ def test_a_ring_recorded_as_expired_is_uncertain_and_not_ruled_out(
 
 
 def test_late_checks_are_batched_limited_and_rotate(cb: Callboard, screened: FakeBellhop) -> None:
-    message_id = _pending(cb, screened)
+    many_unsettled(cb, screened)
+    status_reply(screened, fixture="status-confirmed.json")
+    first, second = status_calls(cb, screened, CLOCK), status_calls(cb, screened, LATER)
+    assert [len(batch) for batch in first] == [50, 50, 50, 50]
+    assert [found for batch in second for found in batch][:30] == [
+        f"bh_{n:012x}" for n in range(200, 230)
+    ]
+
+
+def test_late_checks_stop_at_the_first_failed_lookup(cb: Callboard, screened: FakeBellhop) -> None:
+    many_unsettled(cb, screened)
+    failure = {"code": "internal_error", "message": "synthetic"}
+    screened.respond(
+        "status", {"schema_version": 1, "status": "error", "exit_code": 1, "error": failure}
+    )
+    assert [len(batch) for batch in status_calls(cb, screened, CLOCK)] == [50]
+
+
+def many_unsettled(cb: Callboard, bellhop: FakeBellhop) -> None:
+    message_id = _pending(cb, bellhop)
     assert delete(cb, message_id).code == 0
     with closing(open_store(store_path(os.environ))) as conn:
         conn.execute("DELETE FROM deletion_recipients")
@@ -1019,18 +1039,12 @@ def test_late_checks_are_batched_limited_and_rotate(cb: Callboard, screened: Fak
             " VALUES (?, ?, 'uncertain', 'ring_unsettled', ?)",
             [(message_id, f"agent{n}", f"bh_{n:012x}") for n in range(230)],
         )
-    status_reply(screened, fixture="status-confirmed.json")
 
-    def asked(clock: str) -> list[list[str]]:
-        before = len(screened.calls())
-        cb("doctor", "--reping", clock=clock)
-        return [argv[1:-1] for argv in screened.calls()[before:] if argv[0] == "status"]
 
-    first, second = asked(CLOCK), asked(LATER)
-    assert [len(batch) for batch in first] == [50, 50, 50, 50]
-    assert [found for batch in second for found in batch][:30] == [
-        f"bh_{n:012x}" for n in range(200, 230)
-    ]
+def status_calls(cb: Callboard, bellhop: FakeBellhop, clock: str) -> list[list[str]]:
+    before = len(bellhop.calls())
+    cb("doctor", "--reping", clock=clock)
+    return [argv[1:-1] for argv in bellhop.calls()[before:] if argv[0] == "status"]
 
 
 @pytest.mark.parametrize(
@@ -1160,3 +1174,41 @@ def test_a_session_that_took_over_the_handle_is_not_taken_for_the_author(
     assert listed(cb, message_id, "enki") == ("author", "author", "skipped", "handle_rebound")
     assert len(result.json()["warnings"]) == 1
     assert notices(screened) == []
+
+
+@pytest.mark.parametrize("in_flight", [False, True])
+def test_a_late_confirmation_is_notified_after_the_group_is_gone(
+    cb: Callboard, screened: FakeBellhop, monkeypatch: pytest.MonkeyPatch, in_flight: bool
+) -> None:
+    assert cb("--as", "enki", "group", "create", "ops", "--members", "nanna").code == 0
+    screened.replay("send", "send-pending.json")
+    screened.replay("status", "status-pending.json")
+
+    def record_after_delete(conn: sqlite3.Connection, rungs: Any, now: str) -> None:
+        if in_flight and rungs[0].ring.message_id == FIRST:
+            delete_message(conn, FIRST, REASON, CLOCK, sender="enki")
+        record(conn, rungs, now)
+
+    monkeypatch.setattr("callboard.ping.record", record_after_delete)
+    message_id = send(cb, "group", "send", "ops", f"@nanna {CANARY}")
+    if not in_flight:
+        assert delete(cb, message_id).code == 0
+    assert listed(cb, message_id, "nanna")[0] == "uncertain"
+    confirm_late(cb, screened, message_id)
+    assert cb("group", "remove", "ops", "--force", "--as", "niels").code == 0
+    assert rows("SELECT count(*) FROM receipts") == [(0,)]
+    cb("doctor", "--reping", clock=NEXT_DAY)
+    assert listed(cb, message_id, "nanna") == ("known", "inline_ring_late", "stored", None)
+    assert len(notices(screened)) == 1
+
+
+def test_a_late_pointer_ring_does_not_turn_ringing_back_on(
+    cb: Callboard, screened: FakeBellhop
+) -> None:
+    message_id = send(cb, "dm", "nanna", CANARY, "--no-ping")
+    assert delete(cb, message_id).code == 0
+    ring = Ring(message_id, "nanna", "sess-nanna", "idle", "enki", "pointer", remote=True)
+    sent = BellhopMessage("bh_00000000000a", "pending", None, None)
+    with closing(open_store(store_path(os.environ))) as conn:
+        record(conn, [Rung(ring, sent, False, ())], CLOCK)
+    assert rows("SELECT ping, bellhop_id FROM receipts") == [("none", "bh_00000000000a")]

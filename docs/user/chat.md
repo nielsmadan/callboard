@@ -701,8 +701,8 @@ cb_3e12ecfa07cf  2026-11-13T23:38:10Z  enki: [deleted]
 - The reason comes from stdin, or from a prompt at a terminal. It is required, at most 500 characters,
   and kept permanently where everyone in the conversation can read it. Say why without quoting the
   message, and never paste a secret. Callboard refuses a reason that repeats 12 or more characters
-  of the message in a row, or all of a shorter message, ignoring case and spacing. A very short
-  message may need a differently worded reason.
+  of the message in a row, or all of a shorter message, ignoring case and spacing. One long word
+  in both, such as "conversation", is enough, so you may need to reword the reason.
 - [Screening](security.md) must be on, and has to allow the reason. These checks are a guard, not proof:
   a reworded or shorter quotation can still get through.
 - The ID, replies, receipts, subject and attachments stay. Deleting again returns the first result.

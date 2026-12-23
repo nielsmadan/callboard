@@ -274,7 +274,9 @@ def delete_message(
 
 def reason_quotes_message() -> CallboardError:
     return CallboardError(
-        "the reason repeats part of the message; describe why without quoting it", code="usage"
+        "the reason repeats part of the message; describe why without quoting it"
+        " (one long word in both is enough)",
+        code="usage",
     )
 
 
