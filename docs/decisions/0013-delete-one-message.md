@@ -70,7 +70,8 @@ readable, say who withdrew what and why, and be honest about copies that already
   record which route held them, so their recipients are listed as known and not notified.
 - The wire format and protocol version are the same, but group delivery reports can carry the new error
   names. An older author's machine accepts them. If a copy it was told is
-  `message_deleted_unconfirmed` turns out to have arrived, it ignores the receipt and shows that delivery as failed. Upgrading does
-  not repair it; a later read does.
+  `message_deleted_unconfirmed` turns out to have arrived, it acknowledges and discards the receipt and any read, so they are not
+  sent again after an upgrade. The delivery stays failed, and a later deletion or redaction there
+  works from that. Paired machines should be upgraded before group messages are deleted.
 - Direct messages queued at the upgrade count as possibly sent, in `admin redact` too, because the old
   store did not record attempts.

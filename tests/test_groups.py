@@ -2354,10 +2354,10 @@ DELETED_UNCONFIRMED = "message_deleted_unconfirmed"
 
 @pytest.fixture
 def allowed(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(
-        "callboard.cli.context.screen",
-        lambda *_: ScreenResult("allow", "test/model", 0.01, "instruction_subversion"),
-    )
+    for name in ("callboard.cli.context.screen", "callboard.cli.federation.screen"):
+        monkeypatch.setattr(
+            name, lambda *_: ScreenResult("allow", "test/model", 0.01, "instruction_subversion")
+        )
 
 
 def _delete(node: Machine, message_id: str) -> dict[str, Any]:
@@ -2819,3 +2819,40 @@ def test_a_later_group_report_leaves_out_a_tombstone_read(
         report_group_delivery(conn, DeliveryKey(local, "sam"))
     reported = [request.payload["read_at"] for request in network.queued(home, GROUP_REPORT)]
     assert reported == [None]
+
+
+@pytest.mark.usefixtures("allowed")
+@pytest.mark.parametrize("author", ["home", "peer"])
+def test_a_blocked_reply_fails_for_one_peer_and_reaches_the_others_linked(
+    nodes: tuple[Network, Machine, Machine, Machine], author: str
+) -> None:
+    network, home, studio, shed = nodes
+    _create(home, "studio/sam", "shed/sam")
+    home.ok("federation", "sync")
+    root = _send(home, "arrived at one peer")
+    network.offline.add("studio")
+    home.call("federation", "sync")
+    assert shed.rows("SELECT body FROM messages") == [("arrived at one peer",)]
+    _delete(home, root)
+    network.offline.clear()
+    if author == "home":
+        writer, reply = home, _send(home, "a reply", "--reply-to", root)
+    else:
+        ((seen,),) = shed.rows("SELECT id FROM messages")
+        writer, reply = shed, _send(shed, "a reply", "--reply-to", seen, group="laptop/ops")
+        shed.ok("federation", "sync")
+    assert home.call("federation", "sync").code == 1
+    home.ok("federation", "sync")
+    linked = (
+        "SELECT p.body FROM messages AS m JOIN messages AS p ON p.id = m.parent_id"
+        " WHERE m.body = 'a reply'"
+    )
+    assert shed.rows(linked) == [("arrived at one peer",)]
+    assert studio.rows("SELECT count(*) FROM messages") == [(0,)]
+    ref = LOCAL if author == "home" else REMOTE
+    (shown,) = [
+        item for item in writer.ok("admin", "history", ref)["messages"] if item["id"] == reply
+    ]
+    deliveries = {item["recipient"]: item["delivery"] for item in shown["deliveries"]}
+    assert deliveries["studio/sam"] == {"state": "failed", "error": "parent_delivery_failed"}
+    assert deliveries["shed/sam" if author == "home" else "laptop/sam"]["state"] == "received"

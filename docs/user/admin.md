@@ -129,10 +129,15 @@ Replies below a canceled copy are listed with the recipient they cannot reach: `
 is a forecast, and `failed` has happened. A forecast can still change, if a copy thought unconfirmed
 turns out to have arrived.
 
-A home that deletes a relayed post reports it to the author's machine as `message_deleted` or
-`message_deleted_unconfirmed`. A machine on an older version accepts the report, but then ignores a
-later receipt for that copy and keeps showing it as failed. Upgrading that machine does not repair an
-ignored receipt. A later read corrects it; otherwise the status may stay stale.
+**Upgrade every paired machine before deleting messages in a shared group.** A home that deletes a relayed
+post reports it to the author's machine as `message_deleted` or `message_deleted_unconfirmed`. A machine
+on an older version accepts the second report, but then discards a later receipt or read for that
+copy. It has acknowledged them, so they are not sent again, and upgrading does not bring them back:
+
+- The delivery keeps showing as failed. Only a first read that happens after the upgrade corrects it.
+- If the author's machine later deletes the same message, that recipient is `uncertain`, not `known`,
+  and gets no notice.
+- `admin redact` there counts the copy as failed, not as received.
 
 What a deletion leaves for you to clean up:
 
