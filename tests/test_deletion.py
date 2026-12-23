@@ -828,7 +828,8 @@ def test_an_operator_is_told_who_was_not_notified_and_why(
     send(cb, "dm", "nanna", CANARY)
     rebind("sess-someone-else")
     assert operator(cb).json()["warnings"] == [
-        f"{FIRST} for nanna: notice skipped (handle_rebound)"
+        f"{FIRST} for enki: notice skipped (holder_unknown)",
+        f"{FIRST} for nanna: notice skipped (handle_rebound)",
     ]
 
 
@@ -900,7 +901,7 @@ def test_the_cleanup_list_reads_as_text(cb: Callboard, screened: FakeBellhop) ->
         "queued copies canceled: 0",
     ]
     author, reader = result.out.splitlines()[4:]
-    assert author == "  enki  author (author); notice skipped (ran_deletion)"
+    assert author == "  enki  author (author); notice skipped (holder_unknown)"
     assert reader.startswith("  nanna  known (read); bellhop copy bh_")
     assert reader.endswith("; notice stored")
 
@@ -1143,7 +1144,19 @@ def test_the_observed_handle_comes_from_the_session_and_only_the_operator_sees_i
         None,
         "enki",
     )
-    assert result.json()["warnings"] == []
-    assert listed(cb, message_id, "enki") == ("author", "author", "skipped", "ran_deletion")
-    assert notices(screened) == []
+    assert listed(cb, message_id, "enki") == ("author", "author", "stored", None)
+    assert len(notices(screened)) == 1
     assert "observed" not in delete(cb, message_id).out
+
+
+def test_a_session_that_took_over_the_handle_is_not_taken_for_the_author(
+    cb: Callboard, screened: FakeBellhop
+) -> None:
+    message_id = from_session(cb, "dm", "nanna", CANARY, "--no-ping")
+    with closing(open_store(store_path(os.environ))) as conn:
+        conn.execute("UPDATE messages SET sender_route = 'sess-before'")
+    result = operator(cb, message_id)
+    assert result.json()["deletion"]["observed_handle"] == "enki"
+    assert listed(cb, message_id, "enki") == ("author", "author", "skipped", "handle_rebound")
+    assert len(result.json()["warnings"]) == 1
+    assert notices(screened) == []

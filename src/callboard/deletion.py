@@ -183,22 +183,13 @@ def _record_recipients(
     )
 
 
-def _record_author(conn: sqlite3.Connection, message_id: str, observed: str | None) -> None:
-    row = conn.execute(
-        "SELECT sender, sender_route FROM messages WHERE id = ?", (message_id,)
-    ).fetchone()
-    present = row["sender"] == observed
+def _record_author(conn: sqlite3.Connection, message_id: str) -> None:
     conn.execute(
         "INSERT INTO deletion_recipients"
-        " (message_id, recipient, evidence, detail, holder_route, notice, notice_detail)"
-        " VALUES (?, ?, 'author', 'author', ?, ?, ?) ON CONFLICT DO NOTHING",
-        (
-            message_id,
-            row["sender"],
-            row["sender_route"],
-            "skipped" if present else "pending",
-            "ran_deletion" if present else None,
-        ),
+        " (message_id, recipient, evidence, detail, holder_route, notice)"
+        " SELECT id, sender, 'author', 'author', sender_route, 'pending' FROM messages"
+        " WHERE id = ? ON CONFLICT DO NOTHING",
+        (message_id,),
     )
 
 
@@ -272,7 +263,7 @@ def delete_message(
         )
         _record_recipients(conn, message_id, canceled.never_sent)
         if sender is None:
-            _record_author(conn, message_id, observed)
+            _record_author(conn, message_id)
         _silence_rings(conn, message_id)
         conn.execute(
             "UPDATE messages SET body = ?, deleted_at = ? WHERE id = ?",

@@ -161,7 +161,7 @@ def _unnotified(message_id: str, recipients: Sequence[DeletionRecipient]) -> lis
     return [
         f"{message_id} for {item.recipient}: notice {item.notice} ({item.notice_detail})"
         for item in recipients
-        if item.notice not in (None, "stored") and item.notice_detail != "ran_deletion"
+        if item.notice not in (None, "stored")
     ]
 
 

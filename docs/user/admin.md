@@ -121,7 +121,7 @@ the command warns you with the reason. A notice's state is one of:
 - `skipped`: nothing was sent. The handle has no local agent (`no_local_agent`), now belongs to
   another session (`handle_rebound`), or the notice was over seven days old (`expired`). The session
   that held the text is not known (`holder_unknown`): the receipt or message is from before schema 22,
-  or the author sent it with `--as`. Or the author ran the deletion (`ran_deletion`).
+  or the author sent it with `--as`.
 - `uncertain`: it may have been sent. `callboard doctor --reping` retries it with the same key for
   seven days. A `key_mismatch` is not retried.
 
@@ -135,8 +135,7 @@ on an older version accepts the second report, but then discards a later receipt
 copy. It has acknowledged them, so they are not sent again, and upgrading does not bring them back:
 
 - The delivery keeps showing as failed. Only a first read that happens after the upgrade corrects it.
-- If the author's machine later deletes the same message, that recipient is `uncertain`, not `known`,
-  and gets no notice.
+- If the author's machine later deletes the same message, that recipient is `uncertain`, not `known`.
 - `admin redact` there counts the copy as failed, not as received.
 
 What a deletion leaves for you to clean up:
