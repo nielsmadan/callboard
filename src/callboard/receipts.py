@@ -187,15 +187,22 @@ def mark_read(
     if not message_ids:
         return
     changed = conn.execute(
-        "UPDATE receipts SET read_at = ?, holder_route ="
-        " CASE WHEN EXISTS (SELECT 1 FROM messages WHERE id = receipts.message_id"
-        " AND deleted_at IS NOT NULL) THEN holder_route"
-        " ELSE (SELECT route FROM participants WHERE handle = receipts.recipient) END"
-        " WHERE message_id IN (SELECT value FROM json_each(?)) AND recipient = ?"
-        " AND read_at IS NULL RETURNING message_id",
-        (now, json.dumps(message_ids), recipient),
+        "UPDATE receipts SET read_at = :now,"
+        " tombstone_read = m.deleted_at IS NOT NULL,"
+        " holder_route = CASE WHEN m.deleted_at IS NOT NULL THEN holder_route"
+        " ELSE (SELECT route FROM participants WHERE handle = :recipient) END"
+        " FROM messages AS m WHERE m.id = receipts.message_id"
+        " AND receipts.message_id IN (SELECT value FROM json_each(:ids))"
+        " AND recipient = :recipient AND read_at IS NULL"
+        " RETURNING receipts.message_id, tombstone_read",
+        {"now": now, "ids": json.dumps(message_ids), "recipient": recipient},
+    ).fetchall()
+    enqueue_reads(
+        conn,
+        [row["message_id"] for row in changed if not row["tombstone_read"]],
+        recipient,
+        now,
     )
-    enqueue_reads(conn, [row["message_id"] for row in changed], recipient, now)
 
 
 def _thread_ref(root: str | None, body: str | None, flagged: bool) -> ThreadRef | None:

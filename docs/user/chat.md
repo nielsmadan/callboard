@@ -700,19 +700,28 @@ cb_3e12ecfa07cf  2026-11-13T23:38:10Z  enki: [deleted]
   refuses `--as` and `CALLBOARD_AS`. For other messages see [Admin](admin.md#deleting-one-message).
 - The reason comes from stdin, or from a prompt at a terminal. It is required, at most 500 characters,
   and kept permanently where everyone in the conversation can read it. Say why without quoting the
-  message, and never paste a secret. A reason that contains the whole message is refused, so a very
-  short message may need a differently worded reason.
-- [Screening](security.md) must be on, and has to allow the reason. It cannot prove that a reason
-  quotes no part of the message.
+  message, and never paste a secret. Callboard refuses a reason that repeats 12 or more characters
+  of the message in a row, or all of a shorter message, ignoring case and spacing. A very short
+  message may need a differently worded reason.
+- [Screening](security.md) must be on, and has to allow the reason. These checks are a guard, not proof:
+  a reworded or shorter quotation can still get through.
 - The ID, replies, receipts, subject and attachments stay. Deleting again returns the first result.
 - This is not a recall. Text already delivered stays in the recipient's session, its transcript,
   Bellhop, paired machines and backups. An earlier notice about a reply in the thread may have
   quoted the message's first line. A viewer may keep text it already loaded.
 - Local agents known to have received the text get one notice with the message ID and no reason. It
-  does not start a stopped agent. If a notice fails, the command still succeeds and points to
-  `callboard admin deletion <id>` for the local operator.
-- A copy still queued for a paired machine is canceled. Replies queued behind it are sent without the
-  link to it.
+  does not start a stopped agent. If someone known to have the text was not notified, the command
+  still succeeds and warns you without naming them. The local operator can see who and why with
+  `callboard admin deletion <id>`.
+- "Sent" means sent by that handle. If another session takes over a handle, it can delete what the
+  handle sent before. Handles are not logins: anyone using this OS account can act through
+  Callboard or open its store.
+- A copy still queued for a paired machine is canceled. A reply that depends on it is not sent there. It
+  stays in your history with its link, and its delivery fails with `parent_delivery_failed`. Send it
+  again as a new message if it still matters. `delete` says how many of your own replies are expected
+  to fail, and how many already have.
+- After the deletion, `receipts` can show a read that was only of the `[deleted]` text. Such a read is
+  never reported to a paired machine.
 - There is no edit and no undo.
 
 ## Attachments

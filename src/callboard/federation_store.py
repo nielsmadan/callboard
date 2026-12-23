@@ -263,14 +263,6 @@ def enqueue_reads(
             )
 
 
-def _waits_on_parent(request: Request) -> bool:
-    if request.operation == DELIVER_DM:
-        return request.payload["parent"] is not None
-    if request.operation == GROUP_SUBMIT:
-        return cast(dict[str, object], request.payload["post"])["parent"] is not None
-    return True
-
-
 def next_work(
     conn: sqlite3.Connection, peer: str, attempted: Sequence[int], *, receipts: bool | None = None
 ) -> Work | None:
@@ -303,12 +295,11 @@ def next_work(
     ).fetchone()
     if row is None:
         return None
-    request = Request(row["operation"], json.loads(row["payload"]))
     return Work(
         row["seq"],
-        request,
+        Request(row["operation"], json.loads(row["payload"])),
         None if row["message_id"] is None else DeliveryKey(row["message_id"], row["recipient"]),
-        row["parent_state"] if _waits_on_parent(request) else None,
+        row["parent_state"],
         row["submission"],
     )
 
@@ -449,7 +440,8 @@ def report_group_delivery(
     conn: sqlite3.Connection, delivery: DeliveryKey, *, initial: bool = False
 ) -> None:
     row = conn.execute(
-        """SELECT o.machine AS author_machine, o.wire_id, m.sender, r.read_at,
+        """SELECT o.machine AS author_machine, o.wire_id, m.sender,
+                  CASE WHEN NOT r.tombstone_read THEN r.read_at END AS read_at,
                   g.id, g.home, g.name, g.version, d.state, d.error
            FROM group_posts AS p
            JOIN group_instances AS g ON g.id = p.instance_id
@@ -546,17 +538,6 @@ def _message_payloads(conn: sqlite3.Connection, message_id: str) -> tuple[list[s
     return selected, unidentified
 
 
-def _detach_waiting_replies(conn: sqlite3.Connection, message_id: str) -> None:
-    for operation, path in ((DELIVER_DM, "$.parent"), (GROUP_SUBMIT, "$.post.parent")):
-        conn.execute(
-            """UPDATE federation_outbox SET payload = json_set(payload, ?, json('null'))
-               WHERE operation = ? AND coalesce(message_id, submission) IN (
-                 SELECT id FROM messages WHERE parent_id = ?
-               )""",
-            (path, operation, message_id),
-        )
-
-
 def cancel_message_work(conn: sqlite3.Connection, message_id: str) -> CanceledPayloads:
     selected, unidentified = _message_payloads(conn, message_id)
     conn.executemany(
@@ -569,13 +550,11 @@ def cancel_message_work(conn: sqlite3.Connection, message_id: str) -> CanceledPa
            WHERE message_id = ? AND state = 'queued' RETURNING recipient, dispatch""",
         (MESSAGE_DELETED_UNCONFIRMED, MESSAGE_DELETED, message_id),
     ).fetchall()
-    submitted = conn.execute(
+    conn.execute(
         "UPDATE group_posts SET submission = 'failed', error = ?"
         " WHERE message_id = ? AND submission = 'queued'",
         (MESSAGE_DELETED_UNCONFIRMED, message_id),
     )
-    if canceled or submitted.rowcount:
-        _detach_waiting_replies(conn, message_id)
     for row in canceled:
         report_group_delivery(conn, DeliveryKey(message_id, row["recipient"]))
     return CanceledPayloads(

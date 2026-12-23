@@ -69,7 +69,7 @@ IMPORTS_ALLOWED: Mapping[str, frozenset[str]] = {
             "threads",
         }
     ),
-    "deletion": frozenset({"errors", "federation_store", "models", "store"}),
+    "deletion": frozenset({"errors", "federation_store", "group_wire", "models", "store"}),
     "federation": frozenset(
         {
             "config",

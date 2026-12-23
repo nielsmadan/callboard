@@ -18,7 +18,12 @@ from callboard.identity import route_inventory, validate_handle
 from callboard.jsonout import error_payload, ok_payload
 from callboard.models import Participant, Runtime
 from callboard.paths import attachments_dir, config_path, data_dir, store_path
-from callboard.ping import ring_messages, ring_notices, ring_remote_messages
+from callboard.ping import (
+    confirm_deleted,
+    ring_messages,
+    ring_notices,
+    ring_remote_messages,
+)
 from callboard.store import (
     MIGRATIONS,
     binding_guard,
@@ -150,6 +155,7 @@ def _reping(
     with closing(open_store(store_path(runtime.env), check_same_thread=False)) as conn:
         now = runtime.clock()
         count, warnings = ring_messages(conn, None, bell, now)
+        warnings += confirm_deleted(conn, bell, runtime.clock())
         notices, notice_warnings = ring_notices(conn, bell, runtime.clock())
         warnings += notice_warnings
         if federation is not None:

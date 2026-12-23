@@ -179,6 +179,7 @@ class Message:
     submission: Delivery | None = None
     thread_id: str | None = None
     deleted: bool = False
+    sender_route: str | None = None
 
 
 @dataclass(frozen=True)
@@ -226,7 +227,8 @@ class AuditOutcome:
     error_code: str | None = None
 
 
-type Evidence = Literal["known", "uncertain", "none"]
+type Evidence = Literal["known", "uncertain", "none", "author"]
+type Authority = Literal["sender", "local_operator"]
 type NoticeState = Literal["pending", "stored", "refused", "skipped", "uncertain"]
 
 
@@ -236,13 +238,22 @@ class Deletion:
     conversation_id: str
     sender: str
     deleted_by: str | None
-    authority: Literal["sender", "operator"]
+    authority: Authority
+    observed_handle: str | None
     deleted_at: str
     reason: str
     queued_canceled: int
     queued_unidentified: int
     peer_locations: tuple[str, ...]
     peer_locations_complete: bool
+
+
+@dataclass(frozen=True)
+class WaitingReply:
+    message_id: str
+    sender: str
+    recipient: str
+    state: Literal["expected_to_fail", "failed"]
 
 
 @dataclass(frozen=True)

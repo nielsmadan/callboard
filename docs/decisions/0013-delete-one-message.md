@@ -22,19 +22,25 @@ readable, say who withdrew what and why, and be honest about copies that already
 - **Two authorities.** `callboard delete` resolves the handle from the running session and accepts
   only that handle's own messages. It takes neither `--as` nor `CALLBOARD_AS`. A message that is
   missing and one sent by somebody else give the same error. `callboard admin delete` covers any one
-  message and records `operator`, without naming a person, because local OS access is all it proves.
+  message and records `local_operator`, without naming a person, because local OS access is all it
+  proves. The handle of the session it ran in is kept as an observation when Bellhop can tell.
 - **A screened reason, off the command line.** The reason comes from stdin or a prompt, since
   arguments appear in process lists and shell history. It is at most 500 characters. Callboard
-  refuses one that contains the whole original body, then screens the reason alone. Anything but an
+  refuses one that repeats 12 characters of the original in a row, or all of a shorter one. It checks
+  before screening and again in the transaction. It then screens the reason alone. Anything but an
   allow, including disabled screening, refuses the deletion. Errors and audit events never repeat
   the reason or the message.
 - **A permanent record.** `message_deletions` has no foreign key to the message and triggers that
   refuse updates and deletes, so it outlives a deleted group.
-- **Evidence in three classes.** For each recipient, `known` means a recorded read or a confirmed
+- **Evidence in classes.** For each recipient, `known` means a recorded read or a confirmed
   ring that carried the full text. `uncertain` means a copy may have been seen: a pointer, an
   unsettled ring, or a peer's store. `none` means no route to the text was recorded. A read of
   the tombstone changes nothing. Only a late confirmation of the Bellhop message that carried the
-  original can raise the class afterwards.
+  original can raise the class afterwards. Those lookups ignore the age of the ring and are bounded by
+  batch size and count instead; a missing or failed answer proves nothing. The author of a message
+  the operator deletes is listed as `author`, which is not evidence of a read.
+- **A tombstone read stays local.** `receipts.tombstone_read` marks a first read made after the deletion.
+  It clears the inbox and never becomes a read receipt for a peer.
 - **Notices outside receipts.** A known local recipient gets one Bellhop message with the ID only.
   Its state lives in `deletion_recipients`, so code that looks for unread receipts to ring cannot
   find it. It is sent `idle`, or `hold` for an away or muted recipient, and never with `--wake`. It
@@ -46,8 +52,10 @@ readable, say who withdrew what and why, and be honest about copies that already
 - **Unread rings are switched off.** Deleting sets an unread receipt's `ping` to `none`.
 - **Queued copies are canceled by identity.** Every federated send claims its queue row first. A
   delivery never claimed is `message_deleted`; one that was claimed, and every group submission, is
-  `message_deleted_unconfirmed` until an acknowledgement arrives. Replies queued behind the message
-  still go out, without the parent link. A queued payload that cannot be identified is left alone
+  `message_deleted_unconfirmed` until an acknowledgement arrives. A reply below a canceled
+  copy is not sent to that recipient: it keeps its local link and fails with `parent_delivery_failed`,
+  as a direct reply to any failed parent already did. A group reply whose ancestor failed for another
+  reason is still sent without its link. A queued payload that cannot be identified is left alone
   and counted. The wire format does not change.
 - **Deletion and redaction do not cross.** Each refuses a message the other has finished with.
 
@@ -55,8 +63,14 @@ readable, say who withdrew what and why, and be honest about copies that already
 
 - Nothing is recalled from sessions, transcripts, Bellhop, peers, relays or backups. SQLite free
   pages and the WAL are not erased.
-- Screening and the full-body check cannot prove that a reason quotes no part of the message.
+- Screening and the quotation check cannot prove that a reason quotes no part of the message.
 - `own message` means the same handle. A session that takes over a handle can delete what that
-  handle sent.
+  handle sent. Neither command authenticates anyone beyond the OS account.
 - Schema 22 is one-way: older executables refuse the store. Receipts from before the upgrade do not
-  record which route held them, so their recipients are listed and not notified.
+  record which route held them, so their recipients are listed as known and not notified.
+- The wire format and protocol version are the same, but group delivery reports can carry the new error
+  names. An older author's machine accepts them. If a copy it was told is
+  `message_deleted_unconfirmed` turns out to have arrived, it ignores the receipt and shows that delivery as failed. Upgrading does
+  not repair it; a later read does.
+- Direct messages queued at the upgrade count as possibly sent, in `admin redact` too, because the old
+  store did not record attempts.

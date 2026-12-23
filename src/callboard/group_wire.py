@@ -25,6 +25,7 @@ GROUP_REPORT = "group_report"
 MEMBERSHIP_ENDED_UNCONFIRMED = "membership_ended_unconfirmed"
 MESSAGE_DELETED = "message_deleted"
 MESSAGE_DELETED_UNCONFIRMED = "message_deleted_unconfirmed"
+PARENT_DELIVERY_FAILED = "parent_delivery_failed"
 UNCONFIRMED_ERRORS = (MEMBERSHIP_ENDED_UNCONFIRMED, MESSAGE_DELETED_UNCONFIRMED)
 GROUP_OPERATIONS = frozenset(
     {

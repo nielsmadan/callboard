@@ -1,14 +1,19 @@
 import json
 import sqlite3
 from collections.abc import Sequence
-from typing import Literal
 
 from callboard.errors import CallboardError
 from callboard.federation_store import CanceledPayloads, cancel_message_work
-from callboard.models import Deletion, DeletionRecipient, Evidence
+from callboard.group_wire import (
+    MESSAGE_DELETED,
+    MESSAGE_DELETED_UNCONFIRMED,
+    PARENT_DELIVERY_FAILED,
+)
+from callboard.models import Deletion, DeletionRecipient, Evidence, WaitingReply
 from callboard.store import durable_write, has_deletions, message_peers, schema_version
 
 REASON_LIMIT = 500
+QUOTED_RUN = 12
 TOMBSTONE = "[deleted]"
 READ_STATES = frozenset({"confirmed", "read"})
 
@@ -22,9 +27,16 @@ def _folded(text: str) -> str:
     return " ".join(text.split()).casefold()
 
 
-def repeats_original(reason: str, body: str) -> bool:
-    original = _folded(body)
-    return bool(original) and original in _folded(reason)
+def _shares_run(reason: str, body: str) -> bool:
+    if len(body) < QUOTED_RUN:
+        return bool(body) and body in reason
+    return any(
+        reason[start : start + QUOTED_RUN] in body for start in range(len(reason) - QUOTED_RUN + 1)
+    )
+
+
+def quotes_original(reason: str, body: str) -> bool:
+    return _shares_run(reason, body.strip()) or _shares_run(_folded(reason), _folded(body))
 
 
 def _deletion(row: sqlite3.Row) -> Deletion:
@@ -34,6 +46,7 @@ def _deletion(row: sqlite3.Row) -> Deletion:
         sender=row["sender"],
         deleted_by=row["deleted_by"],
         authority=row["authority"],
+        observed_handle=row["observed_handle"],
         deleted_at=row["deleted_at"],
         reason=row["reason"],
         queued_canceled=row["queued_canceled"],
@@ -108,6 +121,8 @@ def _local_evidence(row: sqlite3.Row) -> tuple[Evidence, str]:
     if row["read_at"] is not None:
         return "known", "read"
     if row["ping_state"] == "failed":
+        if row["inline"] and row["bellhop_id"] is not None:
+            return "uncertain", "ring_undelivered"
         return "none", "ring_failed"
     if row["bellhop_id"] is None:
         return ("uncertain", "ring_unsettled") if row["ping_state"] else ("none", "not_rung")
@@ -168,6 +183,25 @@ def _record_recipients(
     )
 
 
+def _record_author(conn: sqlite3.Connection, message_id: str, observed: str | None) -> None:
+    row = conn.execute(
+        "SELECT sender, sender_route FROM messages WHERE id = ?", (message_id,)
+    ).fetchone()
+    present = row["sender"] == observed
+    conn.execute(
+        "INSERT INTO deletion_recipients"
+        " (message_id, recipient, evidence, detail, holder_route, notice, notice_detail)"
+        " VALUES (?, ?, 'author', 'author', ?, ?, ?) ON CONFLICT DO NOTHING",
+        (
+            message_id,
+            row["sender"],
+            row["sender_route"],
+            "skipped" if present else "pending",
+            "ran_deletion" if present else None,
+        ),
+    )
+
+
 def _silence_rings(conn: sqlite3.Connection, message_id: str) -> None:
     conn.execute(
         """UPDATE receipts SET ping = 'none',
@@ -186,16 +220,21 @@ def _peers(
 
 
 def delete_message(
-    conn: sqlite3.Connection, message_id: str, reason: str, now: str, *, sender: str | None
+    conn: sqlite3.Connection,
+    message_id: str,
+    reason: str,
+    now: str,
+    *,
+    sender: str | None,
+    observed: str | None = None,
 ) -> tuple[Deletion, bool]:
-    authority: Literal["sender", "operator"] = "operator" if sender is None else "sender"
     with durable_write(conn):
         existing = find_deletion(conn, message_id)
         if existing is not None:
             return existing, False
         conversation_id, original_sender, body = original_body(conn, message_id, sender=sender)
-        if repeats_original(reason, body):
-            raise reason_repeats_message()
+        if quotes_original(reason, body):
+            raise reason_quotes_message()
         canceled = cancel_message_work(conn, message_id)
         peers, complete = _peers(conn, message_id, canceled, body)
         deletion = Deletion(
@@ -203,7 +242,8 @@ def delete_message(
             conversation_id=conversation_id,
             sender=original_sender,
             deleted_by=sender,
-            authority=authority,
+            authority="local_operator" if sender is None else "sender",
+            observed_handle=observed if sender is None else None,
             deleted_at=now,
             reason=reason,
             queued_canceled=canceled.count,
@@ -213,14 +253,15 @@ def delete_message(
         )
         conn.execute(
             "INSERT INTO message_deletions (message_id, conversation_id, sender, deleted_by,"
-            " authority, deleted_at, reason, queued_canceled, queued_unidentified, peer_locations,"
-            " peer_locations_complete) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            " authority, observed_handle, deleted_at, reason, queued_canceled, queued_unidentified, peer_locations,"
+            " peer_locations_complete) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 message_id,
                 conversation_id,
                 original_sender,
                 sender,
-                authority,
+                deletion.authority,
+                deletion.observed_handle,
                 now,
                 reason,
                 canceled.count,
@@ -230,6 +271,8 @@ def delete_message(
             ),
         )
         _record_recipients(conn, message_id, canceled.never_sent)
+        if sender is None:
+            _record_author(conn, message_id, observed)
         _silence_rings(conn, message_id)
         conn.execute(
             "UPDATE messages SET body = ?, deleted_at = ? WHERE id = ?",
@@ -238,7 +281,40 @@ def delete_message(
         return deletion, True
 
 
-def reason_repeats_message() -> CallboardError:
+def reason_quotes_message() -> CallboardError:
     return CallboardError(
-        "the reason repeats the message text; describe why without quoting it", code="usage"
+        "the reason repeats part of the message; describe why without quoting it", code="usage"
     )
+
+
+_WAITING_REPLIES = f"""WITH RECURSIVE below(id) AS (
+  SELECT id FROM messages WHERE parent_id = :id
+  UNION ALL SELECT m.id FROM messages AS m JOIN below ON m.parent_id = below.id
+), waiting AS (
+  SELECT d.message_id, d.recipient, d.state FROM below
+  JOIN federation_deliveries AS d ON d.message_id = below.id
+  JOIN federation_deliveries AS p ON p.message_id = :id AND p.recipient = d.recipient
+  WHERE p.state = 'failed' AND p.error IN ('{MESSAGE_DELETED}', '{MESSAGE_DELETED_UNCONFIRMED}')
+    AND (d.state = 'queued' OR d.error = '{PARENT_DELIVERY_FAILED}')
+  UNION ALL
+  SELECT g.message_id, i.home, g.submission FROM below
+  JOIN group_posts AS g ON g.message_id = below.id
+  JOIN group_instances AS i ON i.id = g.instance_id
+  JOIN group_posts AS p ON p.message_id = :id
+  WHERE p.submission = 'failed' AND p.error = '{MESSAGE_DELETED_UNCONFIRMED}'
+    AND (g.submission = 'queued' OR g.error = '{PARENT_DELIVERY_FAILED}')
+)
+SELECT w.*, m.sender FROM waiting AS w JOIN messages AS m ON m.id = w.message_id
+ORDER BY m.seq, w.recipient"""  # noqa: S608
+
+
+def waiting_replies(conn: sqlite3.Connection, message_id: str) -> list[WaitingReply]:
+    return [
+        WaitingReply(
+            row["message_id"],
+            row["sender"],
+            row["recipient"],
+            "failed" if row["state"] == "failed" else "expected_to_fail",
+        )
+        for row in conn.execute(_WAITING_REPLIES, {"id": message_id})
+    ]

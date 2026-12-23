@@ -717,13 +717,16 @@ SCHEMA_V21: tuple[str, ...] = (
 
 SCHEMA_V22: tuple[str, ...] = (
     "ALTER TABLE messages ADD COLUMN deleted_at TEXT",
+    "ALTER TABLE messages ADD COLUMN sender_route TEXT",
     "ALTER TABLE receipts ADD COLUMN holder_route TEXT",
+    "ALTER TABLE receipts ADD COLUMN tombstone_read INTEGER NOT NULL DEFAULT 0",
     """CREATE TABLE message_deletions (
   message_id TEXT PRIMARY KEY,
   conversation_id TEXT NOT NULL,
   sender TEXT NOT NULL,
   deleted_by TEXT,
-  authority TEXT NOT NULL CHECK (authority IN ('sender', 'operator')),
+  authority TEXT NOT NULL CHECK (authority IN ('sender', 'local_operator')),
+  observed_handle TEXT,
   deleted_at TEXT NOT NULL,
   reason TEXT NOT NULL,
   queued_canceled INTEGER NOT NULL CHECK (queued_canceled >= 0),
@@ -741,21 +744,25 @@ SCHEMA_V22: tuple[str, ...] = (
     """CREATE TABLE deletion_recipients (
   message_id TEXT NOT NULL REFERENCES message_deletions (message_id),
   recipient TEXT NOT NULL,
-  evidence TEXT NOT NULL CHECK (evidence IN ('known', 'uncertain', 'none')),
+  evidence TEXT NOT NULL CHECK (evidence IN ('known', 'uncertain', 'none', 'author')),
   detail TEXT NOT NULL,
   holder_route TEXT,
   bellhop_copy TEXT,
   notice TEXT CHECK (notice IN ('pending', 'stored', 'refused', 'skipped', 'uncertain')),
   notice_detail TEXT,
   notice_bellhop_id TEXT,
+  checked_at TEXT,
   PRIMARY KEY (message_id, recipient),
-  CHECK ((evidence = 'known') = (notice IS NOT NULL))
+  CHECK ((evidence IN ('known', 'author')) = (notice IS NOT NULL))
 )""",
     """CREATE INDEX deletion_recipients_open ON deletion_recipients (message_id)
        WHERE notice IN ('pending', 'uncertain')""",
+    """CREATE INDEX deletion_recipients_unsettled ON deletion_recipients (checked_at)
+       WHERE evidence = 'uncertain' AND bellhop_copy IS NOT NULL""",
     """CREATE TRIGGER deletion_late_copy AFTER UPDATE OF bellhop_id ON receipts
        WHEN new.inline = 1 AND new.bellhop_id IS NOT old.bellhop_id BEGIN
-         UPDATE deletion_recipients SET bellhop_copy = new.bellhop_id
+         UPDATE deletion_recipients SET bellhop_copy = new.bellhop_id,
+           holder_route = new.holder_route
          WHERE message_id = new.message_id AND recipient = new.recipient;
        END""",
     """CREATE TRIGGER deletion_late_evidence AFTER UPDATE OF ping_state ON receipts

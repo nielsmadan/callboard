@@ -689,16 +689,18 @@ REFRESHABLE_FILTER = (
 )
 
 
-def _statuses(ids: Sequence[str], caller: Caller) -> tuple[dict[str, BellhopMessage], list[str]]:
+def _statuses(
+    ids: Sequence[str], caller: Caller
+) -> tuple[dict[str, BellhopMessage] | None, list[str]]:
     try:
         payload = call(caller, ["status", *ids, "--json"]).payload
         if payload.get("status") != "ok":
-            return {}, [f"refreshing receipts: bellhop status: {error_message(payload)}"]
+            return None, [f"refreshing receipts: bellhop status: {error_message(payload)}"]
         return parse_status(payload), [
             f"refreshing receipts: bellhop status: {item}" for item in warnings_of(payload)
         ]
     except CallboardError as error:
-        return {}, [f"refreshing receipts: {error}"]
+        return None, [f"refreshing receipts: {error}"]
 
 
 def refresh_invitation(
@@ -711,7 +713,7 @@ def refresh_invitation(
     ):
         return item, []
     found, warnings = _statuses([item.bellhop_id], caller)
-    updated = found.get(item.bellhop_id)
+    updated = (found or {}).get(item.bellhop_id)
     effective = _effective_ping(updated)
     if updated is not None and (
         updated.state != item.ping_state
@@ -762,3 +764,63 @@ def refresh(
             ],
         )
     return warnings
+
+
+CONFIRM_BATCH = 50
+CONFIRM_LIMIT = 200
+UNSETTLED_COPIES = """SELECT bellhop_id FROM receipts WHERE message_id = ? AND inline = 1
+AND bellhop_id IS NOT NULL AND ping_state IN ('pending', 'sending', 'sent') ORDER BY bellhop_id"""
+UNSETTLED_DELETIONS = """SELECT bellhop_copy FROM deletion_recipients
+WHERE evidence = 'uncertain' AND bellhop_copy IS NOT NULL
+  AND (:message IS NULL OR message_id = :message)
+ORDER BY checked_at IS NOT NULL, checked_at, rowid LIMIT :limit"""
+
+
+def _record_confirmed(
+    conn: sqlite3.Connection, batch: Sequence[str], found: Sequence[BellhopMessage], now: str
+) -> None:
+    confirmed = [
+        {"id": item.id, "state": item.state, "now": now, "order": STATE_ORDER}
+        for item in found
+        if item.state in READ_STATES
+    ]
+    with write(conn):
+        conn.executemany(
+            "UPDATE deletion_recipients SET checked_at = ? WHERE bellhop_copy = ?",
+            [(now, bellhop_id) for bellhop_id in batch],
+        )
+        conn.executemany(
+            "UPDATE receipts SET ping_state = :state, read_at = coalesce(read_at, :now)"
+            " WHERE bellhop_id = :id AND inline = 1"
+            " AND instr(:order, '|' || ping_state || '|') <= instr(:order, '|' || :state || '|')",
+            confirmed,
+        )
+        conn.executemany(
+            "UPDATE deletion_recipients SET evidence = 'known', detail = 'inline_ring_late',"
+            " notice = 'pending' WHERE bellhop_copy = :id AND evidence = 'uncertain'",
+            confirmed,
+        )
+
+
+def _confirm(conn: sqlite3.Connection, ids: Sequence[str], caller: Caller, now: str) -> list[str]:
+    for start in range(0, len(ids), CONFIRM_BATCH):
+        batch = ids[start : start + CONFIRM_BATCH]
+        found, warnings = _statuses(batch, caller)
+        _record_confirmed(conn, batch, list((found or {}).values()), now)
+        if found is None:
+            return warnings
+    return []
+
+
+def confirm_before_deletion(
+    conn: sqlite3.Connection, message_id: str, caller: Caller, now: str
+) -> list[str]:
+    ids = [row[0] for row in conn.execute(UNSETTLED_COPIES, (message_id,))]
+    return _confirm(conn, ids, caller, now)
+
+
+def confirm_deleted(
+    conn: sqlite3.Connection, caller: Caller, now: str, message_id: str | None = None
+) -> list[str]:
+    rows = conn.execute(UNSETTLED_DELETIONS, {"message": message_id, "limit": CONFIRM_LIMIT})
+    return _confirm(conn, [row[0] for row in rows], caller, now)

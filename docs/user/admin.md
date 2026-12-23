@@ -52,6 +52,11 @@ Callboard 0.3.0, 0.4.0 and 0.5.0 cannot read schema 21. Restoring a pre-redactio
 restore the original body and lose later changes; Callboard creates no automatic unredacted
 rollback copy. No upgrade of unrelated tools or peers is implied.
 
+`unconfirmed_peer_deliveries` counts copies that may have been sent and were never confirmed. It is
+separate from `recorded_peer_deliveries`, which counts confirmed ones. A queued direct message counts
+once a send was tried and its answer was lost. The upgrade to schema 22 cannot tell which direct
+messages queued at that moment had been tried, so all of them count until they settle.
+
 Canceled federation payloads leave existing delivery status unchanged; it may stay pending
 indefinitely or be settled by a late read. Queued replies waiting on that status may also remain
 pending; the result counts those dependent payloads. If an unlinked queued message cannot be
@@ -75,13 +80,16 @@ its original text is gone. The preview and the apply both report `message_delete
 `callboard admin delete MESSAGE_ID --acknowledge-operator` deletes any one message while the store
 is in use. It follows the rules in [Chat](chat.md#deleting-a-message-you-sent) for the reason,
 screening and what stays. The flag is your statement that you act as the local operator. Callboard
-does not check who you are, and the record says `operator` and names nobody.
+does not check who you are. The record says `local_operator`. If the command runs inside a session that
+holds a handle, the record also notes that handle as observed. It is a hint, not proof of who ran it. Anyone who can run
+commands as this OS account can use it, agents included; the flag prevents accidents, not misuse.
 
 ```
 $ echo "posted in the wrong conversation" | callboard admin delete cb_3e12ecfa07cf --acknowledge-operator
 deleted: cb_3e12ecfa07cf from enki in dm:enki:nanna deleted by (local operator) at 2026-11-13T23:41:02Z: posted in the wrong conversation
 queued copies canceled: 0
 peer locations: none recorded
+  enki  author (author); notice stored
   nanna  known (read); bellhop copy bh_775d2d2b02e9; notice stored
 ```
 
@@ -92,21 +100,39 @@ record cannot be changed or removed. It holds no original text.
 | Evidence | What it means |
 | --- | --- |
 | `known` | The recipient read the message (`read`), or a ring with its full text was confirmed (`inline_ring`, or `inline_ring_late` if confirmed after the deletion). |
-| `uncertain` | They may have it: they were sent a pointer (`pointer_only`), a ring never settled (`ring_unsettled`), or a paired machine may hold it (`peer_copy`). |
+| `uncertain` | They may have it: they were sent a pointer (`pointer_only`), a ring never settled (`ring_unsettled`), Bellhop accepted a ring and later reported it failed or expired (`ring_undelivered`), or a paired machine may hold it (`peer_copy`). |
+| `author` | They wrote the message, so their session probably holds it. This is not evidence of a read. Listed only when the operator deletes it. |
 | `none` | No copy was recorded: they were not rung (`not_rung`), Bellhop refused the ring (`ring_failed`), or the queued copy was never sent (`canceled_before_send`). |
 
 `history`, `search` and `read --peek` record nothing, so `none` does not prove that nobody saw it.
 A paired machine is always `uncertain` unless it reported a read.
 
-Only `known` recipients on this machine are notified. A notice's state is one of:
+Before deleting, Callboard asks Bellhop about every unsettled ring that carried the text, however old.
+`callboard receipts <id>` and `callboard doctor --reping` ask again later, and a ring confirmed then
+becomes `known`. Reping checks up to 200 such rings a run, those checked longest ago first. A missing,
+failed or expired answer never turns `uncertain` into `none`.
+
+Only `known` recipients and the author, on this machine, are notified. Whether someone had the text and whether they
+can safely be told are separate: a `known` recipient with a skipped notice still needs telling, and
+the command warns you with the reason. A notice's state is one of:
 
 - `stored`: Bellhop accepted it. That does not mean it was read.
 - `refused`: Bellhop refused it.
 - `skipped`: nothing was sent. The handle has no local agent (`no_local_agent`), now belongs to
-  another session (`handle_rebound`), has a receipt from before schema 22 (`holder_unknown`), or the
-  notice was over seven days old (`expired`).
+  another session (`handle_rebound`), or the notice was over seven days old (`expired`). The session
+  that held the text is not known (`holder_unknown`): the receipt or message is from before schema 22,
+  or the author sent it with `--as`. Or the author ran the deletion (`ran_deletion`).
 - `uncertain`: it may have been sent. `callboard doctor --reping` retries it with the same key for
   seven days. A `key_mismatch` is not retried.
+
+Replies below a canceled copy are listed with the recipient they cannot reach: `is expected to fail`
+is a forecast, and `failed` has happened. A forecast can still change, if a copy thought unconfirmed
+turns out to have arrived.
+
+A home that deletes a relayed post reports it to the author's machine as `message_deleted` or
+`message_deleted_unconfirmed`. A machine on an older version accepts the report, but then ignores a
+later receipt for that copy and keeps showing it as failed. Upgrading that machine does not repair an
+ignored receipt. A later read corrects it; otherwise the status may stay stale.
 
 What a deletion leaves for you to clean up:
 

@@ -158,11 +158,27 @@ def group_attachment_guard(runtime: Runtime) -> Iterator[None]:
 
 
 def draft_of(
-    conversation_id: str, sender: str, body: str, parent_id: str | None, runtime: Runtime
+    conversation_id: str,
+    sender: str,
+    body: str,
+    parent_id: str | None,
+    runtime: Runtime,
+    route: str | None = None,
 ) -> Message:
     return Message(
-        f"cb_{runtime.token()}", conversation_id, sender, body, parent_id, runtime.clock()
+        f"cb_{runtime.token()}",
+        conversation_id,
+        sender,
+        body,
+        parent_id,
+        runtime.clock(),
+        sender_route=route,
     )
+
+
+def session_route(args: argparse.Namespace, runtime: Runtime, caller: Participant) -> str | None:
+    named = args.as_handle or runtime.env.get("CALLBOARD_AS")
+    return None if named else caller.route
 
 
 def screen_text(

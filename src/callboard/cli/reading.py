@@ -76,7 +76,7 @@ from callboard.models import (
     attention_level,
 )
 from callboard.paths import attachments_dir
-from callboard.ping import refresh, ring_notices
+from callboard.ping import confirm_deleted, refresh, ring_notices
 from callboard.receipts import inbox as inbox_of
 from callboard.receipts import receipts as receipts_of
 from callboard.refs import INVITATION_ID, MESSAGE_ID, ConversationRef, dm_id, parse_ref, ref_of
@@ -389,6 +389,7 @@ def receipts(args: argparse.Namespace, runtime: Runtime) -> int:
     with as_caller(args, runtime, bell) as (conn, caller):
         _, found = require_message(conn, args.message_id, caller.handle)
         warnings = _refresh(conn, "message", found.id, bell, runtime.clock())
+        confirm_deleted(conn, bell, runtime.clock(), found.id)
         ring_notices(conn, bell, runtime.clock(), found.id)
         items = receipts_of(conn, found.id)
         files = [] if found.flagged else attachments_of(conn, [found.id])[found.id]

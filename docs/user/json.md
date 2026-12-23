@@ -838,23 +838,28 @@ and null for `unknown`. On a repeat, `applied: true` refers to the existing reda
 {"schema_version": 1, "status": "ok", "warnings": [], "already_deleted": false, "deletion": {
   "message_id": "cb_000000000001", "conversation_id": "dm:enki:nanna", "sender": "enki",
   "deleted_by": "enki", "authority": "sender", "deleted_at": "2026-11-14T09:00:00Z",
-  "reason": "posted in the wrong conversation"}}
+  "reason": "posted in the wrong conversation"},
+  "own_waiting_replies": {"expected_to_fail": 0, "failed": 0}}
 ```
 
 A repeat returns the first record with `already_deleted: true` and does not read stdin. Problems
-with notices give one warning that names no recipient. Errors never contain the reason or the
+with notices give one warning that names no recipient. `own_waiting_replies` counts the caller's own
+replies below a canceled copy: `expected_to_fail` is a forecast and `failed` has happened. Errors never contain the reason or the
 message.
 
 ## `callboard admin delete <message-id> --acknowledge-operator --json`
 
-The same object, with `authority: "operator"` and `deleted_by: null` for an operator's deletion.
+The same object, with `authority: "local_operator"` and `deleted_by: null` for an operator's deletion.
 `deletion` also has the cleanup list:
 
+- `observed_handle` is the handle of the session the command ran in, or null. It is not verified.
+- `waiting_replies` lists replies below a canceled copy: `message_id`, `sender`, `recipient` (or the
+  group's home) and `state` (`expected_to_fail` or `failed`).
 - `queued_canceled` and `queued_unidentified` count queued federation payloads.
 - `peer_locations` lists known paired machines; `peer_locations_complete` is false when others may
   hold a copy.
-- `recipients` has one object per recipient: `recipient`, `evidence` (`known`, `uncertain` or
-  `none`), `detail`, `bellhop_copy` (the Bellhop message that carried the text, or null), `notice`
+- `recipients` has one object per recipient: `recipient`, `evidence` (`known`, `uncertain`,
+  `none` or `author`), `detail`, `bellhop_copy` (the Bellhop message that carried the text, or null), `notice`
   (`pending`, `stored`, `refused`, `skipped`, `uncertain`, or null), `notice_detail` and
   `notice_bellhop_id`. [Admin](admin.md#deleting-one-message) explains the values.
 

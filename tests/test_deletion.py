@@ -63,6 +63,11 @@ def operator(cb: Callboard, message_id: str = FIRST, reason: str = REASON) -> Re
     return cb("admin", "delete", message_id, "--acknowledge-operator", "--json", stdin=reason)
 
 
+def listed(cb: Callboard, message_id: str, recipient: str) -> tuple[str | None, ...]:
+    found = cleanup(cb, message_id)[recipient]
+    return tuple(found[key] for key in ("evidence", "detail", "notice", "notice_detail"))
+
+
 def cleanup(cb: Callboard, message_id: str = FIRST) -> dict[str, dict[str, Any]]:
     result = cb("admin", "deletion", message_id, "--json")
     assert result.code == 0, result
@@ -173,7 +178,7 @@ def test_the_operator_path_needs_an_acknowledgement_and_claims_no_person(
     result = operator(cb)
     assert result.code == 0, result
     assert (result.json()["deletion"]["authority"], result.json()["deletion"]["deleted_by"]) == (
-        "operator",
+        "local_operator",
         None,
     )
     assert bodies() == [f"[deleted]\nby the local operator at {CLOCK}: {REASON}"]
@@ -511,8 +516,8 @@ def test_a_human_or_pre_upgrade_receipt_is_listed_but_not_notified(
     with closing(open_store(store_path(os.environ))) as conn:
         conn.execute("UPDATE receipts SET holder_route = NULL")
     assert (delete(cb, person).code, delete(cb, old).code) == (0, 0)
-    assert cleanup(cb, person)["niels"]["notice_detail"] == "no_local_agent"
-    assert cleanup(cb, old)["nanna"]["notice_detail"] == "holder_unknown"
+    assert listed(cb, person, "niels") == ("known", "read", "skipped", "no_local_agent")
+    assert listed(cb, old, "nanna") == ("known", "read", "skipped", "holder_unknown")
     assert notices(screened) == []
 
 
@@ -675,6 +680,7 @@ def test_a_ring_in_flight_during_the_deletion_is_recorded_as_late_evidence(
         "inline_ring_late",
         "stored",
     )
+    assert rows("SELECT ping FROM receipts") == [("none",)]
     assert CANARY not in "".join(bodies())
     assert len(notices(screened)) == 1
 
@@ -737,6 +743,45 @@ OLD_STORE: list[tuple[str, tuple[object, ...]]] = [
 ]
 
 
+QUEUED_STORE: list[tuple[str, tuple[object, ...]]] = [
+    ("participants (handle, kind, route, created_at)", ("enki", "agent", "enki", CLOCK)),
+    ("participants (handle, kind, peer, created_at)", ("studio/sam", "agent", "studio", CLOCK)),
+    (
+        "conversations (id, kind, created_by, created_at)",
+        ("dm:enki:studio/sam", "dm", "enki", CLOCK),
+    ),
+    (
+        "members (conversation_id, handle, role, joined_at)",
+        ("dm:enki:studio/sam", "enki", "member", CLOCK),
+    ),
+    (
+        "messages (id, conversation_id, sender, body, created_at)",
+        (FIRST, "dm:enki:studio/sam", "enki", CANARY, CLOCK),
+    ),
+    ("receipts (message_id, recipient, ping)", (FIRST, "studio/sam", "idle")),
+    (
+        "message_origins (message_id, machine, wire_id, fingerprint)",
+        (FIRST, "laptop", "1" * 32, "f" * 64),
+    ),
+    (
+        "federation_deliveries (message_id, recipient, peer, state)",
+        (FIRST, "studio/sam", "studio", "queued"),
+    ),
+    (
+        "federation_outbox (peer, operation, payload, message_id, recipient)",
+        (
+            "studio",
+            "deliver_dm",
+            json.dumps(
+                {"origin": {"machine": "laptop", "id": "1" * 32}, "body": CANARY, "parent": None}
+            ),
+            FIRST,
+            "studio/sam",
+        ),
+    ),
+]
+
+
 def test_a_version_21_store_upgrades_and_keeps_its_messages(
     cb: Callboard, screened: FakeBellhop
 ) -> None:
@@ -758,7 +803,65 @@ def test_a_version_21_store_upgrades_and_keeps_its_messages(
     assert delete(cb).code == 0
     with closing(sqlite3.connect(path)) as conn:
         assert schema_version(conn) == len(MIGRATIONS)
-    assert cleanup(cb)["nanna"]["notice_detail"] == "holder_unknown"
+    assert listed(cb, FIRST, "nanna") == ("known", "read", "skipped", "holder_unknown")
+    assert notices(screened) == []
+
+
+def test_a_skipped_notice_warns_the_sender_without_naming_anyone(
+    cb: Callboard, screened: FakeBellhop
+) -> None:
+    send(cb, "dm", "nanna", CANARY)
+    theirs = send(cb, "dm", "utu", CANARY, sender="nanna")
+    rebind("sess-someone-else")
+    result = delete(cb)
+    (warning,) = result.json()["warnings"]
+    assert "were not notified" in warning
+    assert "nanna" not in warning
+    refused = delete(cb, theirs)
+    assert refused.json()["error"]["code"] == "message_not_found"
+    assert "were not notified" not in refused.out + refused.err
+
+
+def test_an_operator_is_told_who_was_not_notified_and_why(
+    cb: Callboard, screened: FakeBellhop
+) -> None:
+    send(cb, "dm", "nanna", CANARY)
+    rebind("sess-someone-else")
+    assert operator(cb).json()["warnings"] == [
+        f"{FIRST} for nanna: notice skipped (handle_rebound)"
+    ]
+
+
+def test_a_dm_queued_before_the_upgrade_counts_as_possibly_sent_not_delivered(
+    cb: Callboard, screened: FakeBellhop
+) -> None:
+    path = store_path(os.environ)
+    for suffix in ("", "-wal", "-shm"):
+        path.with_name(path.name + suffix).unlink(missing_ok=True)
+    with closing(sqlite3.connect(path, isolation_level=None)) as conn:
+        conn.row_factory = sqlite3.Row
+        migrate(conn, MIGRATIONS[:21])
+        for table, values in QUEUED_STORE:
+            marks = ", ".join("?" * len(values))
+            conn.execute(f"INSERT INTO {table} VALUES ({marks})", values)  # noqa: S608
+    path.chmod(0o600)
+
+    def preview() -> tuple[int, int]:
+        before = path.read_bytes()
+        found = cb("admin", "redact", FIRST, "--json").json()
+        assert path.read_bytes() == before
+        return found["unconfirmed_peer_deliveries"], found["recorded_peer_deliveries"]
+
+    assert preview() == (0, 0)
+    with closing(sqlite3.connect(path)) as conn:
+        assert schema_version(conn) == 21
+    open_store(path).close()
+    assert preview() == (1, 0)
+    assert error(cb("admin", "redact", FIRST, "--apply", "--json")) == "usage"
+    assert bodies() == [CANARY]
+    assert operator(cb).code == 0
+    found = cleanup(cb)["studio/sam"]
+    assert (found["evidence"], found["detail"], found["notice"]) == ("uncertain", "peer_copy", None)
 
 
 def test_observers_get_the_tombstone_and_a_fresh_structure(
@@ -793,11 +896,13 @@ def test_the_cleanup_list_reads_as_text(cb: Callboard, screened: FakeBellhop) ->
     where = f"{FIRST} from enki in dm:enki:nanna"
     assert result.out.splitlines()[:3] == [
         f"deleted: {where} deleted by (local operator) at {CLOCK}: {REASON}",
+        "session handle observed, not verified: enki",
         "queued copies canceled: 0",
-        "peer locations: none recorded",
     ]
-    assert result.out.splitlines()[3].startswith("  nanna  known (read); bellhop copy bh_")
-    assert result.out.splitlines()[3].endswith("; notice stored")
+    author, reader = result.out.splitlines()[4:]
+    assert author == "  enki  author (author); notice skipped (ran_deletion)"
+    assert reader.startswith("  nanna  known (read); bellhop copy bh_")
+    assert reader.endswith("; notice stored")
 
 
 def test_a_store_without_open_notices_is_not_locked_to_look_for_them(
@@ -812,3 +917,233 @@ def test_a_store_without_open_notices_is_not_locked_to_look_for_them(
             bell = caller_for(["bellhop"], os.environ, 20.0)
             assert ring_notices(conn, bell, CLOCK, FIRST) == (0, [])
         writer.execute("ROLLBACK")
+
+
+NEXT_DAY = "2026-11-15T09:00:00Z"
+
+
+def status_reply(bellhop: FakeBellhop, *entries: tuple[str, str], fixture: str) -> None:
+    source = Path(__file__).parent / "contract" / fixture
+    payload = json.loads(source.read_text(encoding="utf-8"))
+    (template,) = payload["messages"]
+    payload["messages"] = [{**template, "id": found, "state": state} for found, state in entries]
+    bellhop.respond("status", payload)
+
+
+def bellhop_ids() -> dict[str, str]:
+    return dict(rows("SELECT recipient, bellhop_id FROM receipts"))
+
+
+def test_an_old_ring_is_checked_again_before_the_deletion(
+    cb: Callboard, screened: FakeBellhop
+) -> None:
+    message_id = _pending(cb, screened)
+    status_reply(screened, (bellhop_ids()["nanna"], "confirmed"), fixture="status-confirmed.json")
+    screened.replay("send", "send-confirmed.json")
+    assert delete(cb, message_id, clock=NEXT_DAY).code == 0
+    assert listed(cb, message_id, "nanna") == ("known", "read", "stored", None)
+    assert len(notices(screened)) == 1
+
+
+@pytest.mark.parametrize("command", ["receipts", "doctor"])
+def test_an_old_ring_confirmed_long_after_the_deletion_is_notified_once(
+    cb: Callboard, screened: FakeBellhop, command: str
+) -> None:
+    message_id = _pending(cb, screened)
+    assert delete(cb, message_id).code == 0
+    confirm_late(cb, screened, message_id)
+    argv = {
+        "receipts": ("--as", "enki", "receipts", message_id),
+        "doctor": ("doctor", "--reping"),
+    }[command]
+    for _ in range(3):
+        cb(*argv, clock=NEXT_DAY)
+    assert listed(cb, message_id, "nanna") == ("known", "inline_ring_late", "stored", None)
+    assert len(notices(screened)) == 1
+    assert rows("SELECT ping FROM receipts") == [("none",)]
+
+
+def test_a_partial_status_answer_settles_only_what_it_names(
+    cb: Callboard, screened: FakeBellhop
+) -> None:
+    assert cb("--as", "enki", "group", "create", "ops", "--members", "nanna,utu").code == 0
+    screened.replay("send", "send-pending.json")
+    screened.replay("status", "status-pending.json")
+    message_id = send(cb, "group", "send", "ops", f"@nanna @utu {CANARY}")
+    status_reply(screened, (bellhop_ids()["nanna"], "confirmed"), fixture="status-confirmed.json")
+    assert delete(cb, message_id, clock=NEXT_DAY).code == 0
+    assert listed(cb, message_id, "nanna")[0] == "known"
+    assert listed(cb, message_id, "utu") == ("uncertain", "ring_unsettled", None, None)
+
+
+@pytest.mark.parametrize("answer", ["error", "missing", "failed"])
+def test_an_unhelpful_status_answer_stays_uncertain(
+    cb: Callboard, screened: FakeBellhop, answer: str
+) -> None:
+    message_id = _pending(cb, screened)
+    if answer == "error":
+        failure = {"code": "internal_error", "message": "synthetic"}
+        screened.respond(
+            "status", {"schema_version": 1, "status": "error", "exit_code": 1, "error": failure}
+        )
+    elif answer == "missing":
+        status_reply(screened, fixture="status-confirmed.json")
+    else:
+        status_reply(screened, (bellhop_ids()["nanna"], "failed"), fixture="status-confirmed.json")
+    assert delete(cb, message_id, clock=NEXT_DAY).code == 0
+    assert cb("doctor", "--reping", clock=NEXT_DAY).code in {0, 1}
+    assert listed(cb, message_id, "nanna") == ("uncertain", "ring_unsettled", None, None)
+    assert notices(screened) == []
+
+
+def test_a_ring_recorded_as_expired_is_uncertain_and_not_ruled_out(
+    cb: Callboard, screened: FakeBellhop
+) -> None:
+    message_id = _pending(cb, screened)
+    status_reply(screened, (bellhop_ids()["nanna"], "failed"), fixture="status-confirmed.json")
+    assert cb("--as", "enki", "receipts", message_id).code == 0
+    assert rows("SELECT ping_state FROM receipts") == [("failed",)]
+    assert delete(cb, message_id).code == 0
+    assert listed(cb, message_id, "nanna") == ("uncertain", "ring_undelivered", None, None)
+
+
+def test_late_checks_are_batched_limited_and_rotate(cb: Callboard, screened: FakeBellhop) -> None:
+    message_id = _pending(cb, screened)
+    assert delete(cb, message_id).code == 0
+    with closing(open_store(store_path(os.environ))) as conn:
+        conn.execute("DELETE FROM deletion_recipients")
+        conn.executemany(
+            "INSERT INTO deletion_recipients"
+            " (message_id, recipient, evidence, detail, bellhop_copy)"
+            " VALUES (?, ?, 'uncertain', 'ring_unsettled', ?)",
+            [(message_id, f"agent{n}", f"bh_{n:012x}") for n in range(230)],
+        )
+    status_reply(screened, fixture="status-confirmed.json")
+
+    def asked(clock: str) -> list[list[str]]:
+        before = len(screened.calls())
+        cb("doctor", "--reping", clock=clock)
+        return [argv[1:-1] for argv in screened.calls()[before:] if argv[0] == "status"]
+
+    first, second = asked(CLOCK), asked(LATER)
+    assert [len(batch) for batch in first] == [50, 50, 50, 50]
+    assert [found for batch in second for found in batch][:30] == [
+        f"bh_{n:012x}" for n in range(200, 230)
+    ]
+
+
+@pytest.mark.parametrize(
+    ("reason", "refused"),
+    [
+        ("it said rotate the st by mistake", True),
+        ("it said ROTATE\n the   ST by mistake", True),
+        ("it said:rotate the s0 by mistake", True),
+        ("it said:rotate the by mistake", False),
+    ],
+)
+def test_a_reason_with_twelve_characters_of_the_message_never_leaves_the_process(
+    cb: Callboard, screened: FakeBellhop, reason: str, refused: bool
+) -> None:
+    send(cb, "dm", "nanna", "please rotate the staging key tonight")
+    capture = Path(os.environ["ADMISSION_CAPTURE"])
+    capture.unlink()
+    result = delete(cb, reason=reason)
+    if not refused:
+        assert result.code == 0
+        assert json.loads(capture.read_text())["body"] == reason
+        return
+    assert (result.code, error(result)) == (2, "usage")
+    everything = result.out + result.err + cb("log", "--json").out + cb("admin", "audit").out
+    assert "rotate" not in everything.lower()
+    assert "it said" not in everything
+    assert not capture.exists()
+    assert bodies() == ["please rotate the staging key tonight"]
+
+
+def test_the_quote_check_runs_again_on_the_stored_text_inside_the_transaction(
+    cb: Callboard, screened: FakeBellhop, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    send(cb, "dm", "nanna", CANARY)
+
+    def changed_first(conn: sqlite3.Connection, *args: Any, **kwargs: Any) -> Any:
+        conn.execute("UPDATE messages SET body = ?", (f"text about {REASON}",))
+        return delete_message(conn, *args, **kwargs)
+
+    monkeypatch.setattr(cli_deletion, "delete_message", changed_first)
+    result = delete(cb)
+    assert (result.code, error(result)) == (2, "usage")
+    assert REASON not in result.out + result.err
+    assert bodies() == [f"text about {REASON}"]
+    assert rows("SELECT count(*) FROM message_deletions") == [(0,)]
+
+
+def test_another_session_cannot_read_an_existing_deletion_by_retrying(
+    cb: Callboard, screened: FakeBellhop
+) -> None:
+    send(cb, "dm", "nanna", CANARY)
+    assert delete(cb).code == 0
+    with closing(open_store(store_path(os.environ))) as conn:
+        conn.execute("UPDATE participants SET route = NULL WHERE handle = 'enki'")
+        conn.execute("UPDATE participants SET route = 'enki' WHERE handle = 'utu'")
+    result = delete(cb)
+    assert (result.code, error(result)) == (3, "message_not_found")
+    assert REASON not in result.out + result.err
+    assert "nanna" not in result.out + result.err
+
+
+def from_session(cb: Callboard, *argv: str) -> str:
+    result = cb(*argv, "--json")
+    assert result.code == 0, result
+    identifier: str = result.json()["message"]["id"]
+    return identifier
+
+
+def test_an_operator_deletion_notifies_the_author_once_without_waking(
+    cb: Callboard, screened: FakeBellhop
+) -> None:
+    message_id = from_session(cb, "dm", "nanna", CANARY, "--no-ping")
+    screened.replay("whoami", "whoami-caller-unknown.json")
+    result = operator(cb, message_id)
+    assert result.code == 0
+    assert result.json()["deletion"]["observed_handle"] is None
+    assert listed(cb, message_id, "enki") == ("author", "author", "stored", None)
+    assert operator(cb, message_id).json()["already_deleted"] is True
+    assert cb("doctor", "--reping").code in {0, 1}
+    (notice,) = notices(screened)
+    assert notice["argv"][:4] == ["send", "enki", "--urgency", "idle"]
+    assert "--wake" not in notice["argv"]
+    assert CANARY not in notice["stdin"]
+
+
+def test_an_author_whose_session_is_not_known_is_listed_and_not_guessed(
+    cb: Callboard, screened: FakeBellhop
+) -> None:
+    named = send(cb, "dm", "nanna", CANARY, "--no-ping")
+    moved = from_session(cb, "dm", "nanna", CANARY, "--no-ping")
+    screened.replay("whoami", "whoami-caller-unknown.json")
+    assert operator(cb, named).code == 0
+    assert listed(cb, named, "enki") == ("author", "author", "skipped", "holder_unknown")
+    with closing(open_store(store_path(os.environ))) as conn:
+        join_participant(conn, "enki", "agent", "sess-new", CLOCK, Session(replace_route="enki"))
+    assert operator(cb, moved).code == 0
+    assert listed(cb, moved, "enki") == ("author", "author", "skipped", "handle_rebound")
+    assert notices(screened) == []
+
+
+def test_the_observed_handle_comes_from_the_session_and_only_the_operator_sees_it(
+    cb: Callboard, screened: FakeBellhop, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    message_id = from_session(cb, "dm", "nanna", CANARY, "--no-ping")
+    monkeypatch.setenv("CALLBOARD_AS", "utu")
+    result = operator(cb, message_id)
+    monkeypatch.delenv("CALLBOARD_AS")
+    found = result.json()["deletion"]
+    assert (found["authority"], found["deleted_by"], found["observed_handle"]) == (
+        "local_operator",
+        None,
+        "enki",
+    )
+    assert result.json()["warnings"] == []
+    assert listed(cb, message_id, "enki") == ("author", "author", "skipped", "ran_deletion")
+    assert notices(screened) == []
+    assert "observed" not in delete(cb, message_id).out
