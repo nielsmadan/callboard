@@ -81,6 +81,8 @@ in this envelope too, whenever `--json` appears on the command line.
 - `screening_unavailable`: screening could not complete. `screening_failure` identifies the
   failure, for example `timeout`.
 - `screening_input_too_large`: the send exceeds the screening input limits.
+- `message_deleted`: `admin redact` named a message that was deleted.
+- `message_redacted`: `delete` or `admin delete` named a message that was redacted.
 - An `--attach` path that is missing, not a regular file, unreadable or over the size limit is
   `usage` (exit 2), and nothing is stored.
 
@@ -123,7 +125,8 @@ A message:
 
 `attachments` lists the files sent with the message, in the order given; `path` is the stored
 copy, which `attachment get` also prints. `conversation_id` is `dm:<a>:<b>` (handles sorted), `group:<name>` or `mail:<id>`.
-Flagged messages include `flagged: true`.
+Flagged messages include `flagged: true`. Deleted messages include `deleted: true`, and their `body`
+is the text that replaced the original.
 
 A thread reply carries `thread_id`, the id of its thread's root; other messages leave it out, as
 does a reply whose root the caller cannot read ([Threads](chat.md#threads)). In `read` and
@@ -507,7 +510,8 @@ With `--prune`, the object also has
 `"repinged": 2`, the number of receipts bellhop accepted or refused when rung again. Retries use
 pending receipts with a ping level, an active recipient with a route, and no `bellhop_id`.
 Eligible remote notices also count. The value is `null` when the store check prevents a retry. Ringing problems go to `warnings`.
-An explicit `--reping` upgrades a supported older store before retrying its receipts.
+`deletion_notices` counts the deletion notices bellhop accepted in this run, and is `null` without a
+retry. An explicit `--reping` upgrades a supported older store before retrying its receipts.
 
 Each check's `status` is `ok`, `warn` or `fail`. A `config` file that cannot be read or has an
 invalid value is a failed check; the other checks then run with the defaults. When any check fails, the object is the error
@@ -828,6 +832,37 @@ may leave the outcome unknown, with `applied: null` and verification unavailable
 `changed_this_run` is true for `committed_now`, false for `already_redacted` or `not_applied`,
 and null for `unknown`. On a repeat, `applied: true` refers to the existing redaction.
 
+## `callboard delete <message-id> --json`
+
+```json
+{"schema_version": 1, "status": "ok", "warnings": [], "already_deleted": false, "deletion": {
+  "message_id": "cb_000000000001", "conversation_id": "dm:enki:nanna", "sender": "enki",
+  "deleted_by": "enki", "authority": "sender", "deleted_at": "2026-11-14T09:00:00Z",
+  "reason": "posted in the wrong conversation"}}
+```
+
+A repeat returns the first record with `already_deleted: true` and does not read stdin. Problems
+with notices give one warning that names no recipient. Errors never contain the reason or the
+message.
+
+## `callboard admin delete <message-id> --acknowledge-operator --json`
+
+The same object, with `authority: "operator"` and `deleted_by: null` for an operator's deletion.
+`deletion` also has the cleanup list:
+
+- `queued_canceled` and `queued_unidentified` count queued federation payloads.
+- `peer_locations` lists known paired machines; `peer_locations_complete` is false when others may
+  hold a copy.
+- `recipients` has one object per recipient: `recipient`, `evidence` (`known`, `uncertain` or
+  `none`), `detail`, `bellhop_copy` (the Bellhop message that carried the text, or null), `notice`
+  (`pending`, `stored`, `refused`, `skipped`, `uncertain`, or null), `notice_detail` and
+  `notice_bellhop_id`. [Admin](admin.md#deleting-one-message) explains the values.
+
+## `callboard admin deletion [<message-id>] --json`
+
+With an ID, `deletion` is the object above. Without one, `deletions` lists the latest records,
+oldest first, without cleanup lists. An ID with no record gives `message_not_found` (exit 3).
+
 ## `callboard admin audit --json`
 
 The object contains `store` and `events`. Events are ordered by `created_at`, with ties in the
@@ -927,7 +962,8 @@ A message, preview or status update has `deliveries_truncated: true` whenever th
 limits exclude some of that message's destinations. A snapshot has a total limit of 32,000
 destination details.
 The error `membership_ended_unconfirmed` indicates that an already dispatched copy may have
-reached a member at the cutoff. A post to a remote group can have `submission` with the same
+reached a member at the cutoff. `message_deleted` means a queued copy was canceled before it was
+sent; `message_deleted_unconfirmed` means it may have arrived. A post to a remote group can have `submission` with the same
 shape to report the group home's acknowledgement. `status_revision`, when present, orders
 changes to these fields and the message's visible reply link. Page through history by passing the
 message's `seq` to `--before`.
@@ -1001,6 +1037,8 @@ missing store, returns `conversation_not_found` (exit 3).
   200 `updates`. Each update names the existing message `id`, `conversation_id` and `seq` and
   gives its current `parent_id`, `group_position`, `submission`, and when present
   `deliveries`, `deliveries_truncated` and `status_revision`. Apply the update to that message.
+  A deleted message's update has `deleted: true` and the replacement `body`; drop the text you
+  loaded earlier. A deletion also sends a fresh `snapshot`.
   After reconnecting, fetch current state for already-loaded messages with `admin message-status`.
 - The stream ends with exit 0 when standard input closes. A store that stays busy (locked) for
   30 seconds ends it with a `store_unavailable` error object and exit 1; a store written by a

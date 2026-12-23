@@ -552,7 +552,16 @@ def test_admin_help_lists_its_actions(capsys: pytest.CaptureFixture[str]) -> Non
         for line in help_text(capsys, "admin", "--help").splitlines()
         if line[:4] == " " * 4
     ]
-    assert listed == ["redact", "audit", "conversations", "history", "message-status", "watch"]
+    assert listed == [
+        "redact",
+        "delete",
+        "deletion",
+        "audit",
+        "conversations",
+        "history",
+        "message-status",
+        "watch",
+    ]
 
 
 @pytest.mark.usefixtures("scenario")

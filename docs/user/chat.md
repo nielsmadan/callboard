@@ -682,6 +682,39 @@ utu        idle  pending  -
 `ping` is the level the recipient was rung at, and `state` the bellhop state of that ping.
 `receipts` and `inbox` first refresh recent pings with one `bellhop status` call.
 
+## Deleting a message you sent
+
+```
+$ echo "posted in the wrong conversation" | callboard delete cb_3e12ecfa07cf
+deleted: cb_3e12ecfa07cf from enki in dm:enki:nanna deleted by enki at 2026-11-13T23:41:02Z: posted in the wrong conversation
+```
+
+Everyone who reads the conversation then sees:
+
+```
+cb_3e12ecfa07cf  2026-11-13T23:38:10Z  enki: [deleted]
+  by enki at 2026-11-13T23:41:02Z: posted in the wrong conversation
+```
+
+- `delete` acts as the handle of the session it runs in, and only on messages that handle sent. It
+  refuses `--as` and `CALLBOARD_AS`. For other messages see [Admin](admin.md#deleting-one-message).
+- The reason comes from stdin, or from a prompt at a terminal. It is required, at most 500 characters,
+  and kept permanently where everyone in the conversation can read it. Say why without quoting the
+  message, and never paste a secret. A reason that contains the whole message is refused, so a very
+  short message may need a differently worded reason.
+- [Screening](security.md) must be on, and has to allow the reason. It cannot prove that a reason
+  quotes no part of the message.
+- The ID, replies, receipts, subject and attachments stay. Deleting again returns the first result.
+- This is not a recall. Text already delivered stays in the recipient's session, its transcript,
+  Bellhop, paired machines and backups. An earlier notice about a reply in the thread may have
+  quoted the message's first line. A viewer may keep text it already loaded.
+- Local agents known to have received the text get one notice with the message ID and no reason. It
+  does not start a stopped agent. If a notice fails, the command still succeeds and points to
+  `callboard admin deletion <id>` for the local operator.
+- A copy still queued for a paired machine is canceled. Replies queued behind it are sent without the
+  link to it.
+- There is no edit and no undo.
+
 ## Attachments
 
 ```

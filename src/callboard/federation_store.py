@@ -6,13 +6,16 @@ from time import time
 from typing import cast
 
 from callboard.errors import CallboardError
-from callboard.federation_wire import READ_ACK, Origin, ReadAck, decode_origin
+from callboard.federation_wire import DELIVER_DM, READ_ACK, Origin, ReadAck, decode_origin
 from callboard.group_wire import (
     GROUP_CHANGE,
     GROUP_EVENT,
     GROUP_READ,
     GROUP_REPORT,
+    GROUP_SUBMIT,
     MEMBERSHIP_ENDED_UNCONFIRMED,
+    MESSAGE_DELETED,
+    MESSAGE_DELETED_UNCONFIRMED,
     GroupKey,
     GroupMembership,
     GroupRead,
@@ -260,6 +263,14 @@ def enqueue_reads(
             )
 
 
+def _waits_on_parent(request: Request) -> bool:
+    if request.operation == DELIVER_DM:
+        return request.payload["parent"] is not None
+    if request.operation == GROUP_SUBMIT:
+        return cast(dict[str, object], request.payload["post"])["parent"] is not None
+    return True
+
+
 def next_work(
     conn: sqlite3.Connection, peer: str, attempted: Sequence[int], *, receipts: bool | None = None
 ) -> Work | None:
@@ -292,16 +303,22 @@ def next_work(
     ).fetchone()
     if row is None:
         return None
+    request = Request(row["operation"], json.loads(row["payload"]))
     return Work(
         row["seq"],
-        Request(row["operation"], json.loads(row["payload"])),
+        request,
         None if row["message_id"] is None else DeliveryKey(row["message_id"], row["recipient"]),
-        row["parent_state"],
+        row["parent_state"] if _waits_on_parent(request) else None,
         row["submission"],
     )
 
 
-def claim_group_delivery(conn: sqlite3.Connection, work: Work) -> bool:
+def claim_work(conn: sqlite3.Connection, work: Work) -> bool:
+    if work.delivery is None:
+        return (
+            conn.execute("SELECT 1 FROM federation_outbox WHERE seq = ?", (work.seq,)).fetchone()
+            is not None
+        )
     with durable_write(conn):
         claimed = conn.execute(
             """UPDATE federation_deliveries SET dispatch = 'started'
@@ -386,15 +403,28 @@ def _settle_canceled_copy(
     return settled.rowcount == 1
 
 
+def _settle_canceled_submission(
+    conn: sqlite3.Connection, message_id: str, error: str | None
+) -> bool:
+    settled = conn.execute(
+        "UPDATE group_posts SET submission = ?, error = ? WHERE message_id = ? AND error = ?",
+        (
+            "received" if error is None else "failed",
+            error,
+            message_id,
+            MESSAGE_DELETED_UNCONFIRMED,
+        ),
+    )
+    return settled.rowcount == 1
+
+
 def settle_work(conn: sqlite3.Connection, work: Work, error: str | None = None) -> bool:
     with durable_write(conn):
         removed = conn.execute("DELETE FROM federation_outbox WHERE seq = ?", (work.seq,))
         if removed.rowcount == 0:
-            return (
-                work.request.operation == GROUP_EVENT
-                and work.delivery is not None
-                and _settle_canceled_copy(conn, work.delivery, error)
-            )
+            if work.submission is not None:
+                return _settle_canceled_submission(conn, work.submission, error)
+            return work.delivery is not None and _settle_canceled_copy(conn, work.delivery, error)
         if work.delivery is not None:
             if error is None:
                 _mark_received(conn, work.delivery)
@@ -468,6 +498,92 @@ def cancel_group_deliveries(conn: sqlite3.Connection, group: GroupKey, recipient
             (row["message_id"], recipient),
         )
         report_group_delivery(conn, DeliveryKey(row["message_id"], recipient))
+
+
+@dataclass(frozen=True)
+class CanceledPayloads:
+    count: int
+    unidentified: int
+    never_sent: frozenset[str]
+    peers: frozenset[str]
+
+
+def _payload_origin(row: sqlite3.Row) -> tuple[object, object] | None:
+    try:
+        payload = json.loads(row["payload"])
+        wire = (payload if row["operation"] == DELIVER_DM else payload["post"])["origin"]
+        return wire["machine"], wire["id"]
+    except (ValueError, TypeError, KeyError):
+        return None
+
+
+def _message_payloads(conn: sqlite3.Connection, message_id: str) -> tuple[list[sqlite3.Row], int]:
+    origin = message_origin(conn, message_id)
+    selected: list[sqlite3.Row] = []
+    unidentified = 0
+    for row in conn.execute(
+        "SELECT seq, peer, operation, payload, message_id, recipient, submission"
+        " FROM federation_outbox WHERE operation IN (?, ?, ?)",
+        (DELIVER_DM, GROUP_SUBMIT, GROUP_EVENT),
+    ):
+        owner = row["message_id"] or row["submission"]
+        if owner is not None:
+            if owner == message_id:
+                selected.append(row)
+            continue
+        found = _payload_origin(row)
+        if found is None or (
+            origin is None
+            and conn.execute(
+                "SELECT 1 FROM message_origins WHERE machine = ? AND wire_id = ?",
+                (str(found[0]), str(found[1])),
+            ).fetchone()
+            is None
+        ):
+            unidentified += 1
+        elif origin is not None and found == (origin.machine, origin.id):
+            selected.append(row)
+    return selected, unidentified
+
+
+def _detach_waiting_replies(conn: sqlite3.Connection, message_id: str) -> None:
+    for operation, path in ((DELIVER_DM, "$.parent"), (GROUP_SUBMIT, "$.post.parent")):
+        conn.execute(
+            """UPDATE federation_outbox SET payload = json_set(payload, ?, json('null'))
+               WHERE operation = ? AND coalesce(message_id, submission) IN (
+                 SELECT id FROM messages WHERE parent_id = ?
+               )""",
+            (path, operation, message_id),
+        )
+
+
+def cancel_message_work(conn: sqlite3.Connection, message_id: str) -> CanceledPayloads:
+    selected, unidentified = _message_payloads(conn, message_id)
+    conn.executemany(
+        "DELETE FROM federation_outbox WHERE seq = ?", [(row["seq"],) for row in selected]
+    )
+    canceled = conn.execute(
+        """UPDATE federation_deliveries SET state = 'failed',
+             error = CASE dispatch WHEN 'started' THEN ? ELSE ? END,
+             dispatch = CASE dispatch WHEN 'started' THEN 'canceled' END
+           WHERE message_id = ? AND state = 'queued' RETURNING recipient, dispatch""",
+        (MESSAGE_DELETED_UNCONFIRMED, MESSAGE_DELETED, message_id),
+    ).fetchall()
+    submitted = conn.execute(
+        "UPDATE group_posts SET submission = 'failed', error = ?"
+        " WHERE message_id = ? AND submission = 'queued'",
+        (MESSAGE_DELETED_UNCONFIRMED, message_id),
+    )
+    if canceled or submitted.rowcount:
+        _detach_waiting_replies(conn, message_id)
+    for row in canceled:
+        report_group_delivery(conn, DeliveryKey(message_id, row["recipient"]))
+    return CanceledPayloads(
+        len(selected),
+        unidentified,
+        frozenset(row["recipient"] for row in canceled if row["dispatch"] is None),
+        frozenset(row["peer"] for row in selected),
+    )
 
 
 def record_remote_read(conn: sqlite3.Connection, ack: ReadAck, peer: str, message_id: str) -> bool:

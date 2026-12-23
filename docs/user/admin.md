@@ -45,7 +45,7 @@ Before applying, the operator must establish and maintain a maintenance window:
    and verify before reopening. Restart fresh processes using the tested redaction-aware Callboard
    revision and a compatible schema.
 
-Apply supports schema versions 20 and 21; version 20 upgrades to 21 in the redaction transaction.
+Apply supports schema versions 20 to 22; version 20 upgrades to 21 in the redaction transaction.
 Older schemas must be upgraded before apply. Preview was tested with schemas 6, 7, 20 and 21;
 newer-than-supported schemas are refused. Other write-opening commands also migrate the store.
 Callboard 0.3.0, 0.4.0 and 0.5.0 cannot read schema 21. Restoring a pre-redaction backup can
@@ -66,6 +66,57 @@ verification is partial. A repeat verifies the tombstone and queue, but cannot r
 original-body scan. Attachments are not removed.
 Notifications, remote peers, cached output, backups, SQLite WAL and free pages are outside this
 verification; logical redaction is not physical erasure or recall of delivered content.
+
+A message removed with `callboard delete <id>` or `callboard admin delete <id>` cannot be redacted, because
+its original text is gone. The preview and the apply both report `message_deleted`.
+
+## Deleting one message
+
+`callboard admin delete MESSAGE_ID --acknowledge-operator` deletes any one message while the store
+is in use. It follows the rules in [Chat](chat.md#deleting-a-message-you-sent) for the reason,
+screening and what stays. The flag is your statement that you act as the local operator. Callboard
+does not check who you are, and the record says `operator` and names nobody.
+
+```
+$ echo "posted in the wrong conversation" | callboard admin delete cb_3e12ecfa07cf --acknowledge-operator
+deleted: cb_3e12ecfa07cf from enki in dm:enki:nanna deleted by (local operator) at 2026-11-13T23:41:02Z: posted in the wrong conversation
+queued copies canceled: 0
+peer locations: none recorded
+  nanna  known (read); bellhop copy bh_775d2d2b02e9; notice stored
+```
+
+`callboard admin deletion MESSAGE_ID` prints the same record and cleanup list later, even after the
+group is gone. Without an ID it lists the latest deletions, 50 unless `--limit` says otherwise. The
+record cannot be changed or removed. It holds no original text.
+
+| Evidence | What it means |
+| --- | --- |
+| `known` | The recipient read the message (`read`), or a ring with its full text was confirmed (`inline_ring`, or `inline_ring_late` if confirmed after the deletion). |
+| `uncertain` | They may have it: they were sent a pointer (`pointer_only`), a ring never settled (`ring_unsettled`), or a paired machine may hold it (`peer_copy`). |
+| `none` | No copy was recorded: they were not rung (`not_rung`), Bellhop refused the ring (`ring_failed`), or the queued copy was never sent (`canceled_before_send`). |
+
+`history`, `search` and `read --peek` record nothing, so `none` does not prove that nobody saw it.
+A paired machine is always `uncertain` unless it reported a read.
+
+Only `known` recipients on this machine are notified. A notice's state is one of:
+
+- `stored`: Bellhop accepted it. That does not mean it was read.
+- `refused`: Bellhop refused it.
+- `skipped`: nothing was sent. The handle has no local agent (`no_local_agent`), now belongs to
+  another session (`handle_rebound`), has a receipt from before schema 22 (`holder_unknown`), or the
+  notice was over seven days old (`expired`).
+- `uncertain`: it may have been sent. `callboard doctor --reping` retries it with the same key for
+  seven days. A `key_mismatch` is not retried.
+
+What a deletion leaves for you to clean up:
+
+- Sessions, transcripts, Bellhop messages, paired machines, chat relays and backups keep their copies.
+- Mail subjects, conversation descriptions and attachments stay, as does the origin
+  fingerprint Callboard needs to recognise a repeated delivery.
+- SQLite free pages and the WAL can hold the old text.
+- A queued payload that could not be tied to a message is counted as unidentified and left queued.
+
+A redacted message cannot be deleted; the command reports `message_redacted`.
 
 ## Reviewing screening events
 

@@ -112,6 +112,7 @@ def _message_fields(
         "conversation_id": item.conversation_id,
         "sender": item.sender,
         **({"flagged": True} if item.flagged else {}),
+        **({"deleted": True} if item.deleted else {}),
         "body": item.body,
         "parent_id": item.parent_id,
         "created_at": item.created_at,
@@ -366,6 +367,7 @@ def message_update_json(item: MessageUpdate) -> dict[str, object]:
         "group_position": item.group_position,
         "submission": delivery_json(item.submission),
         **_status_json(item.status),
+        **({} if item.tombstone is None else {"deleted": True, "body": item.tombstone}),
     }
 
 

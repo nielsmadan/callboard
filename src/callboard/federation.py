@@ -16,7 +16,7 @@ from callboard.federation_store import (
     MembershipRejection,
     Work,
     check_screening_refusal,
-    claim_group_delivery,
+    claim_work,
     defer_work,
     enqueue,
     find_origin,
@@ -271,7 +271,7 @@ def drain_peer(
         ack = (
             group_accepted(request) if request.operation in GROUP_OPERATIONS else accepted(request)
         )
-        if grouped and work.delivery is not None and not claim_group_delivery(conn, work):
+        if not claim_work(conn, work):
             continue
         try:
             reply = send(peer, machine, request.operation, request.payload)

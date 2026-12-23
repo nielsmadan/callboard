@@ -20,7 +20,9 @@ type Code = Literal[
     "interrupted",
     "invalid_config",
     "invalid_environment",
+    "message_deleted",
     "message_not_found",
+    "message_redacted",
     "no_active_recipients",
     "not_a_member",
     "not_in_session",
@@ -51,7 +53,9 @@ GROUP_CLOSED: Code = "group_closed"
 GROUP_EXISTS: Code = "group_exists"
 GROUP_LIMIT: Code = "group_limit"
 HANDLE_TAKEN: Code = "handle_taken"
+MESSAGE_DELETED: Code = "message_deleted"
 MESSAGE_NOT_FOUND: Code = "message_not_found"
+MESSAGE_REDACTED: Code = "message_redacted"
 NO_ACTIVE_RECIPIENTS: Code = "no_active_recipients"
 NOT_A_MEMBER: Code = "not_a_member"
 INTERNAL_ERROR: Code = "internal_error"
@@ -92,7 +96,9 @@ EXIT_CODES: Mapping[Code, int] = MappingProxyType(
         GROUP_EXISTS: FAILURE_EXIT,
         GROUP_LIMIT: FAILURE_EXIT,
         HANDLE_TAKEN: FAILURE_EXIT,
+        MESSAGE_DELETED: FAILURE_EXIT,
         MESSAGE_NOT_FOUND: NOT_FOUND_EXIT,
+        MESSAGE_REDACTED: FAILURE_EXIT,
         NO_ACTIVE_RECIPIENTS: FAILURE_EXIT,
         NOT_A_MEMBER: NOT_FOUND_EXIT,
         INTERNAL_ERROR: FAILURE_EXIT,

@@ -27,8 +27,10 @@ from callboard.models import (
 )
 from callboard.receipts import delivery_details
 from callboard.store import (
+    DELETION_SCHEMA_VERSION,
     has_aliases,
     has_archive,
+    has_deletions,
     has_description,
     has_screening_audit,
     read_transaction,
@@ -107,6 +109,7 @@ class _Scope:
         self.shared_groups = self.version >= SHARED_GROUP_SCHEMA
         self.revisioned = self.version >= OBSERVER_JOURNAL_SCHEMA
         self.compact_admission = self.version >= COMPACT_ADMISSION_SCHEMA
+        self.deletions = self.version >= DELETION_SCHEMA_VERSION
 
     @property
     def group_placement(self) -> str:
@@ -115,6 +118,8 @@ class _Scope:
     @property
     def message_fields(self) -> str:
         revision = ", j.revision" if self.revisioned else ""
+        if self.deletions:
+            revision += ", CASE WHEN m.deleted_at IS NOT NULL THEN m.body END AS tombstone"
         audience = "group_post_audience" if self.compact_admission else "group_audience"
         group = _GROUP_FIELDS.format(audience=audience) if self.shared_groups else ""
         return group + revision
@@ -371,7 +376,8 @@ def _fingerprint(conn: sqlite3.Connection) -> str:
         if has_aliases(conn)
         else ()
     )
-    for rows in (conversations, firsts, members, aliases):
+    deleted = conn.execute("SELECT count(*) FROM message_deletions") if has_deletions(conn) else ()
+    for rows in (conversations, firsts, members, aliases, deleted):
         digest.update(json.dumps([[*row] for row in rows]).encode())
     return digest.hexdigest()
 
@@ -459,6 +465,7 @@ def _updates(
             if row["submission"] is None
             else Delivery(row["submission"], row["submission_error"]),
             statuses[row["id"]],
+            row["tombstone"] if scope.deletions else None,
         )
         for row in rows
     )

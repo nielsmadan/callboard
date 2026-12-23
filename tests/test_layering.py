@@ -19,7 +19,7 @@ LAYERS: tuple[tuple[str, ...], ...] = (
     ("federation_store", "group_store"),
     ("receipts", "attachments", "threads"),
     ("messages",),
-    ("federation", "groups", "mail", "ping", "observe"),
+    ("deletion", "federation", "groups", "mail", "ping", "observe"),
     ("cli",),
     ("__main__",),
 )
@@ -69,6 +69,7 @@ IMPORTS_ALLOWED: Mapping[str, frozenset[str]] = {
             "threads",
         }
     ),
+    "deletion": frozenset({"errors", "federation_store", "models", "store"}),
     "federation": frozenset(
         {
             "config",
@@ -123,6 +124,7 @@ IMPORTS_ALLOWED: Mapping[str, frozenset[str]] = {
             "codes",
             "config",
             "conversations",
+            "deletion",
             "mail",
             "errors",
             "federation",
@@ -161,11 +163,12 @@ SIBLING_IMPORTS_ALLOWED: Mapping[str, Mapping[str, frozenset[str]]] = {
         "context": frozenset(),
         "commands": frozenset({"context", "presentation", "rendering"}),
         "contacts": frozenset({"context", "presentation"}),
+        "deletion": frozenset({"context", "presentation"}),
         "doctor": frozenset({"presentation"}),
         "federation": frozenset({"context", "federation_setup", "presentation"}),
         "federation_setup": frozenset(),
         "log": frozenset({"presentation"}),
-        "admin": frozenset({"presentation", "redaction", "rendering"}),
+        "admin": frozenset({"deletion", "presentation", "redaction", "rendering"}),
         "chat": frozenset({"context", "presentation", "rendering"}),
         "reading": frozenset({"context", "invitations", "presentation", "rendering"}),
         "security": frozenset({"parsing", "presentation"}),
@@ -177,6 +180,7 @@ SIBLING_IMPORTS_ALLOWED: Mapping[str, Mapping[str, frozenset[str]]] = {
                 "chat",
                 "commands",
                 "contacts",
+                "deletion",
                 "doctor",
                 "federation",
                 "invitations",

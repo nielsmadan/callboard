@@ -187,7 +187,10 @@ def mark_read(
     if not message_ids:
         return
     changed = conn.execute(
-        "UPDATE receipts SET read_at = ?"
+        "UPDATE receipts SET read_at = ?, holder_route ="
+        " CASE WHEN EXISTS (SELECT 1 FROM messages WHERE id = receipts.message_id"
+        " AND deleted_at IS NOT NULL) THEN holder_route"
+        " ELSE (SELECT route FROM participants WHERE handle = receipts.recipient) END"
         " WHERE message_id IN (SELECT value FROM json_each(?)) AND recipient = ?"
         " AND read_at IS NULL RETURNING message_id",
         (now, json.dumps(message_ids), recipient),

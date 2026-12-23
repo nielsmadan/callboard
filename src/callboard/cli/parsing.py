@@ -22,8 +22,8 @@ class _Parser(argparse.ArgumentParser):
 AS_HELP = "act as this handle"
 ATTENTION_LEVELS = ("all", "mentions", "mute")
 SECURITY_CONSENT = (
-    "send message subjects, bodies, attachment filenames, group descriptions and away notes"
-    " to the screening provider"
+    "send message subjects, bodies, attachment filenames, group descriptions, away notes"
+    " and deletion reasons to the screening provider"
 )
 DESCRIBE_DASH_HINT = (
     "; a TEXT that starts with '-' goes after --, as in: callboard group describe ops -- -x"
@@ -332,6 +332,16 @@ def _add_chat(commands: "argparse._SubParsersAction[_Parser]") -> None:
     )
     send.add_argument("--json", action="store_true", help="print one JSON object")
     _add_mail(commands)
+    delete = commands.add_parser(
+        "delete",
+        parents=[_rejected_as()],
+        help="delete one message you sent; the reason is read from stdin",
+        description="Delete one message this session's handle sent from this machine. The reason is"
+        " read from stdin, screened and kept permanently; do not quote the message or paste"
+        " secrets. Copies already delivered are not recalled.",
+    )
+    delete.add_argument("message_id", metavar="MESSAGE_ID", help="the exact cb_… id")
+    delete.add_argument("--json", action="store_true", help="print one JSON object")
 
 
 def _add_threading(parser: argparse.ArgumentParser, where: str) -> None:
@@ -499,7 +509,7 @@ def _add_admin(commands: "argparse._SubParsersAction[_Parser]") -> None:
     admin = commands.add_parser(
         "admin",
         parents=[_rejected_as()],
-        description="Inspect the local store or redact one message. Nothing is marked read.",
+        description="Inspect the local store, or redact or delete one message. Nothing is marked read.",
     )
     actions = admin.add_subparsers(dest="action", metavar="ACTION", parser_class=_Parser)
     actions.required = True
@@ -512,6 +522,35 @@ def _add_admin(commands: "argparse._SubParsersAction[_Parser]") -> None:
         help="attest that maintenance and quiescence are in effect",
     )
     redact.add_argument("--json", action="store_true", help="print one JSON object")
+    delete = actions.add_parser(
+        "delete",
+        parents=[_rejected_as()],
+        help="delete one message as the local operator",
+        description="Delete any one message as this store's local operator. The reason is read from"
+        " stdin, screened and kept permanently; do not quote the message or paste secrets."
+        " Callboard does not verify who runs this command.",
+    )
+    delete.add_argument("message_id", metavar="MESSAGE_ID", help="the exact cb_… id")
+    delete.add_argument(
+        "--acknowledge-operator",
+        action="store_true",
+        help="attest that you act as this store's local operator",
+    )
+    delete.add_argument("--json", action="store_true", help="print one JSON object")
+    deletion = actions.add_parser(
+        "deletion",
+        parents=[_rejected_as()],
+        help="show deletion records and cleanup lists",
+    )
+    deletion.add_argument("message_id", nargs="?", metavar="MESSAGE_ID")
+    deletion.add_argument(
+        "--limit",
+        type=_within(MAX_ADMIN_LIMIT),
+        default=50,
+        metavar="N",
+        help=f"how many deletions to list, at most {MAX_ADMIN_LIMIT}",
+    )
+    deletion.add_argument("--json", action="store_true", help="print one JSON object")
     audit = actions.add_parser(
         "audit", parents=[_rejected_as()], help="list recent message screening events"
     )
@@ -656,6 +695,8 @@ PRIVATE_COMMANDS = (
     ("group", "describe"),
     ("away",),
     ("admin", "redact"),
+    ("delete",),
+    ("admin", "delete"),
 )
 
 

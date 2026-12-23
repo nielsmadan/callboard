@@ -74,6 +74,7 @@ def message_of(row: sqlite3.Row) -> Message:
         group_position=row["group_position"] if "group_position" in columns else None,
         submission=None if state is None else Delivery(state, row["submission_error"]),
         thread_id=_thread_of(row, columns),
+        deleted="deleted_at" in columns and row["deleted_at"] is not None,
     )
 
 

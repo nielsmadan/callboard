@@ -80,6 +80,7 @@ callboard contacts [--include-archived] [--no-probe] [--json]   # direct corresp
 callboard search [query] [--in REF] [--from HANDLE] [--since DAY] [--before DAY|MESSAGE] [--after MESSAGE] [--mentions HANDLE] [--replies-to HANDLE] [--has-attachment] [--include-archived] [--limit N] [--json]
 callboard archive|restore <conversation-id> --as <human> [--json]   # hide or bring back; a human only
 callboard receipts <message-or-invitation-id> [--json]
+callboard delete <message-id> [--json] < reason.txt   # withdraw one message you sent; the reason is kept
 callboard attachment get <attachment-id> [--out PATH] [--json]   # print the stored path, or copy it
 callboard doctor [--reping] [--prune] [--json]    # check the store, data directory, bellhop, routes and config
 callboard doctor --reclaim-handle HANDLE [--json] # inspect designation and enrollment
@@ -87,6 +88,8 @@ callboard log [TEXT...] [-n N] [--errors] [--json] # what callboard did lately, 
 callboard security setup --mode MODE --model MODEL --helper PATH --consent  # decisions or llm
 callboard admin audit [--limit N] [--json]        # flags, rejections and checker errors
 callboard admin redact MESSAGE_ID [--apply --acknowledge-maintenance] [--json] # preview or redact one local message
+callboard admin delete MESSAGE_ID --acknowledge-operator [--json] < reason.txt   # delete any one message
+callboard admin deletion [MESSAGE_ID] [--limit N] [--json]   # deletion records and cleanup lists
 callboard federation sync [PEER] [--json]        # retry notices, refresh directories and drain outgoing work
 callboard admin conversations [--include-archived] [--json]   # every active local conversation
 callboard --version
@@ -124,14 +127,15 @@ conversation (`callboard archive group:ops --as <human>`), which moves it out of
 listings and searches but keeps its history, and restore it later. See [Admin](docs/user/admin.md).
 The local operator can preview a single-message redaction or apply it during maintenance with
 `callboard admin redact MESSAGE_ID`;
-the admin guide describes its verification limits.
+the admin guide describes its verification limits. `callboard admin delete <id>` withdraws a message in
+ordinary use and lists the copies it cannot reach.
 
 ## Message screening
 
 Callboard can check every new DM, group message, mail and mail reply through Camlock before
 delivery. You choose the model and two score thresholds. A flag delivers a warning and keeps
 the message unread. A rejection blocks delivery and leaves an audit record. Screening requires
-opt-in because message text, attachment names, group descriptions and away notes go to OpenRouter and the model provider.
+opt-in because message text, attachment names, group descriptions, away notes and deletion reasons go to OpenRouter and the model provider.
 See the [setup and threshold guide](docs/user/security.md).
 
 ## The app

@@ -7,7 +7,7 @@ import sys
 from collections.abc import Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -2345,3 +2345,230 @@ def test_federation_outbound_with_group_writable_data_ancestor(
         assert [item["body"] for item in studio.history("sam")] == ["harmless synthetic message"]
     finally:
         ancestor.chmod(previous)
+
+
+DELETED = "message_deleted"
+DELETED_UNCONFIRMED = "message_deleted_unconfirmed"
+
+
+@pytest.fixture
+def allowed(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        "callboard.cli.context.screen",
+        lambda *_: ScreenResult("allow", "test/model", 0.01, "instruction_subversion"),
+    )
+
+
+def _delete(node: Machine, message_id: str) -> dict[str, Any]:
+    if "[security]" not in node.config.read_text(encoding="utf-8"):
+        _enable_receiver_screening(node)
+    acting = replace(node, runtime=replace(node.runtime, stdin=lambda: "sent by mistake"))
+    acting.ok("admin", "delete", message_id, "--acknowledge-operator")
+    found: dict[str, Any] = node.ok("admin", "deletion", message_id)["deletion"]
+    return found
+
+
+def _bodies(frames: Sequence[Frame]) -> str:
+    return json.dumps([frame.request.payload for frame in frames])
+
+
+@pytest.mark.usefixtures("allowed")
+@pytest.mark.parametrize("target", ["dm", "home-group", "replica-group"])
+def test_deleting_a_queued_message_cancels_it_and_still_sends_waiting_replies(
+    nodes: tuple[Network, Machine, Machine, Machine], target: str
+) -> None:
+    network, home, studio, _ = nodes
+    _create(home, "studio/sam")
+    home.ok("federation", "sync")
+    source, dest = (studio, home) if target == "replica-group" else (home, studio)
+    argv = {
+        "dm": ("dm", "studio/sam"),
+        "home-group": ("group", "send", "ops"),
+        "replica-group": ("group", "send", "laptop/ops"),
+    }[target]
+    withdrawn = source.as_("sam", *argv, "synthetic canary")["message"]["id"]
+    source.as_("sam", *argv, "unrelated reply", "--reply-to", withdrawn)
+    source.as_("sam", *argv, "unrelated message")
+    found = _delete(source, withdrawn)
+    assert found["queued_canceled"] == 1
+    assert found["queued_unidentified"] == 0
+    assert "synthetic canary" not in json.dumps(
+        source.rows("SELECT payload FROM federation_outbox")
+    )
+    network.frames.clear()
+    source.ok("federation", "sync")
+    assert "synthetic canary" not in _bodies(network.frames)
+    assert [
+        body for (body,) in dest.rows("SELECT body FROM messages ORDER BY seq") if "un" in body
+    ] == ["unrelated reply", "unrelated message"]
+    source.ok("federation", "sync")
+    assert source.rows("SELECT count(*) FROM federation_outbox") == [(0,)]
+
+
+@pytest.mark.usefixtures("allowed")
+def test_a_copy_never_sent_is_told_apart_from_one_that_may_have_arrived(
+    nodes: tuple[Network, Machine, Machine, Machine],
+) -> None:
+    network, home, studio, _ = nodes
+    unsent = home.as_("sam", "dm", "studio/sam", "never sent")["message"]["id"]
+    (first,) = _delete(home, unsent)["recipients"]
+    assert (first["evidence"], first["detail"], first["notice"]) == (
+        "none",
+        "canceled_before_send",
+        None,
+    )
+    assert home.rows("SELECT state, error FROM federation_deliveries") == [("failed", DELETED)]
+
+    network.lose_next_ack = "deliver_dm"
+    arrived = home.as_("sam", "dm", "studio/sam", "arrived without an answer")["message"]["id"]
+    home.call("federation", "sync")
+    found = _delete(home, arrived)
+    (second,) = found["recipients"]
+    assert (second["evidence"], second["detail"]) == ("uncertain", "peer_copy")
+    assert found["peer_locations"] == ["studio"]
+    assert home.rows(
+        "SELECT state, error, dispatch FROM federation_deliveries WHERE message_id = ?", arrived
+    ) == [("failed", DELETED_UNCONFIRMED, "canceled")]
+    assert [body for (body,) in studio.rows("SELECT body FROM messages")] == [
+        "arrived without an answer"
+    ]
+
+
+@pytest.mark.usefixtures("allowed")
+@pytest.mark.parametrize("target", ["dm", "home-group", "replica-group"])
+def test_deleting_during_the_exchange_records_the_late_acknowledgement(
+    nodes: tuple[Network, Machine, Machine, Machine],
+    monkeypatch: pytest.MonkeyPatch,
+    target: str,
+) -> None:
+    network, home, studio, _ = nodes
+    _create(home, "studio/sam")
+    home.ok("federation", "sync")
+    source = studio if target == "replica-group" else home
+    argv = {
+        "dm": ("dm", "studio/sam"),
+        "home-group": ("group", "send", "ops"),
+        "replica-group": ("group", "send", "laptop/ops"),
+    }[target]
+    operation = {"dm": "deliver_dm", "home-group": GROUP_EVENT, "replica-group": GROUP_SUBMIT}
+    sent = source.as_("sam", *argv, "synthetic canary")["message"]["id"]
+    real = network.exchange
+    seen: list[dict[str, Any]] = []
+
+    def delete_midway(peer: Peer, machine: str, name: str, *args: Any, **kw: Any) -> object:
+        reply = real(peer, machine, name, *args, **kw)
+        if name == operation[target] and not seen:
+            seen.append(_delete(source, sent))
+        return reply
+
+    monkeypatch.setattr("callboard.cli.federation.exchange", delete_midway)
+    source.ok("federation", "sync")
+    assert len(seen) == 1
+    assert [item["evidence"] for item in seen[0]["recipients"] if "/" in item["recipient"]] in (
+        ["uncertain"],
+        [],
+    )
+    table = "group_posts" if target == "replica-group" else "federation_deliveries"
+    column = "submission" if target == "replica-group" else "state"
+    assert source.rows(f"SELECT {column}, error FROM {table}") == [("received", None)]  # noqa: S608
+    assert "synthetic canary" not in json.dumps(source.rows("SELECT body FROM messages"))
+
+
+@pytest.mark.usefixtures("allowed")
+def test_a_deletion_before_the_send_claim_stops_the_original(
+    nodes: tuple[Network, Machine, Machine, Machine], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    network, home, studio, _ = nodes
+    sent = home.as_("sam", "dm", "studio/sam", "synthetic canary")["message"]["id"]
+    real = next_work
+
+    def delete_after_selection(*args: Any, **kwargs: Any) -> Work | None:
+        work = real(*args, **kwargs)
+        if work is not None and work.request.operation == "deliver_dm":
+            _delete(home, sent)
+        return work
+
+    monkeypatch.setattr("callboard.federation.next_work", delete_after_selection)
+    network.frames.clear()
+    home.ok("federation", "sync")
+    assert "synthetic canary" not in _bodies(network.frames)
+    assert studio.rows("SELECT count(*) FROM messages") == [(0,)]
+
+
+@pytest.mark.usefixtures("allowed")
+@pytest.mark.parametrize("group", [False, True])
+def test_a_replayed_delivery_does_not_restore_a_deleted_message(
+    nodes: tuple[Network, Machine, Machine, Machine], group: bool
+) -> None:
+    network, home, studio, _ = nodes
+    _create(home, "studio/sam")
+    home.ok("federation", "sync")
+    argv = (
+        ("group", "send", "ops", "@studio/sam synthetic canary")
+        if group
+        else (
+            "dm",
+            "studio/sam",
+            "synthetic canary",
+        )
+    )
+    network.frames.clear()
+    home.as_("sam", *argv)
+    home.ok("federation", "sync")
+    ((local,),) = studio.rows("SELECT id FROM messages")
+    _delete(studio, local)
+    before = studio.rows("SELECT * FROM receipts")
+    for frame in [item for item in network.frames if item.dst == "studio"]:
+        if "synthetic canary" in json.dumps(frame.request.payload):
+            network.apply(frame.src, frame.dst, frame.request)
+    ((body,),) = studio.rows("SELECT body FROM messages")
+    assert body.startswith("[deleted]\nby the local operator")
+    assert studio.rows("SELECT * FROM receipts") == before
+    assert studio.rows("SELECT count(*) FROM message_deletions") == [(1,)]
+
+
+@pytest.mark.usefixtures("allowed")
+def test_a_new_member_of_a_replica_is_not_rung_for_a_deleted_post(
+    nodes: tuple[Network, Machine, Machine, Machine],
+) -> None:
+    network, home, studio, _ = nodes
+    studio.join("lee", "lee-route")
+    home.ok("federation", "sync")
+    _create(home, "studio/sam", "studio/lee")
+    home.ok("federation", "sync")
+    _send(home, "@studio/sam @studio/lee synthetic canary")
+    network.frames.clear()
+    held: list[Frame] = []
+    real = network.apply
+
+    def hold_lee(src: str, dst: str, request: Request) -> dict[str, object]:
+        if request.payload.get("recipient") == "studio/lee" and request.operation == GROUP_EVENT:
+            held.append(Frame(src, dst, request))
+            raise ExchangeError("temporary", "later", code="missing_parent")
+        return real(src, dst, request)
+
+    network.apply = hold_lee  # type: ignore[method-assign]
+    home.ok("federation", "sync")
+    ((local,),) = studio.rows("SELECT id FROM messages")
+    _delete(studio, local)
+    real(held[0].src, held[0].dst, held[0].request)
+    assert studio.rows("SELECT ping, ping_state FROM receipts WHERE recipient = 'lee'") == [
+        ("none", None)
+    ]
+
+
+@pytest.mark.usefixtures("allowed")
+def test_unidentified_queue_rows_are_reported_and_left_alone(
+    nodes: tuple[Network, Machine, Machine, Machine],
+) -> None:
+    _, home, _, _ = nodes
+    sent = home.as_("sam", "dm", "studio/sam", "synthetic canary")["message"]["id"]
+    with closing(open_store(home.store)) as conn:
+        conn.execute(
+            "INSERT INTO federation_outbox (peer, operation, payload)"
+            " VALUES ('studio', 'deliver_dm', 'not json')"
+        )
+    found = _delete(home, sent)
+    assert (found["queued_canceled"], found["queued_unidentified"]) == (1, 1)
+    assert found["peer_locations_complete"] is False
+    assert home.rows("SELECT payload FROM federation_outbox") == [("not json",)]

@@ -18,7 +18,7 @@ from callboard.identity import route_inventory, validate_handle
 from callboard.jsonout import error_payload, ok_payload
 from callboard.models import Participant, Runtime
 from callboard.paths import attachments_dir, config_path, data_dir, store_path
-from callboard.ping import ring_messages, ring_remote_messages
+from callboard.ping import ring_messages, ring_notices, ring_remote_messages
 from callboard.store import (
     MIGRATIONS,
     binding_guard,
@@ -143,17 +143,21 @@ def _epoch(stamp: str) -> float:
     return datetime.fromisoformat(stamp).timestamp()
 
 
-def _reping(runtime: Runtime, bell: Caller, federation: Federation | None) -> tuple[int, list[str]]:
+def _reping(
+    runtime: Runtime, bell: Caller, federation: Federation | None
+) -> tuple[int, int, list[str]]:
     path = config_path(runtime.env)
     with closing(open_store(store_path(runtime.env), check_same_thread=False)) as conn:
         now = runtime.clock()
         count, warnings = ring_messages(conn, None, bell, now)
+        notices, notice_warnings = ring_notices(conn, bell, runtime.clock())
+        warnings += notice_warnings
         if federation is not None:
             remote_count, remote_warnings = ring_remote_messages(
                 conn, federation, bell, runtime.clock(), reload=lambda: load_config(path).federation
             )
-            return count + remote_count, [*warnings, *remote_warnings]
-        return count, warnings
+            return count + remote_count, notices, [*warnings, *remote_warnings]
+        return count, notices, warnings
 
 
 def _prune(runtime: Runtime) -> Pruned:
@@ -319,12 +323,15 @@ def doctor(args: argparse.Namespace, runtime: Runtime) -> int:
     if args.reping:
         reping = _reping(runtime, bell, config.federation) if store_check.status == "ok" else None
         fields["repinged"] = None if reping is None else reping[0]
-        warnings = [] if reping is None else reping[1]
+        fields["deletion_notices"] = None if reping is None else reping[1]
+        warnings = [] if reping is None else reping[2]
         lines.append(
             "reping skipped; the store is not ok"
             if reping is None
             else f"re-rang {reping[0]} receipts"
         )
+        if reping is not None and reping[1]:
+            lines.append(f"sent {reping[1]} deletion notices")
         for warning in warnings:
             diagnostic(warning)
     if args.prune:

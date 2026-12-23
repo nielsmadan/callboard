@@ -178,6 +178,7 @@ class Message:
     group_position: int | None = None
     submission: Delivery | None = None
     thread_id: str | None = None
+    deleted: bool = False
 
 
 @dataclass(frozen=True)
@@ -223,6 +224,36 @@ class AuditOutcome:
     score: float | None = None
     category: str | None = None
     error_code: str | None = None
+
+
+type Evidence = Literal["known", "uncertain", "none"]
+type NoticeState = Literal["pending", "stored", "refused", "skipped", "uncertain"]
+
+
+@dataclass(frozen=True, kw_only=True)
+class Deletion:
+    message_id: str
+    conversation_id: str
+    sender: str
+    deleted_by: str | None
+    authority: Literal["sender", "operator"]
+    deleted_at: str
+    reason: str
+    queued_canceled: int
+    queued_unidentified: int
+    peer_locations: tuple[str, ...]
+    peer_locations_complete: bool
+
+
+@dataclass(frozen=True)
+class DeletionRecipient:
+    recipient: str
+    evidence: Evidence
+    detail: str
+    bellhop_copy: str | None
+    notice: NoticeState | None
+    notice_detail: str | None
+    notice_bellhop_id: str | None
 
 
 @dataclass(frozen=True)
@@ -362,6 +393,7 @@ class MessageUpdate:
     group_position: int | None
     submission: Delivery | None
     status: MessageStatus
+    tombstone: str | None = None
 
 
 @dataclass(frozen=True)
