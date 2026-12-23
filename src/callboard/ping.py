@@ -62,7 +62,10 @@ MISMATCH = (
 OUTCOME_UNKNOWN = "the outcome is unknown; callboard doctor --reping settles it"
 STATE_ORDER = "|pending|sending|sent|failed|confirmed|read|"
 REMOTE_RING_LIMIT = 64
-PENDING_RING = "r.ping != 'none' AND r.ping_state = 'pending' AND r.bellhop_id IS NULL"
+PENDING_RING = (
+    "r.ping != 'none' AND r.ping_state = 'pending' AND r.bellhop_id IS NULL"
+    " AND m.deleted_at IS NULL"
+)
 CURRENT_ADMISSION = """(NOT EXISTS (
     SELECT 1 FROM group_posts AS gp JOIN group_instances AS gi ON gi.id = gp.instance_id
     WHERE gp.message_id = r.message_id AND gi.shared
@@ -556,13 +559,16 @@ KEY_MISMATCH = "is already stored for"
 NOTICE_ROWS = """SELECT d.message_id, d.recipient, d.holder_route, d.notice, d.notice_detail,
   m.deleted_at,
   p.route, p.kind = 'agent' AND p.peer IS NULL AND p.pruned_at IS NULL AS reachable,
-  a.attention = 'mute' AS muted
+  a.attention = 'mute' AS muted, live.id IS NULL AS gone,
+  c.kind = 'group' AND a.handle IS NULL AS left_group
 FROM deletion_recipients AS d
 JOIN message_deletions AS m ON m.message_id = d.message_id
 LEFT JOIN participants AS p ON p.handle = d.recipient
 LEFT JOIN messages AS live ON live.id = d.message_id
-LEFT JOIN members AS a ON a.conversation_id = live.conversation_id AND a.handle = d.recipient
+LEFT JOIN conversations AS c ON c.id = live.conversation_id
+LEFT JOIN members AS a ON a.conversation_id = c.id AND a.handle = d.recipient
 WHERE d.notice IN ('pending', 'uncertain') AND d.notice_detail IS NOT 'key_mismatch'
+  AND (NOT :unsent OR d.notice = 'pending')
   AND (:message IS NULL OR d.message_id = :message)
 ORDER BY m.rowid, d.recipient"""
 
@@ -578,17 +584,22 @@ def _notice_obstacle(row: sqlite3.Row, oldest: str) -> str | None:
         return "holder_unknown"
     if row["holder_route"] != row["route"]:
         return "handle_rebound"
-    return "expired" if row["deleted_at"] < oldest else None
+    if row["gone"]:
+        return "group_deleted"
+    if row["left_group"]:
+        return "not_a_member"
+    return "expired" if row["notice"] == "uncertain" and row["deleted_at"] < oldest else None
 
 
 def _due_notices(
-    conn: sqlite3.Connection, message_id: str | None, now: str
+    conn: sqlite3.Connection, message_id: str | None, now: str, *, unsent: bool
 ) -> list[tuple[sqlite3.Row, Ring]]:
-    if conn.execute(NOTICE_ROWS, {"message": message_id}).fetchone() is None:
+    scope = {"message": message_id, "unsent": unsent}
+    if conn.execute(NOTICE_ROWS, scope).fetchone() is None:
         return []
     oldest = (datetime.fromisoformat(now) - NOTICE_WINDOW).strftime(STAMP)
     with write(conn):
-        rows = conn.execute(NOTICE_ROWS, {"message": message_id}).fetchall()
+        rows = conn.execute(NOTICE_ROWS, scope).fetchall()
         judged = [(row, _notice_obstacle(row, oldest)) for row in rows]
         conn.executemany(
             "UPDATE deletion_recipients SET notice_detail = ?,"
@@ -637,9 +648,14 @@ def _notice_outcome(row: sqlite3.Row, rung: Rung) -> tuple[str, str | None]:
 
 
 def ring_notices(
-    conn: sqlite3.Connection, caller: Caller, now: str, message_id: str | None = None
+    conn: sqlite3.Connection,
+    caller: Caller,
+    now: str,
+    message_id: str | None = None,
+    *,
+    unsent: bool = False,
 ) -> tuple[int, list[str]]:
-    due = _due_notices(conn, message_id, now)
+    due = _due_notices(conn, message_id, now, unsent=unsent)
     if not due:
         return 0, []
     cancel = threading.Event()
@@ -668,7 +684,12 @@ def ring_notices(
             ],
         )
     stored = sum(state == "stored" for state, *_ in outcomes)
-    return stored, [warning for rung in rungs for warning in rung.warnings]
+    return stored, [
+        f"a deletion notice for {row['message_id']} is {state} ({detail});"
+        f" callboard admin deletion {row['message_id']} lists it"
+        for state, detail, _, row in outcomes
+        if state not in {"pending", "stored"}
+    ]
 
 
 def _cutoff(now: str) -> str:
@@ -734,6 +755,18 @@ def refresh_invitation(
 
 
 def refresh(
+    conn: sqlite3.Connection,
+    scope: Literal["recipient", "message"],
+    value: str,
+    caller: Caller,
+    now: str,
+) -> list[str]:
+    warnings = _refresh_receipts(conn, scope, value, caller, now)
+    ring_notices(conn, caller, now, unsent=True)
+    return warnings
+
+
+def _refresh_receipts(
     conn: sqlite3.Connection,
     scope: Literal["recipient", "message"],
     value: str,

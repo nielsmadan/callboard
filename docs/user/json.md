@@ -38,7 +38,7 @@ in this envelope too, whenever `--json` appears on the command line.
 | Exit | Meaning | `error.code` values |
 |---|---|---|
 | 0 | ok | — |
-| 1 | failure | `attachment_missing`, `bellhop_failed`, `doctor_failed`, `federation_failed`, `group_closed`, `group_exists`, `group_limit`, `handle_taken`, `internal_error`, `invalid_environment`, `no_active_recipients`, `outbox_capacity`, `schema_too_new`, `screening_input_too_large`, `screening_rejected`, `screening_unavailable`, `store_unavailable` |
+| 1 | failure | `attachment_missing`, `bellhop_failed`, `doctor_failed`, `federation_failed`, `group_closed`, `group_exists`, `group_limit`, `handle_taken`, `internal_error`, `invalid_environment`, `message_deleted`, `message_redacted`, `no_active_recipients`, `outbox_capacity`, `schema_too_new`, `screening_input_too_large`, `screening_rejected`, `screening_unavailable`, `store_unavailable` |
 | 2 | usage | `invalid_config`, `usage` |
 | 3 | not found or ambiguous | `attachment_not_found`, `conversation_not_found`, `identity_ambiguous`, `identity_not_found`, `message_not_found`, `not_a_member`, `not_in_session`, `session_ambiguous`, `session_field_missing`, `session_not_found`, `unknown_handle` |
 | 4 | no usable route | — (callboard rings with `--or-hold`, so bellhop's exit 4 becomes a warning) |

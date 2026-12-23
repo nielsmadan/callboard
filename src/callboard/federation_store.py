@@ -565,6 +565,26 @@ def cancel_message_work(conn: sqlite3.Connection, message_id: str) -> CanceledPa
     )
 
 
+def record_late_copy(conn: sqlite3.Connection, message_id: str, reader: str, *, read: bool) -> None:
+    if "/" not in reader:
+        return
+    found = (
+        ("known", "peer_read_late", "skipped", "no_local_agent")
+        if read
+        else ("uncertain", "peer_copy", None, None)
+    )
+    conn.execute(
+        """INSERT INTO deletion_recipients
+             (message_id, recipient, evidence, detail, notice, notice_detail)
+           SELECT message_id, ?, ?, ?, ?, ? FROM message_deletions WHERE message_id = ?
+           ON CONFLICT (message_id, recipient) DO UPDATE SET evidence = excluded.evidence,
+             detail = excluded.detail, notice = excluded.notice,
+             notice_detail = excluded.notice_detail
+           WHERE evidence IN ('uncertain', 'none')""",
+        (reader, *found, message_id),
+    )
+
+
 def record_remote_read(conn: sqlite3.Connection, ack: ReadAck, peer: str, message_id: str) -> bool:
     receipt = conn.execute(
         """SELECT r.read_at FROM receipts AS r
@@ -582,6 +602,7 @@ def record_remote_read(conn: sqlite3.Connection, ack: ReadAck, peer: str, messag
         "UPDATE receipts SET read_at = ? WHERE message_id = ? AND recipient = ?",
         (ack.read_at, message_id, ack.reader),
     )
+    record_late_copy(conn, message_id, ack.reader, read=True)
     _mark_received(conn, DeliveryKey(message_id, ack.reader))
     conn.execute(
         "DELETE FROM federation_outbox WHERE message_id = ? AND recipient = ?",
@@ -607,6 +628,7 @@ def record_group_read(conn: sqlite3.Connection, ack: GroupRead, peer: str, messa
         "UPDATE receipts SET read_at = ? WHERE message_id = ? AND recipient = ?",
         (ack.read_at, message_id, ack.reader),
     )
+    record_late_copy(conn, message_id, ack.reader, read=True)
     delivery = DeliveryKey(message_id, ack.reader)
     _mark_received(conn, delivery)
     conn.execute(

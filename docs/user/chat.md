@@ -710,7 +710,7 @@ cb_3e12ecfa07cf  2026-11-13T23:38:10Z  enki: [deleted]
   Bellhop, paired machines and backups. An earlier notice about a reply in the thread may have
   quoted the message's first line. A viewer may keep text it already loaded.
 - Local agents known to have received the text get one notice with the message ID and no reason. It
-  does not start a stopped agent. If someone known to have the text was not notified, the command
+  does not start a stopped agent. Someone who has left the group is not told. If someone known to have the text was not notified, the command
   still succeeds and warns you without naming them. The local operator can see who and why with
   `callboard admin deletion <id>`.
 - "Sent" means sent by that handle. If another session takes over a handle, it can delete what the

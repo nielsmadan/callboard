@@ -1177,7 +1177,7 @@ def test_a_session_that_took_over_the_handle_is_not_taken_for_the_author(
 
 
 @pytest.mark.parametrize("in_flight", [False, True])
-def test_a_late_confirmation_is_notified_after_the_group_is_gone(
+def test_a_late_confirmation_is_recorded_and_not_notified_after_the_group_is_gone(
     cb: Callboard, screened: FakeBellhop, monkeypatch: pytest.MonkeyPatch, in_flight: bool
 ) -> None:
     assert cb("--as", "enki", "group", "create", "ops", "--members", "nanna").code == 0
@@ -1198,8 +1198,13 @@ def test_a_late_confirmation_is_notified_after_the_group_is_gone(
     assert cb("group", "remove", "ops", "--force", "--as", "niels").code == 0
     assert rows("SELECT count(*) FROM receipts") == [(0,)]
     cb("doctor", "--reping", clock=NEXT_DAY)
-    assert listed(cb, message_id, "nanna") == ("known", "inline_ring_late", "stored", None)
-    assert len(notices(screened)) == 1
+    assert listed(cb, message_id, "nanna") == (
+        "known",
+        "inline_ring_late",
+        "skipped",
+        "group_deleted",
+    )
+    assert notices(screened) == []
 
 
 def test_a_late_pointer_ring_does_not_turn_ringing_back_on(
@@ -1212,3 +1217,153 @@ def test_a_late_pointer_ring_does_not_turn_ringing_back_on(
     with closing(open_store(store_path(os.environ))) as conn:
         record(conn, [Rung(ring, sent, False, ())], CLOCK)
     assert rows("SELECT ping, bellhop_id FROM receipts") == [("none", "bh_00000000000a")]
+
+
+@pytest.mark.parametrize("argv", [("doctor", "--reping"), ("--as", "utu", "dm", "nanna", "next")])
+@pytest.mark.parametrize("inline", [True, False])
+def test_a_read_message_left_to_ring_is_never_rung_again_once_deleted(
+    cb: Callboard, screened: FakeBellhop, argv: tuple[str, ...], inline: bool
+) -> None:
+    screened.replay("send", "send-usage.json")
+    message_id = send(cb, "dm", "nanna", CANARY if inline else CANARY + "x" * 600)
+    assert rows("SELECT ping_state, bellhop_id FROM receipts") == [("pending", None)]
+    assert cb("--as", "nanna", "read", message_id).code == 0
+    screened.replay("send", "send-not-running.json")
+    before = len(screened.calls())
+    assert delete(cb, message_id).code == 0
+    assert cb(*argv).code in {0, 1}
+    sent = [entry for entry in screened.calls()[before:] if entry[0] == "send"]
+    about = [entry for entry in sent if any(message_id in part for part in entry)]
+    assert [entry[entry.index("--key") + 1] for entry in about] == [f"delete:{message_id}:nanna"]
+    assert "--wake" not in about[0]
+    assert REASON not in "".join(entry["stdin"] or "" for entry in screened.entries())
+
+
+@pytest.mark.parametrize("argv", [("inbox",), ("back",), ("receipts", "cb_000000000002")])
+@pytest.mark.parametrize("clock", [CLOCK, "2026-11-14T09:10:00Z"])
+def test_a_confirmation_found_by_an_ordinary_command_sends_the_notice(
+    cb: Callboard, screened: FakeBellhop, argv: tuple[str, ...], clock: str
+) -> None:
+    message_id = _pending(cb, screened)
+    other = send(cb, "dm", "nanna", "unrelated")
+    assert delete(cb, message_id).code == 0
+    status_reply(
+        screened,
+        *((found, "confirmed") for (found,) in rows("SELECT bellhop_id FROM receipts")),
+        fixture="status-confirmed.json",
+    )
+    screened.replay("send", "send-confirmed.json")
+    with closing(open_store(store_path(os.environ))) as conn:
+        if argv[0] == "receipts":
+            conn.execute(
+                "UPDATE receipts SET ping_state = 'confirmed' WHERE message_id != ?", (other,)
+            )
+    assert cb("--as", "nanna", *argv, clock=clock).code == 0
+    assert listed(cb, message_id, "nanna") == ("known", "inline_ring_late", "stored", None)
+    assert cb("--as", "nanna", *argv, clock=clock).code == 0
+    assert len(notices(screened)) == 1
+
+
+def test_a_recipient_first_confirmed_after_the_retry_window_is_still_notified(
+    cb: Callboard, screened: FakeBellhop
+) -> None:
+    message_id = _pending(cb, screened)
+    assert delete(cb, message_id).code == 0
+    confirm_late(cb, screened, message_id)
+    assert cb("doctor", "--reping", clock=AFTER_WINDOW).code in {0, 1}
+    assert listed(cb, message_id, "nanna") == ("known", "inline_ring_late", "stored", None)
+    assert len(notices(screened)) == 1
+
+
+def test_a_failed_notice_is_not_retried_by_ordinary_commands(
+    cb: Callboard, screened: FakeBellhop
+) -> None:
+    send(cb, "dm", "nanna", CANARY)
+    lose_outcome(screened)
+    assert delete(cb).code == 0
+    for _ in range(3):
+        assert cb("--as", "nanna", "inbox").code == 0
+    assert len(notices(screened)) == 1
+
+
+@pytest.mark.parametrize("remove", [delete, operator])
+def test_a_notice_waiting_for_a_stopped_agent_is_no_problem(
+    cb: Callboard, screened: FakeBellhop, remove: Callable[..., Result]
+) -> None:
+    message_id = from_session(cb, "dm", "nanna", CANARY)
+    screened.replay("send", "send-not-running.json")
+    result = remove(cb, message_id)
+    assert result.json()["warnings"] == []
+    assert listed(cb, message_id, "nanna")[2:] == ("stored", None)
+    assert "--wake" not in result.out + result.err
+
+
+def test_reping_reports_a_failed_notice_without_names_or_wake_advice(
+    cb: Callboard, screened: FakeBellhop
+) -> None:
+    send(cb, "dm", "nanna", CANARY)
+    lose_outcome(screened)
+    assert delete(cb).code == 0
+    assert ring_again() == (
+        0,
+        [
+            (
+                f"a deletion notice for {FIRST} is uncertain (outcome_unknown);"
+                f" callboard admin deletion {FIRST} lists it"
+            )
+        ],
+    )
+    screened.replay("send", "send-not-running.json")
+    assert ring_again() == (1, [])
+
+
+@pytest.mark.parametrize("kind", ["group", "mail", "mail-reply"])
+def test_the_author_of_a_group_post_or_mail_is_notified(
+    cb: Callboard, screened: FakeBellhop, kind: str
+) -> None:
+    if kind == "group":
+        assert cb("group", "create", "ops", "--members", "nanna").code == 0
+        message_id = from_session(cb, "group", "send", "ops", CANARY)
+    elif kind == "mail":
+        message_id = from_session(cb, "mail", "send", "--to", "nanna", "--subject", "s", CANARY)
+    else:
+        first = send(cb, "mail", "send", "--to", "enki", "--subject", "s", "hello", sender="nanna")
+        message_id = from_session(cb, "mail", "reply", first, CANARY)
+    assert operator(cb, message_id).code == 0
+    assert listed(cb, message_id, "enki") == ("author", "author", "stored", None)
+
+
+@pytest.mark.parametrize("left", ["nanna", "enki"])
+def test_a_former_group_member_gets_no_notice(
+    cb: Callboard, screened: FakeBellhop, left: str
+) -> None:
+    assert cb("group", "create", "ops", "--members", "nanna,utu").code == 0
+    message_id = from_session(cb, "group", "send", "ops", f"@nanna @utu {CANARY}")
+    assert cb("--as", "utu", "group", "remove", "ops", left).code == 0
+    result = operator(cb, message_id)
+    found = {name: item["notice_detail"] for name, item in cleanup(cb, message_id).items()}
+    assert found == {name: "not_a_member" if name == left else None for name in found}
+    assert set(found) == {"enki", "nanna", "utu"}
+    assert listed(cb, message_id, left)[2] == "skipped"
+    assert result.json()["warnings"] == [f"{message_id} for {left}: notice skipped (not_a_member)"]
+    assert len(notices(screened)) == 2
+
+
+def test_a_member_removed_before_a_retry_gets_no_notice(
+    cb: Callboard, screened: FakeBellhop
+) -> None:
+    assert cb("--as", "enki", "group", "create", "ops", "--members", "nanna").code == 0
+    screened.replay("send", "send-pending.json")
+    screened.replay("status", "status-pending.json")
+    message_id = send(cb, "group", "send", "ops", f"@nanna {CANARY}")
+    assert delete(cb, message_id).code == 0
+    assert cb("--as", "enki", "group", "remove", "ops", "nanna").code == 0
+    confirm_late(cb, screened, message_id)
+    assert cb("doctor", "--reping").code in {0, 1}
+    assert listed(cb, message_id, "nanna") == (
+        "known",
+        "inline_ring_late",
+        "skipped",
+        "not_a_member",
+    )
+    assert notices(screened) == []

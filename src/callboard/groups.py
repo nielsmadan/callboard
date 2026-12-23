@@ -29,6 +29,7 @@ from callboard.federation_store import (
     find_origin,
     message_origin,
     record_group_read,
+    record_late_copy,
     record_origin,
     report_group_delivery,
     reserve_intake,
@@ -1083,6 +1084,7 @@ def _receive_report(conn: sqlite3.Connection, event: GroupReport, machine: str) 
             json.dumps(UNCONFIRMED_ERRORS),
         ),
     )
+    record_late_copy(conn, stored.id, destination, read=event.read_at is not None)
 
 
 def group_lookup(conn: sqlite3.Connection, name: str, machine: str) -> dict[str, object]:

@@ -2614,24 +2614,33 @@ def test_deleting_during_the_exchange_records_the_late_acknowledgement(
 
 
 @pytest.mark.usefixtures("allowed")
+@pytest.mark.parametrize("target", ["dm", "home-group", "replica-group"])
 def test_a_deletion_before_the_send_claim_stops_the_original(
-    nodes: tuple[Network, Machine, Machine, Machine], monkeypatch: pytest.MonkeyPatch
+    nodes: tuple[Network, Machine, Machine, Machine], monkeypatch: pytest.MonkeyPatch, target: str
 ) -> None:
     network, home, studio, _ = nodes
-    sent = home.as_("sam", "dm", "studio/sam", "synthetic canary")["message"]["id"]
+    _create(home, "studio/sam")
+    home.ok("federation", "sync")
+    source, dest = (studio, home) if target == "replica-group" else (home, studio)
+    if target == "dm":
+        sent = source.as_("sam", "dm", "studio/sam", "synthetic canary")["message"]["id"]
+    else:
+        sent = _send(source, "synthetic canary", group="ops" if source is home else "laptop/ops")
+    operation = {"dm": "deliver_dm", "home-group": GROUP_EVENT, "replica-group": GROUP_SUBMIT}
     real = next_work
 
     def delete_after_selection(*args: Any, **kwargs: Any) -> Work | None:
         work = real(*args, **kwargs)
-        if work is not None and work.request.operation == "deliver_dm":
-            _delete(home, sent)
+        if work is not None and work.request.operation == operation[target]:
+            _delete(source, sent)
         return work
 
     monkeypatch.setattr("callboard.federation.next_work", delete_after_selection)
     network.frames.clear()
-    home.ok("federation", "sync")
+    source.ok("federation", "sync")
+    assert source.rows("SELECT count(*) FROM message_deletions") == [(1,)]
     assert "synthetic canary" not in _bodies(network.frames)
-    assert studio.rows("SELECT count(*) FROM messages") == [(0,)]
+    assert dest.rows("SELECT count(*) FROM messages") == [(0,)]
 
 
 @pytest.mark.usefixtures("allowed")
@@ -2856,3 +2865,98 @@ def test_a_blocked_reply_fails_for_one_peer_and_reaches_the_others_linked(
     deliveries = {item["recipient"]: item["delivery"] for item in shown["deliveries"]}
     assert deliveries["studio/sam"] == {"state": "failed", "error": "parent_delivery_failed"}
     assert deliveries["shed/sam" if author == "home" else "laptop/sam"]["state"] == "received"
+
+
+def _evidence(node: Machine, message_id: str, reader: str) -> tuple[str, str, str | None]:
+    found = node.ok("admin", "deletion", message_id)["deletion"]["recipients"]
+    (item,) = [item for item in found if item["recipient"] == reader]
+    return item["evidence"], item["detail"], item["notice_detail"]
+
+
+@pytest.mark.usefixtures("allowed")
+@pytest.mark.parametrize("target", ["dm", "home-group", "relayed-group"])
+@pytest.mark.parametrize("tombstone", [False, True])
+def test_a_peer_read_after_the_deletion_counts_only_for_the_original(
+    nodes: tuple[Network, Machine, Machine, Machine], target: str, tombstone: bool
+) -> None:
+    network, home, studio, shed = nodes
+    _create(home, "studio/sam", "shed/sam")
+    home.ok("federation", "sync")
+    author, reader = (studio, shed) if target == "relayed-group" else (home, studio)
+    if target == "dm":
+        sent = author.as_("sam", "dm", "studio/sam", "synthetic canary")["message"]["id"]
+    else:
+        sent = _send(author, "synthetic canary", group="ops" if author is home else "laptop/ops")
+    for _ in range(3):
+        author.ok("federation", "sync")
+        home.ok("federation", "sync")
+    peer = f"{reader.name}/sam"
+    _delete(author, sent)
+    assert _evidence(author, sent, peer) == ("uncertain", "peer_copy", None)
+    if tombstone:
+        ((local,),) = reader.rows("SELECT id FROM messages")
+        _delete(reader, local)
+    reader.as_("sam", "read", "@laptop/sam" if target == "dm" else REMOTE)
+    for _ in range(3):
+        for node in (reader, home, author):
+            node.ok("federation", "sync")
+    assert _evidence(author, sent, peer) == (
+        ("uncertain", "peer_copy", None)
+        if tombstone
+        else ("known", "peer_read_late", "no_local_agent")
+    )
+    assert "was deleted" not in _bodies(network.frames)
+
+
+@pytest.mark.usefixtures("allowed")
+@pytest.mark.parametrize("read", [False, True])
+@pytest.mark.parametrize("reported_first", [False, True])
+def test_a_reader_only_the_home_knows_about_is_on_the_authors_cleanup_list(
+    nodes: tuple[Network, Machine, Machine, Machine], reported_first: bool, read: bool
+) -> None:
+    _, home, studio, shed = nodes
+    _create(home, "studio/sam", "shed/sam")
+    home.ok("federation", "sync")
+    sent = _send(studio, "synthetic canary", group="laptop/ops")
+    studio.ok("federation", "sync")
+
+    def settle() -> None:
+        home.ok("federation", "sync")
+        if read:
+            shed.as_("sam", "read", REMOTE)
+            shed.ok("federation", "sync")
+        home.ok("federation", "sync")
+
+    if reported_first:
+        settle()
+    listed = {item["recipient"] for item in _delete(studio, sent)["recipients"]}
+    assert ("shed/sam" in listed) is reported_first
+    if not reported_first:
+        settle()
+    assert _evidence(studio, sent, "shed/sam") == (
+        ("known", "read" if reported_first else "peer_read_late", "no_local_agent")
+        if read
+        else ("uncertain", "peer_copy", None)
+    )
+
+
+@pytest.mark.usefixtures("allowed")
+def test_a_relayed_post_queued_back_to_its_author_is_canceled_too(
+    nodes: tuple[Network, Machine, Machine, Machine],
+) -> None:
+    network, home, studio, _ = nodes
+    _create(home, "studio/sam", "shed/sam")
+    home.ok("federation", "sync")
+    _send(studio, "synthetic canary", group="laptop/ops")
+    studio.ok("federation", "sync")
+    queued = (
+        "SELECT peer, message_id IS NULL FROM federation_outbox WHERE operation = 'group_event'"
+    )
+    assert sorted(home.rows(queued)) == [("shed", 0), ("studio", 1)]
+    ((local,),) = home.rows("SELECT id FROM messages")
+    found = _delete(home, local)
+    assert (found["queued_canceled"], found["queued_unidentified"]) == (2, 0)
+    assert home.rows(queued) == []
+    network.frames.clear()
+    home.ok("federation", "sync")
+    assert "synthetic canary" not in _bodies(network.frames)

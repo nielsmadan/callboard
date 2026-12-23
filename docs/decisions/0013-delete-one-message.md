@@ -35,8 +35,10 @@ readable, say who withdrew what and why, and be honest about copies that already
 - **Evidence in classes.** For each recipient, `known` means a recorded read or a confirmed
   ring that carried the full text. `uncertain` means a copy may have been seen: a pointer, an
   unsettled ring, or a peer's store. `none` means no route to the text was recorded. A read of
-  the tombstone changes nothing. Only a late confirmation of the Bellhop message that carried the
-  original can raise the class afterwards. Those lookups ignore the age of the ring and are bounded by
+  the tombstone changes nothing. Two things can raise the class afterwards: a late confirmation of the
+  Bellhop message that carried the original, and a read or group report from a paired machine. A
+  machine on this version never reports a read of its own tombstone, and an older one cannot have a
+  tombstone. A report about a reader not yet listed adds them. The Bellhop lookups ignore the age of the ring and are bounded by
   batch size and count instead; a missing or failed answer proves nothing. The author of a message
   the operator deletes is listed as `author`, which is not evidence of a read.
 - **A tombstone read stays local.** `receipts.tombstone_read` marks a first read made after the deletion.
@@ -44,12 +46,18 @@ readable, say who withdrew what and why, and be honest about copies that already
 - **Notices outside receipts.** A known local recipient gets one Bellhop message with the ID only.
   Its state lives in `deletion_recipients`, so code that looks for unread receipts to ring cannot
   find it. It is sent `idle`, or `hold` for an away or muted recipient, and never with `--wake`. It
-  goes only to the route that held the original; a handle now bound elsewhere is skipped.
+  goes only to the route that held the original; a handle now bound elsewhere is skipped. For a group
+  message, current membership is checked just before sending: someone no longer in the group is skipped
+  as `not_a_member`. If the group itself is gone nobody can be checked, so nobody is notified. Every
+  command that can raise the class also sends notices that were never tried, and so does the
+  federation worker. A stored notice that waits for a stopped agent is a success, not a warning.
 - **One key, and uncertainty written first.** The key is `delete:<id>:<handle>`. A notice is stored
-  as `uncertain` before the send, so a crash cannot hide a send. Retries reuse the key for seven
-  days, inside the time Bellhop keeps finished messages. After that, or when Bellhop reports the
+  as `uncertain` before the send, so a crash cannot hide a send. Retries reuse the key until
+  seven days after the deletion, inside the time Bellhop keeps finished messages. A notice that was
+  never tried does not expire, because it cannot be a duplicate. After that, or when Bellhop reports the
   key belongs to other text, the state stays `uncertain` and nothing more is sent.
-- **Unread rings are switched off.** Deleting sets an unread receipt's `ping` to `none`.
+- **Rings are switched off.** Deleting sets an unread receipt's `ping` to `none`, and no pending or
+  repair path selects a deleted message, read or not.
 - **Queued copies are canceled by identity.** Every federated send claims its queue row first. A
   delivery never claimed is `message_deleted`; one that was claimed, and every group submission, is
   `message_deleted_unconfirmed` until an acknowledgement arrives. A reply below a canceled

@@ -61,7 +61,7 @@ from callboard.paths import (
     require_absolute,
     store_path,
 )
-from callboard.ping import ring_remote_messages
+from callboard.ping import ring_notices, ring_remote_messages
 from callboard.refs import NAME
 from callboard.security import screen
 from callboard.store import (
@@ -338,13 +338,15 @@ def _sync(args: argparse.Namespace, runtime: Runtime) -> int:
     send = _authorized_sender(reload, now=time.monotonic)
     with closing(open_store(store, check_same_thread=False)) as conn:
         check_machine(conn, federation.machine)
+        bell = bellhop(runtime, config)
         notified, warnings = ring_remote_messages(
             conn,
             Federation(federation.machine, peers),
-            bellhop(runtime, config),
+            bell,
             runtime.clock(),
             reload=reload,
         )
+        warnings += ring_notices(conn, bell, runtime.clock(), unsent=True)[1]
         for peer in peers:
             result = _sync_peer(
                 conn,
@@ -547,6 +549,8 @@ def _worker_loop(
                         runtime.clock(),
                         reload=lambda: _configured_federation(paths.config),
                     )
+                    for warning in ring_notices(conn, caller, runtime.clock(), unsent=True)[1]:
+                        report(warning)
                 for warning in dict.fromkeys(warnings):
                     report(warning)
                 notify_backoff = _backoff(notify_backoff) if warnings and not notified else 0

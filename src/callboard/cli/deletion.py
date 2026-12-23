@@ -191,7 +191,7 @@ def _delete(
         conn, message_id, reason, runtime.clock(), sender=sender, observed=observed
     )
     if created:
-        warnings += ring_notices(conn, bell, runtime.clock(), message_id)[1]
+        ring_notices(conn, bell, runtime.clock(), message_id)
         warnings += _unnotified(message_id, deletion_recipients(conn, message_id))
     return deletion, created, warnings
 

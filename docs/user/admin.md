@@ -99,31 +99,37 @@ record cannot be changed or removed. It holds no original text.
 
 | Evidence | What it means |
 | --- | --- |
-| `known` | The recipient read the message (`read`), or a ring with its full text was confirmed (`inline_ring`, or `inline_ring_late` if confirmed after the deletion). |
+| `known` | The recipient read the message (`read`), or a ring with its full text was confirmed (`inline_ring`). `inline_ring_late` and `peer_read_late` mean the ring's confirmation, or a paired machine's report of a read, arrived after the deletion. |
 | `uncertain` | They may have it: they were sent a pointer (`pointer_only`), a ring never settled (`ring_unsettled`), Bellhop accepted a ring and later reported it failed or expired (`ring_undelivered`), or a paired machine may hold it (`peer_copy`). |
 | `author` | They wrote the message, so their session probably holds it. This is not evidence of a read. Listed only when the operator deletes it. |
 | `none` | No copy was recorded: they were not rung (`not_rung`), Bellhop refused the ring (`ring_failed`), or the queued copy was never sent (`canceled_before_send`). |
 
 `history`, `search` and `read --peek` record nothing, so `none` does not prove that nobody saw it.
-A paired machine is always `uncertain` unless it reported a read.
+A paired machine is always `uncertain` unless it reported a read. A report that arrives after the deletion
+updates the list. It can also add a recipient on another machine whom only the group's home knew about.
+Reading the `[deleted]` text never counts.
 
 Before deleting, Callboard asks Bellhop about every unsettled ring that carried the text, however old.
 `callboard receipts <id>` and `callboard doctor --reping` ask again later, and a ring confirmed then
-becomes `known`. Reping checks up to 200 such rings a run, those checked longest ago first. A missing,
-failed or expired answer never turns `uncertain` into `none`.
+becomes `known`. `callboard inbox` and `callboard back` can also find a recent one. The notice is then
+sent at once, or by the next of these commands or the federation worker. Reping checks up to 200 such
+rings a run, those checked longest ago first. A missing, failed or expired answer never turns
+`uncertain` into `none`.
 
 Only `known` recipients and the author, on this machine, are notified. Whether someone had the text and whether they
 can safely be told are separate: a `known` recipient with a skipped notice still needs telling, and
 the command warns you with the reason. A notice's state is one of:
 
-- `stored`: Bellhop accepted it. That does not mean it was read.
+- `stored`: Bellhop accepted it. That does not mean it was read. For a stopped agent it waits, and
+  does not start the agent.
 - `refused`: Bellhop refused it.
 - `skipped`: nothing was sent. The handle has no local agent (`no_local_agent`), now belongs to
-  another session (`handle_rebound`), or the notice was over seven days old (`expired`). The session
+  another session (`handle_rebound`), has left or been removed from the group (`not_a_member`), or the
+  whole group was deleted (`group_deleted`), so membership can no longer be checked. The session
   that held the text is not known (`holder_unknown`): the receipt or message is from before schema 22,
   or the author sent it with `--as`.
-- `uncertain`: it may have been sent. `callboard doctor --reping` retries it with the same key for
-  seven days. A `key_mismatch` is not retried.
+- `uncertain`: it may have been sent. `callboard doctor --reping` retries it with the same key until
+  seven days after the deletion (`expired`). A `key_mismatch` is not retried.
 
 Replies below a canceled copy are listed with the recipient they cannot reach: `is expected to fail`
 is a forecast, and `failed` has happened. A forecast can still change, if a copy thought unconfirmed
