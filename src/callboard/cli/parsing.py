@@ -157,7 +157,7 @@ def _add_session_commands(commands: "argparse._SubParsersAction[_Parser]") -> No
     invite = commands.add_parser("invite", parents=[_as_flag()], help="invite a live session")
     _session_filters(invite)
     invite.add_argument(
-        "text", nargs="?", metavar="TEXT", help="invitation text; stdin when omitted"
+        "text", nargs="?", metavar="TEXT", help="invitation text; stdin when omitted or -"
     )
     invite.add_argument("--json", action="store_true", help="print one JSON object")
 
@@ -271,7 +271,7 @@ def _handles(text: str) -> list[str]:
 def _add_chat(commands: "argparse._SubParsersAction[_Parser]") -> None:
     dm = commands.add_parser("dm", parents=[_as_flag()], help="send a direct message")
     dm.add_argument("to", metavar="HANDLE", help="local handle or peer/handle")
-    dm.add_argument("text", nargs="?", metavar="TEXT", help="message text; stdin when omitted")
+    dm.add_argument("text", nargs="?", metavar="TEXT", help="message text; stdin when omitted or -")
     ringing = dm.add_mutually_exclusive_group()
     ringing.add_argument("--now", action="store_true", help="ring as an interrupt")
     ringing.add_argument("--no-ping", action="store_true", help="store without ringing")
@@ -324,7 +324,9 @@ def _add_chat(commands: "argparse._SubParsersAction[_Parser]") -> None:
         "send", parents=[_as_flag()], help="post to a group; @handle rings a member"
     )
     send.add_argument("name")
-    send.add_argument("text", nargs="?", metavar="TEXT", help="message text; stdin when omitted")
+    send.add_argument(
+        "text", nargs="?", metavar="TEXT", help="message text; stdin when omitted or -"
+    )
     send.add_argument("--now", action="store_true", help="ring mentioned members as an interrupt")
     _add_threading(send, "group")
     send.add_argument(
@@ -374,7 +376,9 @@ def _add_mail(commands: "argparse._SubParsersAction[_Parser]") -> None:
     send.add_argument("--to", type=_handles, action="extend", required=True, metavar="A,B")
     send.add_argument("--cc", type=_handles, action="extend", default=[], metavar="C,D")
     send.add_argument("--subject", required=True, metavar="S")
-    send.add_argument("text", nargs="?", metavar="TEXT", help="message text; stdin when omitted")
+    send.add_argument(
+        "text", nargs="?", metavar="TEXT", help="message text; stdin when omitted or -"
+    )
     send.add_argument("--urgent", action="store_true", help="ring recipients instead of holding")
     send.add_argument(
         "--attach", action="append", default=[], metavar="PATH", help="attach a file; repeatable"
@@ -384,7 +388,9 @@ def _add_mail(commands: "argparse._SubParsersAction[_Parser]") -> None:
         "reply", parents=[_as_flag()], help="reply to other active thread members"
     )
     reply.add_argument("message_id", metavar="MESSAGE")
-    reply.add_argument("text", nargs="?", metavar="TEXT", help="message text; stdin when omitted")
+    reply.add_argument(
+        "text", nargs="?", metavar="TEXT", help="message text; stdin when omitted or -"
+    )
     reply.add_argument("--urgent", action="store_true", help="ring recipients instead of holding")
     reply.add_argument(
         "--attach", action="append", default=[], metavar="PATH", help="attach a file; repeatable"
