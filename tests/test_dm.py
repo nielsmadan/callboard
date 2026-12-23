@@ -72,6 +72,33 @@ def test_text_comes_from_stdin_when_omitted(cb: Callboard) -> None:
     assert rows("SELECT body FROM messages") == [("first\nsecond",)]
 
 
+@pytest.mark.parametrize(
+    "command",
+    [
+        ("dm", "nanna"),
+        ("group", "send", "crew"),
+        ("mail", "send", "--to", "nanna", "--subject", "S"),
+        ("mail", "reply", "cb_000000000001"),
+    ],
+)
+def test_a_dash_reads_the_text_from_stdin(cb: Callboard, command: tuple[str, ...]) -> None:
+    cb("--as", "nanna", "mail", "send", "--to", "enki", "--subject", "S", "hi")
+    cb("--as", "enki", "group", "create", "crew", "--members", "nanna")
+    result = cb("--as", "enki", *command, "-", stdin="first\nsecond\n")
+    assert (result.code, result.err) == (0, "")
+    assert rows("SELECT body FROM messages ORDER BY seq DESC LIMIT 1") == [("first\nsecond",)]
+
+
+@pytest.mark.parametrize(("text", "stdin"), [((), "-\n"), (("-",), " - \n"), ((" -",), "")])
+def test_a_body_that_is_only_a_dash_is_refused(
+    cb: Callboard, text: tuple[str, ...], stdin: str
+) -> None:
+    result = cb("--as", "enki", "dm", "nanna", "--", *text, stdin=stdin)
+    assert result.code == 2
+    assert "the message is only '-'" in result.err
+    assert rows("SELECT count(*) FROM messages") == [(0,)]
+
+
 @pytest.mark.parametrize("stdin", ["", "  \n\n"])
 def test_an_empty_body_is_a_usage_error_and_stores_nothing(cb: Callboard, stdin: str) -> None:
     result = cb("--as", "enki", "dm", "nanna", stdin=stdin)

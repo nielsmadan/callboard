@@ -57,12 +57,14 @@ def as_caller(
 
 def body_of(text: str | None, runtime: Runtime, *, attached: bool = False) -> str:
     try:
-        raw = runtime.stdin() if text is None else text
+        raw = runtime.stdin() if text is None or text == "-" else text
     except UnicodeDecodeError as error:
         raise CallboardError("stdin is not valid UTF-8 text", code="usage") from error
     body = raw.rstrip("\n")
     if not body.strip() and not attached:
         raise CallboardError("empty message; pass TEXT or pipe it on stdin", code="usage")
+    if body.strip() == "-":
+        raise CallboardError("the message is only '-'; pass TEXT or pipe it on stdin", code="usage")
     return body
 
 

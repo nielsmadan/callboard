@@ -22,15 +22,16 @@ sent cb_dbbca99744aa to @nanna
   turn ends, and a stopped bellhop agent is woken for it.
 - `--now` interrupts the recipient mid-turn. Use it only when waiting would do harm.
 - `--no-ping` stores the message without ringing.
-- Without TEXT, the text is read from stdin. An empty message is refused unless it has an
-  attachment. A TEXT that starts with `-` goes after `--`: `callboard dm nanna -- "-x is gone"`.
+- Without TEXT, or with `-` as TEXT, the text is read from stdin. An empty message is refused
+  unless it has an attachment, and a message that is only `-` is always refused. A TEXT that
+  starts with `-` goes after `--`: `callboard dm nanna -- "-x is gone"`.
 
 ## Invitations
 
 A joined sender can invite a live session by full ID, exact title, or working directory. The
 selectors can combine and must identify one session. Use `callboard sessions` to find the target.
 For example, run `callboard invite --title alpha "crew invite from @lead. Run crew join lead."`.
-If you omit the text, the command reads it from stdin.
+If you omit the text or pass `-`, the command reads it from stdin.
 
 Callboard stores the text and rings the session at `idle` with a pointer to a `ci_…` invitation.
 The targeted session can read it before joining Callboard. After joining, it can also read
