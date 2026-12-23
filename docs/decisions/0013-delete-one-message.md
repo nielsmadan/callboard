@@ -71,9 +71,11 @@ readable, say who withdrew what and why, and be honest about copies that already
 
 - Nothing is recalled from sessions, transcripts, Bellhop, peers, relays or backups. SQLite free
   pages and the WAL are not erased.
-- Screening and the quotation check cannot prove that a reason quotes no part of the message.
-- `own message` means the same handle. A session that takes over a handle can delete what that
-  handle sent. Neither command authenticates anyone beyond the OS account.
+- Screening and the quotation check cannot prove that a reason quotes no part of the message. A short
+  secret typed as the reason can pass both, and nothing can then erase it from the permanent record.
+- `own message` means the same handle, not the same session, so that a restarted agent can delete its
+  own posts. The cost is that a session that takes over a handle can delete what that handle sent. The
+  tombstone and the record show which handle did it. Neither command authenticates anyone beyond the OS account.
 - Schema 22 is one-way: older executables refuse the store. Receipts from before the upgrade do not
   record which route held them, so their recipients are listed as known and not notified.
 - The wire format and protocol version are the same, but group delivery reports can carry the new error

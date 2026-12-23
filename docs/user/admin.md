@@ -95,7 +95,8 @@ peer locations: none recorded
 
 `callboard admin deletion MESSAGE_ID` prints the same record and cleanup list later, even after the
 group is gone. Without an ID it lists the latest deletions, 50 unless `--limit` says otherwise. The
-record cannot be changed or removed. It holds no original text.
+record cannot be changed or removed, not even with `admin redact`, so a secret typed as the reason
+stays in it. Callboard does not copy the original text into the record.
 
 | Evidence | What it means |
 | --- | --- |

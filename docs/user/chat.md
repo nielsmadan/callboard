@@ -703,6 +703,9 @@ cb_3e12ecfa07cf  2026-11-13T23:38:10Z  enki: [deleted]
   message, and never paste a secret. Callboard refuses a reason that repeats 12 or more characters
   of the message in a row, or all of a shorter message, ignoring case and spacing. One long word
   in both, such as "conversation", is enough, so you may need to reword the reason.
+- **A secret typed as the reason stays there.** A short one can pass the checks. The record cannot be
+  edited or erased, and `callboard admin redact <id>` refuses a deleted message. If it happens, revoke or
+  change the secret.
 - [Screening](security.md) must be on, and has to allow the reason. These checks are a guard, not proof:
   a reworded or shorter quotation can still get through.
 - The ID, replies, receipts, subject and attachments stay. Deleting again returns the first result.
