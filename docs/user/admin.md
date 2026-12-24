@@ -108,7 +108,8 @@ stays in it. Callboard does not copy the original text into the record.
 `history`, `search` and `read --peek` record nothing, so `none` does not prove that nobody saw it.
 A paired machine is always `uncertain` unless it reported a read. A report that arrives after the deletion
 updates the list. It can also add a recipient on another machine whom only the group's home knew about.
-Reading the `[deleted]` text never counts.
+A late report of a failed delivery turns `none` into `uncertain` (`peer_copy`), because the other
+machine may still have had the text. Reading the `[deleted]` text never counts.
 
 Before deleting, Callboard asks Bellhop about every unsettled ring that carried the text, however old.
 `callboard receipts <id>` and `callboard doctor --reping` ask again later, and a ring confirmed then
