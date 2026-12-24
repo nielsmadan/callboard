@@ -1,4 +1,3 @@
-import itertools
 import json
 import os
 import subprocess
@@ -8,11 +7,14 @@ from typing import Any
 
 import pytest
 
-from callboard.cli.dispatch import run
-from callboard.models import Runtime
 from callboard.security import ScreenResult
 from callboard.trace import read_events, rotate, trace_path, tracer
-from helpers import CLOCK, Callboard, FakeBellhop, Result, seed
+from helpers import (
+    Callboard,
+    FakeBellhop,
+    seed,
+    traced_callboard,
+)
 
 
 def env(tmp_path: Path, **extra: str) -> dict[str, str]:
@@ -76,22 +78,7 @@ def test_failures_are_failed_commands_and_rings_with_warnings(tmp_path: Path) ->
 
 @pytest.fixture
 def traced(capsys: pytest.CaptureFixture[str]) -> Callboard:
-    counter = itertools.count(1)
-
-    def call(*argv: str, stdin: str = "", deadline: float = 20.0, clock: str = CLOCK) -> Result:
-        runtime = Runtime(
-            os.environ,
-            lambda: clock,
-            lambda: f"{next(counter):012x}",
-            lambda: stdin,
-            deadline,
-            tracer(os.environ),
-        )
-        code = run(list(argv), runtime)
-        out, err = capsys.readouterr()
-        return Result(code, out, err)
-
-    return call
+    return traced_callboard(capsys, 1)
 
 
 def events(traced: Callboard, *words: str) -> list[dict[str, Any]]:

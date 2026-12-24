@@ -431,7 +431,9 @@ the canonical operation in `argv`. Other recognized commands also carry `argv`, 
 when they fail. A `sent` event has `message`, `conversation`, `sender`, `receipts` (the shared
 receipt objects as they stood after the ring), `flagged` for flagged messages, and `warning_count`
 when a send has warnings. An `invited` event records the invitation ID, target session, delivery
-state and warning count. The fields are for people and may grow.
+state and warning count. A `settle` event records one `bellhop settle` call: `messages`,
+`bellhop_ids`, the `states` bellhop answered in the same order, and `error` when the call failed or
+`unsupported` when bellhop has no `settle`. The fields are for people and may grow.
 
 ## `callboard doctor --json`
 
@@ -508,7 +510,8 @@ With `--prune`, the object also has
 `"pruned": {"blobs": 1, "blob_bytes": 2304, "temp_files": 0, "wal_truncated": true}`, or
 `"pruned": null` when the store check is not `ok` and nothing was pruned. With `--reping`, it has
 `"repinged": 2`, the number of receipts bellhop accepted or refused when rung again. Retries use
-pending receipts with a ping level, an active recipient with a route, and no `bellhop_id`.
+pending receipts of unread messages with a ping level, an active recipient with a route, and no
+`bellhop_id`.
 Eligible remote notices also count. The value is `null` when the store check prevents a retry. Ringing problems go to `warnings`.
 `deletion_notices` counts the deletion notices bellhop accepted in this run, and is `null` without a
 retry. An explicit `--reping` upgrades a supported older store before retrying its receipts.
@@ -602,8 +605,9 @@ and is cut to 300 characters.
 A receipt stays `pending` without a `bellhop_id` when bellhop was missing, slow, printed malformed
 output or reported hls unavailable (`doctor --reping` rings it again). A send that timed out may
 already have been pushed, so its warning ends `the outcome is unknown; callboard doctor --reping
-settles it`: the re-ring uses the same `--key`, and bellhop answers with the message it already
-holds. A bellhop `usage` answer means callboard and bellhop do not match, so the receipt stays
+resolves it while the message is unread`: the re-ring uses the same `--key`, and bellhop answers
+with the message it already holds. Once the message is read it is not rung again, so a ring bellhop
+already holds may still arrive. A bellhop `usage` answer means callboard and bellhop do not match, so the receipt stays
 `pending` and the warning says so. A receipt becomes `failed` when bellhop refused the ping
 (`target_not_found`, `target_ambiguous` or `no_route`), rejected the push, or answered
 `launch_failed`. When overlapping sends return a stored message and a refusal, the receipt keeps
@@ -794,8 +798,13 @@ receiver submitted the notice to Bellhop for federated messages. A failed refres
 
 There is one receipt per recipient, sorted by handle; the sender has none. `ping` is `none`,
 `hold`, `idle` or `now`. `ping_state` is `null` when `ping` is `none`; otherwise it starts as
-`pending` and later mirrors the bellhop message state, except for `hold` pings and pings older
-than 15 minutes, which are not refreshed and keep the state they had.
+`pending` and later mirrors the bellhop message state. `hold` pings and pings older than 15
+minutes are not refreshed; they keep the state they had until the recipient reads the message and
+a waiting ring is settled. A `ping_state` of `read` can therefore mean that the ring was never
+delivered. A `read` that does not show that the text arrived is not stored on a ring that carried
+the text while the message is unread or after it is deleted, so that receipt keeps its earlier
+state. `read_at` says when the recipient read the message, or its `[deleted]` text. A `pending`
+receipt with a `read_at` and no `bellhop_id` is not rung again.
 For a flagged message, `warnings` includes a screening warning. Its `message` object carries
 `flagged: true`, an empty `body` and an empty `attachments` list. Open the message with
 `callboard read <message-id>` to see the original content.

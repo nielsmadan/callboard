@@ -138,7 +138,7 @@ def _after_commit(
     try:
         if view.viewer is not None:
             shown = replace(stored, thread_id=visible_thread_of(conn, stored.id, view.viewer))
-        warnings = [*view.earlier, *ring(conn, stored.id, bell, runtime.clock())]
+        warnings = [*view.earlier, *ring(conn, stored.id, bell, runtime.clock(), runtime.trace)]
         receipts = receipts_of(conn, stored.id)
         runtime.trace(
             "sent",

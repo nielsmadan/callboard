@@ -858,7 +858,7 @@ def test_every_write_follows_a_former_name_to_the_renamed_group(cb: Callboard) -
     with _store() as conn:
         set_description(conn, "group:ops", "enki", "daily")
         set_attention(conn, "group:ops", "nanna", "mute")
-        conversation_, unread = read_conversation(conn, "group:ops", "nanna", CLOCK, peek=False)
+        conversation_, unread, _ = read_conversation(conn, "group:ops", "nanna", CLOCK, peek=False)
         assert (conversation_.id, [item.id for item in unread]) == ("group:standup", [sent["id"]])
     removed = cb("--as", "enki", "group", "remove", "ops", "niels")
     assert removed.out == "removed niels from group:standup\n"

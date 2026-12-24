@@ -1,4 +1,4 @@
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import timedelta
 from typing import Literal, Protocol
@@ -20,6 +20,8 @@ type Notification = Literal["none", "idle", "now"]
 type PingState = Literal["pending", "sending", "sent", "confirmed", "read", "failed"]
 type DeliveryState = Literal["queued", "received", "failed"]
 type Attention = Literal["all", "mentions", "mute"]
+
+WAITING_STATES: frozenset[PingState] = frozenset({"pending", "sending"})
 
 DEFAULT_ATTENTION: Mapping[ConversationKind, Attention] = {
     "dm": "all",
@@ -197,11 +199,29 @@ class ThreadSummary:
 
 
 @dataclass(frozen=True)
+class WaitingRing:
+    message_id: str
+    recipient: str
+    bellhop_id: str
+
+
+def waiting_rings(
+    rows: Iterable[tuple[str, str, str | None, str | None]],
+) -> list[WaitingRing]:
+    return [
+        WaitingRing(message_id, recipient, bellhop_id)
+        for message_id, recipient, bellhop_id, state in rows
+        if bellhop_id is not None and state in WAITING_STATES
+    ]
+
+
+@dataclass(frozen=True)
 class ThreadView:
     conversation: Conversation
     root: str
     messages: Sequence[Message]
     following: bool | None
+    waiting_rings: Sequence[WaitingRing]
 
 
 @dataclass(frozen=True)

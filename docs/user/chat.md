@@ -791,11 +791,26 @@ which they do only for messages younger than 15 minutes. After that it stays unr
 `read` it. A short message that woke a stopped agent counts as read the same way, once bellhop
 finds it in the new session's transcript.
 
+Reading a message also withdraws your ring for it. When `read` or `thread` marks messages read,
+callboard asks `bellhop settle` about their rings that may still be waiting (`pending` or
+`sending`), so you are not rung later for what you have read. Bellhop marks a waiting ring `read`
+with the detail `settled before delivery` and leaves one that is already on its way. `--peek`,
+`history` and `search` withdraw nothing, and reading a group message leaves the other members'
+rings. If you read a message while its ring is still being sent, the sending command withdraws it
+before it prints its result. A ring callboard has not yet handed to bellhop is not sent once its
+message is read. A send that timed out is not repeated either: bellhop may already hold that ring,
+and it then arrives.
+
+`read` and `thread` make the call after the text is printed. It gets at most 2 seconds, and none
+starts once the command's time for bellhop is spent. If it fails, or bellhop has no `settle` (0.5.0
+and older), reading behaves as it did and the ring arrives. `callboard log <id>` shows each call and
+the state bellhop answered.
+
 ## When bellhop is missing or fails
 
 The message is still stored and the command exits 0. Each routed recipient that could not be rung
 adds a warning (here nanna is an agent with a route). Once bellhop is back on `PATH`,
-`doctor --reping` retries pending rings to active handles with routes.
+`doctor --reping` retries pending rings to active handles with routes, for messages still unread.
 
 ```
 $ callboard --as enki dm nanna "are you there?"
@@ -809,6 +824,6 @@ exits 1 with `bellhop not found on PATH`. Each command gives bellhop 20 seconds 
 copying attachments and storing the message do not count against it. A bellhop call is never
 given less than bellhop's own worst case for it (10 seconds, or 20 for a send that may start an
 agent), so a call that starts late may run past the 20 seconds; no call starts once they are
-spent. Automatic reclaim inventory calls are capped at the remaining budget and cannot authorize
+spent. A `settle` call gets at most 2 seconds. Automatic reclaim inventory calls are capped at the remaining budget and cannot authorize
 a transfer after it expires. A ping's `--confirm` wait is what is left after bellhop's 10 seconds,
 up to 5.

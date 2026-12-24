@@ -34,6 +34,7 @@ from callboard.models import (
     Sequenced,
     ThreadSummary,
     ThreadView,
+    WaitingRing,
 )
 from callboard.receipts import (
     attended,
@@ -498,14 +499,13 @@ def read_thread(
         root = _shown_root(conn, found, caller)
         params = {"root": root, "conversation_id": where.id, "caller": caller}
         items = [message_of(row) for row in conn.execute(_THREAD, params)]
-        if not peek:
-            mark_read(conn, [item.id for item in items], caller, now)
+        waiting_rings = [] if peek else mark_read(conn, [item.id for item in items], caller, now)
         following = (
             caller in followers(conn, root, [caller], follow_by_default=where.kind == "dm")
             if where.kind in _THREADED_KINDS and _sees_root(conn, found, root)
             else None
         )
-    return ThreadView(where, root, items, following)
+    return ThreadView(where, root, items, following, waiting_rings)
 
 
 def thread_summaries(
@@ -522,7 +522,7 @@ def thread_summaries(
 
 def read_conversation(
     conn: sqlite3.Connection, conversation_id: str, caller: str, now: str, *, peek: bool
-) -> tuple[Conversation, list[Message]]:
+) -> tuple[Conversation, list[Message], list[WaitingRing]]:
     with write(conn) if peek else durable_write(conn):
         current = canonical_id(conn, conversation_id)
         found, shared = _history_access(conn, current, caller, conversation_id)
@@ -538,19 +538,17 @@ def read_conversation(
             {"conversation": current, "caller": caller},
         )
         unread = [message_of(row) for row in reversed(rows.fetchall())]
-        if not peek:
-            mark_read(conn, [item.id for item in unread], caller, now)
-    return found, unread
+        waiting_rings = [] if peek else mark_read(conn, [item.id for item in unread], caller, now)
+    return found, unread, waiting_rings
 
 
 def read_message(
     conn: sqlite3.Connection, message_id: str, caller: str, now: str, *, peek: bool
-) -> tuple[Conversation, Message]:
+) -> tuple[Conversation, Message, list[WaitingRing]]:
     with write(conn) if peek else durable_write(conn):
         where, found = require_message(conn, message_id, caller)
-        if not peek:
-            mark_read(conn, [found.id], caller, now)
-    return where, found
+        waiting_rings = [] if peek else mark_read(conn, [found.id], caller, now)
+    return where, found, waiting_rings
 
 
 _SEARCH = (

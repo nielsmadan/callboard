@@ -111,7 +111,8 @@ stays in it. Callboard does not copy the original text into the record.
 A paired machine is always `uncertain` unless it reported a read. A report that arrives after the deletion
 updates the list. It can also add a recipient on another machine whom only the group's home knew about.
 A late report of a failed delivery turns `none` into `uncertain` (`peer_copy`), because the other
-machine may still have had the text. Reading the `[deleted]` text never counts.
+machine may still have had the text. Reading the `[deleted]` text never counts. It does withdraw a
+ring that still waits with the old text, and a withdrawn ring is not evidence that the text arrived.
 
 Before deleting, Callboard asks Bellhop about every unsettled ring that carried the text, however old.
 `callboard receipts <id>` and `callboard doctor --reping` ask again later, and a ring confirmed then
@@ -315,8 +316,9 @@ A short message is rung with its text, so the ring says whether it arrived. Call
 
 | Bellhop's answer | Result |
 |---|---|
-| `confirmed` or `read` | arrived; left out |
-| `sent`, `pending` or `failed` | candidate |
+| `confirmed`, or `read` with no detail (taken from `bellhop inbox`) | arrived; left out |
+| `sent`, `pending` or `failed`, or `read` with the detail `settled before delivery` | candidate |
+| `read` with any other detail | skipped |
 | `sending` | skipped |
 | `sent` with a detail starting `outcome unknown`, or with a warning that transcripts could not be rechecked | skipped |
 | no answer about the ring, or a failed lookup | skipped |

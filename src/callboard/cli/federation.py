@@ -345,6 +345,7 @@ def _sync(args: argparse.Namespace, runtime: Runtime) -> int:
             bell,
             runtime.clock(),
             reload=reload,
+            trace=runtime.trace,
         )
         warnings += ring_notices(conn, bell, runtime.clock(), unsent=True)[1]
         for peer in peers:
@@ -548,6 +549,7 @@ def _worker_loop(
                         caller,
                         runtime.clock(),
                         reload=lambda: _configured_federation(paths.config),
+                        trace=runtime.trace,
                     )
                     for warning in ring_notices(conn, caller, runtime.clock(), unsent=True)[1]:
                         report(warning)

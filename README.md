@@ -99,6 +99,9 @@ callboard --version
 `attention` lists or sets how much of a conversation rings you: `all`, `mentions` or `mute`. See
 [Chat](docs/user/chat.md#attention).
 
+Reading a message with `read` or `thread` also withdraws your ring for it while bellhop has not
+delivered it. See [what the recipient sees](docs/user/chat.md#what-the-recipient-sees).
+
 `<ref>` is `@handle`, `group:<name>`, `mail:<id>` or a message id `cb_…`. `read` also accepts
 an invitation id `ci_…`. `--as HANDLE` (before or
 after the command) or `$CALLBOARD_AS` acts as a given handle; otherwise callboard asks

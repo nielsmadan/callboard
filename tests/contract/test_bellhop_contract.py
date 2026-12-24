@@ -6,6 +6,7 @@ import pytest
 
 from callboard.bellhop_client import (
     Reply,
+    arrival,
     error_code,
     parse_agents,
     parse_message,
@@ -48,7 +49,7 @@ def _load(name: str) -> dict[str, object]:
 
 
 def test_every_fixture_is_parsed_or_named_unused() -> None:
-    prefixes = ("whoami", "send-", "status", "sessions", "agents")
+    prefixes = ("whoami", "send-", "status", "settle", "sessions", "agents")
     assert [name for name in FIXTURES if not name.startswith(prefixes)] == sorted(UNUSED)
 
 
@@ -120,6 +121,25 @@ def test_status_results_parse() -> None:
     assert warnings_of(real) == ["unknown message id bh_000000000001"]
     assert parse_status(_load("status-confirmed.json"))["bh_000000000001"].state == "confirmed"
     assert parse_status(_load("status-pending.json"))["bh_000000000001"].state == "pending"
+
+
+def test_settle_results_parse_and_never_show_that_a_text_arrived() -> None:
+    real = require_ok(Reply(0, _load("settle.json")), "settle")
+    found = parse_status(real)
+    assert {key: (value.state, arrival(value)) for key, value in found.items()} == {
+        "bh_000000000002": ("read", "settled"),
+        "bh_000000000003": ("read", "settled"),
+        "bh_000000000004": ("sent", "unproven"),
+    }
+    assert warnings_of(real) == ["unknown message id bh_000000000001"]
+
+
+def test_a_confirmed_send_and_an_inbox_take_show_that_the_text_arrived() -> None:
+    confirmed = parse_message(_load("send-confirmed.json")["message"])
+    taken = parse_message(_load("send-read.json")["message"])
+    assert confirmed is not None
+    assert taken is not None
+    assert (arrival(confirmed), arrival(taken)) == ("arrived", "arrived")
 
 
 def test_sessions_and_agents_parse() -> None:

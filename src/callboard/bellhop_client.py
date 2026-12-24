@@ -8,7 +8,7 @@ import time
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass, field, replace
-from typing import cast, get_args
+from typing import Literal, cast, get_args
 
 from callboard.codes import HLS_UNAVAILABLE_EXIT, NOT_FOUND_EXIT
 from callboard.errors import CallboardError
@@ -21,6 +21,9 @@ POLL_SECONDS = 0.1
 COMMAND_SECONDS = 10.0
 TEXT_LIMIT = 300
 NATIVE_HARNESSES = frozenset({"claude", "codex", "pi", "antigravity"})
+SETTLED_DETAIL = "settled before delivery"
+
+type Arrival = Literal["arrived", "settled", "unproven"]
 
 
 class BellhopTimeout(CallboardError):
@@ -152,7 +155,7 @@ def run(
         ) from error
     try:
         payload = json.loads(text)
-    except json.JSONDecodeError:
+    except (ValueError, RecursionError):
         payload = None
     if (
         not isinstance(payload, dict)
@@ -450,20 +453,34 @@ def reclaim_agent_inventory(
     return frozenset(names), frozenset(configured), frozenset(found)
 
 
+def _detail(value: object) -> str | None:
+    return value if value is None or isinstance(value, str) else json.dumps(value)
+
+
 def parse_message(value: object) -> BellhopMessage | None:
     if not isinstance(value, dict):
         return None
     identifier, state = value.get("id"), value.get("state")
-    if not isinstance(identifier, str) or state not in STATES:
+    if not isinstance(identifier, str) or not isinstance(state, str) or state not in STATES:
         return None
     return BellhopMessage(
         identifier,
         cast("PingState", state),
         _text(value.get("urgency")),
-        _text(value.get("detail")),
+        _detail(value.get("detail")),
     )
 
 
-def parse_status(payload: Mapping[str, object]) -> dict[str, BellhopMessage]:
-    parsed = [parse_message(entry) for entry in _entries(payload, "messages", "status")]
+def arrival(message: BellhopMessage) -> Arrival:
+    if message.state == "confirmed":
+        return "arrived"
+    if message.state != "read":
+        return "unproven"
+    if message.detail == SETTLED_DETAIL:
+        return "settled"
+    return "arrived" if message.detail is None else "unproven"
+
+
+def parse_status(payload: Mapping[str, object], name: str = "status") -> dict[str, BellhopMessage]:
+    parsed = [parse_message(entry) for entry in _entries(payload, "messages", name)]
     return {message.id: message for message in parsed if message is not None}

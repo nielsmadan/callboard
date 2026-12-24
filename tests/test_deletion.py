@@ -25,7 +25,18 @@ from callboard.store import (
     open_store,
     schema_version,
 )
-from helpers import CLOCK, Callboard, FakeBellhop, Result, audit, enable, rows, seed
+from helpers import (
+    CLOCK,
+    Callboard,
+    FakeBellhop,
+    Result,
+    audit,
+    enable,
+    lose_outcome,
+    rows,
+    seed,
+    send,
+)
 
 CANARY = "synthetic-canary-7f3a"
 FIRST = "cb_000000000001"
@@ -47,13 +58,6 @@ def screened(
     seed(("enki", "enki"), ("nanna", "sess-nanna"), ("utu", "sess-utu"), ("niels", None))
     enable(scorer)
     return ringing
-
-
-def send(cb: Callboard, *argv: str, sender: str = "enki") -> str:
-    result = cb("--as", sender, *argv, "--json")
-    assert result.code == 0, result
-    identifier: str = result.json()["message"]["id"]
-    return identifier
 
 
 def delete(cb: Callboard, message_id: str = FIRST, reason: str = REASON, **kwargs: Any) -> Result:
@@ -395,13 +399,6 @@ def _pending(cb: Callboard, bellhop: FakeBellhop) -> str:
     bellhop.replay("send", "send-pending.json")
     bellhop.replay("status", "status-pending.json")
     return send(cb, "dm", "nanna", CANARY)
-
-
-def lose_outcome(bellhop: FakeBellhop) -> None:
-    failure = {"code": "internal_error", "message": "synthetic"}
-    bellhop.respond(
-        "send", {"schema_version": 1, "status": "error", "exit_code": 1, "error": failure}
-    )
 
 
 def _lost(cb: Callboard, bellhop: FakeBellhop) -> str:

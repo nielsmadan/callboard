@@ -8,8 +8,9 @@ machine, and rings each recipient's session through [bellhop](https://github.com
 - Python 3.13 and [uv](https://docs.astral.sh/uv/).
 - `bellhop` on `PATH` (or named by `ping_command` in the config, below). callboard calls these
   bellhop commands and nothing else: `whoami --json`, `sessions --json`, `agents --json`,
-  `send … --json` and `status … --json`. How to install and configure bellhop, and which agents it
-  can reach, is in bellhop's own README.
+  `send … --json`, `status … --json` and `settle … --json`. A bellhop without `settle` (0.5.0 and
+  older) works too: a ring for a message you have already read then still arrives. How to install
+  and configure bellhop, and which agents it can reach, is in bellhop's own README.
 
 With Homebrew, bellhop first, because Homebrew trusts only a formula installed by its full name:
 
@@ -152,10 +153,10 @@ skills folder, for example `~/.claude/skills/callboard` for Claude Code or
 - Store: `$XDG_DATA_HOME/callboard/callboard.sqlite` (default `~/.local/share/callboard`).
 - Attachments: `attachments/<sha256>` next to the store, read-only (mode 0400).
 - Trace: `trace.jsonl` next to the store (4 MiB, then one older file `trace.jsonl.1`). It gets one
-  line per traced command and one per message sent. Send commands and `search` record their operation
+  line per traced command, one per message sent and one per `bellhop settle` call. Send commands and `search` record their operation
   name, exit code and any stable error code. Sent events record the receipts and warning count. `callboard log`
   prints the last 40 events, `callboard log cb_1e84944a8cea` filters to one message, and
-  `callboard log --errors` shows failed commands and sends with warnings. `CALLBOARD_TRACE=off`
+  `callboard log --errors` shows failed commands, sends with warnings and failed `settle` calls. `CALLBOARD_TRACE=off`
   stops a command from writing to the trace. `callboard log`, `callboard prune --dry-run` and
   `callboard doctor --reclaim-handle <handle>` skip tracing.
   What each ring did inside bellhop is in bellhop's own trace (`bellhop log`).
