@@ -189,26 +189,32 @@ def test_a_direct_message_that_was_not_meant_to_ring_is_left_out(
 
 
 @pytest.mark.parametrize(
-    "command",
-    [("delete",), ("admin", "delete", "--acknowledge-operator")],
+    ("command", "noticed"),
+    [(("delete",), []), (("admin", "delete", "--acknowledge-operator"), ["enki"])],
     ids=["by-its-sender", "by-the-operator"],
 )
-def test_a_deleted_message_is_left_out(
+def test_neither_a_deleted_message_nor_its_deletion_notice_is_listed(
     cb: Callboard,
     people: FakeBellhop,
     scorer: Path,
     monkeypatch: pytest.MonkeyPatch,
     command: tuple[str, ...],
+    noticed: list[str],
 ) -> None:
-    message = dm(cb, LONG)
+    people.replay("whoami", "whoami.json")
+    assert cb("dm", "nanna", LONG).code == 0
+    message = str(rows("SELECT id FROM messages")[0][0])
     control = dm(cb, LONG, to="utu")
     assert listed(recover(cb)) == [message, control]
     monkeypatch.setenv("ADMISSION_SCORE", "0.01")
-    people.replay("whoami", "whoami.json")
     enable(scorer)
     result = cb(*command, message, stdin="posted in the wrong conversation")
     assert result.code == 0, result.err
-    assert listed(recover(cb)) == [control]
+    assert [
+        entry["argv"][1] for entry in people.entries() if "was deleted" in entry["stdin"]
+    ] == noticed
+    found = recover(cb)
+    assert (listed(found), found["skipped"]) == ([control], [])
 
 
 def test_a_now_message_is_listed(cb: Callboard, people: FakeBellhop) -> None:
