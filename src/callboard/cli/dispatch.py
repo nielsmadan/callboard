@@ -83,6 +83,7 @@ UNTRACED = frozenset(
         ("log",),
         ("contacts",),
         ("admin", "redact"),
+        ("admin", "recovery-candidates"),
     }
 )
 

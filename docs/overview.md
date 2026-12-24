@@ -16,7 +16,8 @@ User guides:
   observe conversations on this machine and mark nothing read, `archive` and `restore`, which
   move a finished conversation out of the default listings and back, `admin redact`, which
   redacts one local message, `admin delete` and `admin deletion`, which delete one message in
-  ordinary use and list its remaining copies, and `group remove --force`,
+  ordinary use and list its remaining copies, `admin recovery-candidates`, which lists direct
+  messages that never reached their agent, and `group remove --force`,
   which deletes a local group with its messages.
 
 App:
@@ -64,6 +65,8 @@ For builders:
 - [0013 — Deleting one message](decisions/0013-delete-one-message.md): the tombstone, evidence
   classes and notices, and the schema v22 upgrade. In the code, `deletion.delete_message` commits
   everything at once and `ping.ring_notices` sends what the commit recorded.
+- [0014 — Listing direct messages that never arrived](decisions/0014-recovery-candidates.md): what
+  counts as not arrived, and why callboard only lists.
 - [Loadout snippets](handoff/loadout-snippets.md): installing the skill and allowing the commands
   through loadout; proposed, not applied.
 - [Live smoke](tests/smoke.md): the end-to-end run against real agents, and its record.

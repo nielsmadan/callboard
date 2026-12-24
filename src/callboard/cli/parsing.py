@@ -614,6 +614,22 @@ def _add_admin(commands: "argparse._SubParsersAction[_Parser]") -> None:
         help=f"how often to look for changes, {MIN_INTERVAL} to {MAX_INTERVAL:g} seconds",
     )
     watch.add_argument("--json", action="store_true", help="print one JSON object per line")
+    recovery = actions.add_parser(
+        "recovery-candidates",
+        parents=[_rejected_as()],
+        help="list direct messages whose ring never reached a local agent",
+    )
+    recovery.add_argument(
+        "--limit",
+        type=_within(MAX_ADMIN_LIMIT),
+        default=50,
+        metavar="N",
+        help=f"how many candidates, at most {MAX_ADMIN_LIMIT}",
+    )
+    recovery.add_argument("--cursor", metavar="TOKEN", help="continue from a next_cursor")
+    recovery.add_argument(
+        "--json", action="store_true", required=True, help="print one JSON object"
+    )
 
 
 def _add_security(commands: "argparse._SubParsersAction[_Parser]") -> None:
@@ -703,6 +719,7 @@ PRIVATE_COMMANDS = (
     ("admin", "redact"),
     ("delete",),
     ("admin", "delete"),
+    ("admin", "recovery-candidates"),
 )
 
 

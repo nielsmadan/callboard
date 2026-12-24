@@ -92,6 +92,7 @@ callboard admin delete MESSAGE_ID --acknowledge-operator [--json] < reason.txt  
 callboard admin deletion [MESSAGE_ID] [--limit N] [--json]   # deletion records and cleanup lists
 callboard federation sync [PEER] [--json]        # retry notices, refresh directories and drain outgoing work
 callboard admin conversations [--include-archived] [--json]   # every active local conversation
+callboard admin recovery-candidates --json [--limit N] [--cursor TOKEN] # direct messages never received
 callboard --version
 ```
 
@@ -125,6 +126,8 @@ local conversations and mark nothing read; `admin conversations` lists archived 
 as a fresh snapshot. An operator can archive a finished
 conversation (`callboard archive group:ops --as <human>`), which moves it out of the default
 listings and searches but keeps its history, and restore it later. See [Admin](docs/user/admin.md).
+The `recovery-candidates` admin command lists direct messages that never reached their local
+agent, for a scheduler that starts stopped agents.
 The local operator can preview a single-message redaction or apply it during maintenance with
 `callboard admin redact MESSAGE_ID`;
 the admin guide describes its verification limits. `callboard admin delete <id>` withdraws a message in
