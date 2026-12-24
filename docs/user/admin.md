@@ -335,11 +335,12 @@ transcript. Where Bellhop cannot confirm a delivery, a message the agent saw can
 until the agent reads it.
 
 `--limit` (default 50, at most 500) bounds the candidates. One run examines at most 500 receipts
-and finishes within 3 seconds, process start and Bellhop calls included. When it stops before the
-end, `next_cursor` continues after the last receipt it settled, so pages never overlap. A receipt is
-settled once the run has listed it, skipped it or left it out. A run that settles none before its
-deadline gives `next_cursor: null` with `incomplete: true` and a warning. Later pages keep the first
-page's upper bound, so they hold no message sent since. Run without `--cursor` for a fresh listing.
+and stops its work after 2.5 seconds, Bellhop calls included; with process start it normally finishes
+within 3 seconds. When it stops before the end, `next_cursor` continues after the last receipt it
+settled, so pages never overlap. A receipt is settled once the run has listed it, skipped it or left
+it out. A run that settles none before its deadline gives `next_cursor: null` with `incomplete: true`
+and a warning. Later pages keep the first page's upper bound, so they hold no message sent since. Run
+without `--cursor` for a fresh listing.
 
 The command writes nothing to Callboard's store: no read marks, no receipt updates, no migration
 and no store creation. SQLite may create WAL coordination files while reading. Asking Bellhop does

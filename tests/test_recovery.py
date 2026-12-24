@@ -3,8 +3,9 @@ import os
 import sqlite3
 import subprocess
 import sys
+import threading
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from contextlib import closing
 from dataclasses import replace
 from datetime import UTC, datetime
@@ -13,7 +14,7 @@ from typing import Any
 
 import pytest
 
-from callboard.bellhop_client import caller_for
+from callboard.bellhop_client import BellhopTimeout, Reply, caller_for
 from callboard.cli.dispatch import run
 from callboard.models import STAMP, Runtime
 from callboard.paths import config_path, data_dir, store_path
@@ -189,26 +190,32 @@ def test_a_direct_message_that_was_not_meant_to_ring_is_left_out(
 
 
 @pytest.mark.parametrize(
-    "command",
-    [("delete",), ("admin", "delete", "--acknowledge-operator")],
+    ("command", "noticed"),
+    [(("delete",), []), (("admin", "delete", "--acknowledge-operator"), ["enki"])],
     ids=["by-its-sender", "by-the-operator"],
 )
-def test_a_deleted_message_is_left_out(
+def test_neither_a_deleted_message_nor_its_deletion_notice_is_listed(
     cb: Callboard,
     people: FakeBellhop,
     scorer: Path,
     monkeypatch: pytest.MonkeyPatch,
     command: tuple[str, ...],
+    noticed: list[str],
 ) -> None:
-    message = dm(cb, LONG)
+    people.replay("whoami", "whoami.json")
+    assert cb("dm", "nanna", LONG).code == 0
+    message = str(rows("SELECT id FROM messages")[0][0])
     control = dm(cb, LONG, to="utu")
     assert listed(recover(cb)) == [message, control]
     monkeypatch.setenv("ADMISSION_SCORE", "0.01")
-    people.replay("whoami", "whoami.json")
     enable(scorer)
     result = cb(*command, message, stdin="posted in the wrong conversation")
     assert result.code == 0, result.err
-    assert listed(recover(cb)) == [control]
+    assert [
+        entry["argv"][1] for entry in people.entries() if "was deleted" in entry["stdin"]
+    ] == noticed
+    found = recover(cb)
+    assert (listed(found), found["skipped"]) == ([control], [])
 
 
 def test_a_now_message_is_listed(cb: Callboard, people: FakeBellhop) -> None:
@@ -269,13 +276,33 @@ def test_listing_emits_no_command_trace(people: FakeBellhop) -> None:
     assert events == []
 
 
-def test_a_later_status_call_gets_only_the_time_that_is_left(people: FakeBellhop) -> None:
-    people.behave(sleep=30)
+def _time_out_every_call(monkeypatch: pytest.MonkeyPatch) -> list[float]:
+    limits: list[float] = []
+
+    def timed_out(
+        command: Sequence[str],
+        arguments: Sequence[str],
+        env: Mapping[str, str],
+        timeout: float,
+        stdin: str | None = None,
+        cancel: threading.Event | None = None,
+    ) -> Reply:
+        limits.append(timeout)
+        raise BellhopTimeout("bellhop status: no answer", code="bellhop_failed")
+
+    monkeypatch.setattr("callboard.bellhop_client.run", timed_out)
+    return limits
+
+
+def test_a_status_call_gets_no_more_than_the_time_left(monkeypatch: pytest.MonkeyPatch) -> None:
+    limits = _time_out_every_call(monkeypatch)
     caller = caller_for(["bellhop"], os.environ, 30.0)
-    started = time.monotonic()
-    found = ring_lookup(replace(caller, deadline=started + 0.5), ["bh_000000000001"])
-    assert time.monotonic() - started < 3
-    assert found == Lookup(failure=LOOKUP_TIMED_OUT)
+    ring_lookup(replace(caller, deadline=time.monotonic() + 5), ["bh_000000000001"])
+    assert len(limits) == 1
+    assert 0 < limits[0] <= 5
+    expired = replace(caller, deadline=time.monotonic() - 1)
+    assert ring_lookup(expired, ["bh_000000000002"]) == Lookup(failure=LOOKUP_TIMED_OUT)
+    assert len(limits) == 1
 
 
 @pytest.mark.parametrize(
@@ -369,7 +396,7 @@ def test_a_failed_status_lookup_skips_the_ring_and_keeps_the_proven_ones(
     assert found["warnings"] == [f"some rings are unproven: {LOOKUP_FAILED}"]
 
 
-def test_a_hanging_bellhop_leaves_the_whole_process_inside_three_seconds(
+def test_a_hanging_bellhop_leaves_the_whole_process_inside_five_seconds(
     cb: Callboard, people: FakeBellhop
 ) -> None:
     unproven = dm(cb, clock=_now())
@@ -383,7 +410,7 @@ def test_a_hanging_bellhop_leaves_the_whole_process_inside_three_seconds(
         timeout=30,
         check=True,
     )
-    assert time.monotonic() - started < 3
+    assert time.monotonic() - started < 5
     found = json.loads(done.stdout)
     assert listed(found) == [proven]
     assert found["skipped"] == [{"id": unproven, "recipient": "nanna", "reason": LOOKUP_TIMED_OUT}]
@@ -746,12 +773,19 @@ def test_an_expired_deadline_stops_after_the_rows_in_hand() -> None:
     assert ([item.id for item in found.candidates], found.position.seq) == (["cb_1", "cb_2"], 2)
 
 
-def test_the_config_timeout_cannot_stretch_the_deadline(cb: Callboard, people: FakeBellhop) -> None:
+@pytest.mark.parametrize(("deadline", "longest"), [(20.0, 2.5), (1.0, 1.0)])
+def test_the_command_gives_bellhop_at_most_its_own_deadline(
+    cb: Callboard,
+    people: FakeBellhop,
+    monkeypatch: pytest.MonkeyPatch,
+    deadline: float,
+    longest: float,
+) -> None:
     dm(cb)
-    people.behave(sleep=30)
-    started = time.monotonic()
-    found = recover(cb, deadline=1.0)
-    assert time.monotonic() - started < 2
+    limits = _time_out_every_call(monkeypatch)
+    found = recover(cb, deadline=deadline)
+    assert len(limits) == 1
+    assert 0 < limits[0] <= longest
     assert [item["reason"] for item in found["skipped"]] == [LOOKUP_TIMED_OUT]
 
 
