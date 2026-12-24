@@ -146,4 +146,4 @@ checks setup; `--reping` retries pending rings. Every command takes `--json` and
 ## What it cannot do
 
 - No way to reach the human user: there is no notifier. Tell your user in your own reply.
-- No deleting, editing or forwarding messages.
+- No editing or forwarding. `callboard delete <id>`, reason on stdin, hides your own message; no recall.

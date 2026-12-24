@@ -199,7 +199,7 @@ same-route join with ambiguous identity clears enrollment; inventory failure or 
 not. Enroll again using the commands above. This is a read-only snapshot, not authorization;
 `--reping`, `--prune` and `--as` cannot be combined with this inspection.
 
-This upgrade migrates the store to schema version 21 when a command opens it for writing.
+This upgrade migrates the store to schema version 22 when a command opens it for writing.
 Callboard 0.3.0, 0.4.0 and 0.5.0 cannot read the upgraded store.
 Take a SQLite-consistent pre-upgrade backup before opening the store with the new version; rolling
 back requires restoring that copy and loses changes made since it. Follow the [backup and restore
@@ -208,8 +208,8 @@ binary that reads the config before adding `auto_reclaim_handles`, and remove th
 
 The optional `[security]` table enables message screening. Running
 `callboard security setup --mode llm --model <provider/model> --consent` agrees to send message
-subjects, bodies, attachment filenames, group descriptions and away notes to the screening
-provider. Pings for flagged messages carry a warning. `callboard read <message-id>` opens the original text and marks it read.
+subjects, bodies, attachment filenames, group descriptions, away notes and deletion reasons to the
+screening provider. Pings for flagged messages carry a warning. `callboard read <message-id>` opens the original text and marks it read.
 `callboard admin audit` lists flags, rejections and checker errors.
 [Screening setup and thresholds](security.md) · [Audit records](admin.md#reviewing-screening-events)
 

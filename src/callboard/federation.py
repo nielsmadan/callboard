@@ -16,7 +16,7 @@ from callboard.federation_store import (
     MembershipRejection,
     Work,
     check_screening_refusal,
-    claim_group_delivery,
+    claim_work,
     defer_work,
     enqueue,
     find_origin,
@@ -31,11 +31,12 @@ from callboard.federation_store import (
     settle_work,
 )
 from callboard.federation_wire import Direct, Origin, ReadAck, accepted, fingerprint
-from callboard.group_store import reaches_thread
+from callboard.group_store import awaits_deleted, reaches_thread
 from callboard.group_wire import (
     GROUP_EVENT,
     GROUP_MEMBERSHIP,
     GROUP_OPERATIONS,
+    PARENT_DELIVERY_FAILED,
     group_accepted,
     without_parent,
 )
@@ -255,8 +256,12 @@ def drain_peer(
             break
         attempted.append(work.seq)
         grouped = work.request.operation == GROUP_EVENT
-        if work.parent_state == "failed" and not grouped:
-            failed += settle_work(conn, work, "parent_delivery_failed")
+        if (work.parent_state == "failed" and not grouped) or (
+            grouped
+            and work.delivery is not None
+            and awaits_deleted(conn, work.delivery.message_id, work.delivery.recipient)
+        ):
+            failed += settle_work(conn, work, PARENT_DELIVERY_FAILED)
             continue
         if work.parent_state == "queued":
             defer_work(conn, work)
@@ -271,7 +276,7 @@ def drain_peer(
         ack = (
             group_accepted(request) if request.operation in GROUP_OPERATIONS else accepted(request)
         )
-        if grouped and work.delivery is not None and not claim_group_delivery(conn, work):
+        if not claim_work(conn, work):
             continue
         try:
             reply = send(peer, machine, request.operation, request.payload)

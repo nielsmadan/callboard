@@ -74,6 +74,7 @@ def message_of(row: sqlite3.Row) -> Message:
         group_position=row["group_position"] if "group_position" in columns else None,
         submission=None if state is None else Delivery(state, row["submission_error"]),
         thread_id=_thread_of(row, columns),
+        deleted="deleted_at" in columns and row["deleted_at"] is not None,
     )
 
 
@@ -179,8 +180,8 @@ def insert_message(
     stored = replace(draft, thread_id=draft.thread_id or thread_root(conn, draft.parent_id))
     conn.execute(
         "INSERT INTO messages"
-        " (id, conversation_id, sender, body, parent_id, created_at, flagged, thread_id)"
-        " VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        " (id, conversation_id, sender, body, parent_id, created_at, flagged, thread_id, sender_route)"
+        " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
         (
             stored.id,
             stored.conversation_id,
@@ -190,6 +191,7 @@ def insert_message(
             stored.created_at,
             stored.flagged,
             stored.thread_id,
+            stored.sender_route,
         ),
     )
     insert_attachments(conn, stored.id, attachments)

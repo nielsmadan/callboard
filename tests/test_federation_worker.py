@@ -18,6 +18,7 @@ import pytest
 from callboard.bellhop_client import Caller, Reply, call
 from callboard.cli import federation as cli
 from callboard.config import Peer
+from callboard.deletion import delete_message
 from callboard.federation import receive_direct
 from callboard.federation_wire import DELIVER_DM, READ_ACK, accepted, decode_direct
 from callboard.models import Notification
@@ -988,3 +989,48 @@ def test_slow_directory_refusals_leave_fair_full_turns_for_outbox_work(
     assert rows("SELECT state, count(*) FROM federation_deliveries GROUP BY state") == [
         ("received", 2)
     ]
+
+
+@pytest.mark.parametrize("command", ["worker", "sync"])
+def test_a_notice_left_unsent_by_another_process_is_sent(
+    cb: Callboard,
+    bellhop: FakeBellhop,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    command: str,
+) -> None:
+    root = tmp_path.resolve()
+    config = _set_config('[federation]\nmachine = "laptop"\n' + _peer_config("studio", root))
+    store = store_path(os.environ).resolve()
+    seed(("lead", None), ("sam", "alpha"))
+    bellhop.replay("send", "send-pending.json")
+    sent = cb("--as", "lead", "dm", "sam", "synthetic canary", "--json").json()["message"]["id"]
+    with closing(open_store(store)) as conn:
+        delete_message(conn, sent, "by mistake", CLOCK, sender=None)
+        conn.execute("UPDATE receipts SET ping_state = 'confirmed'")
+    submissions: list[Sequence[str]] = []
+
+    def send(_caller: Caller, args: Sequence[str], **_kwargs: object) -> Reply:
+        submissions.append(args)
+        return Reply(0, {"status": "ok", "message": {"id": "bh_00000000000a", "state": "sent"}})
+
+    ticks = iter(range(3))
+
+    def stop(_seconds: float) -> None:
+        if next(ticks, None) is None:
+            raise KeyboardInterrupt
+
+    monkeypatch.setattr("callboard.ping.call", send)
+    monkeypatch.setattr(cli, "exchange", lambda *args, **kwargs: {"roster": []})
+    monkeypatch.setattr(
+        cli, "time", type("Clock", (), {"monotonic": time.monotonic, "sleep": stop})
+    )
+    if command == "worker":
+        with pytest.raises(KeyboardInterrupt):
+            cb(*_worker_args(config, store, _executable(root / "bellhop")))
+    else:
+        assert cb("federation", "sync").code == 0
+    (notice,) = submissions
+    assert notice[notice.index("--key") + 1] == f"delete:{sent}:sam"
+    assert "--wake" not in notice
+    assert rows("SELECT notice FROM deletion_recipients WHERE recipient = 'sam'") == [("stored",)]

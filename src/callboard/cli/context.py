@@ -14,7 +14,7 @@ from callboard.errors import CallboardError
 from callboard.identity import resolve_caller
 from callboard.models import Attachment, AuditOutcome, Message, Participant, Runtime
 from callboard.paths import attachments_dir, config_path, store_path
-from callboard.ping import ring_messages
+from callboard.ping import ring_messages, ring_notices
 from callboard.security import ScreenAction, ScreenResult, screen
 from callboard.store import insert_audit, open_store, record_agent_activity, write
 
@@ -160,11 +160,27 @@ def group_attachment_guard(runtime: Runtime) -> Iterator[None]:
 
 
 def draft_of(
-    conversation_id: str, sender: str, body: str, parent_id: str | None, runtime: Runtime
+    conversation_id: str,
+    sender: str,
+    body: str,
+    parent_id: str | None,
+    runtime: Runtime,
+    route: str | None = None,
 ) -> Message:
     return Message(
-        f"cb_{runtime.token()}", conversation_id, sender, body, parent_id, runtime.clock()
+        f"cb_{runtime.token()}",
+        conversation_id,
+        sender,
+        body,
+        parent_id,
+        runtime.clock(),
+        sender_route=route,
     )
+
+
+def session_route(args: argparse.Namespace, runtime: Runtime, caller: Participant) -> str | None:
+    named = args.as_handle or runtime.env.get("CALLBOARD_AS")
+    return None if named else caller.route
 
 
 def screen_text(
@@ -173,7 +189,7 @@ def screen_text(
     recipients: Sequence[str],
     config: Config,
     runtime: Runtime,
-    noun: Literal["description", "away note"],
+    noun: Literal["description", "away note", "deletion reason"],
 ) -> None:
     if config.security.enabled:
         policy = Screening(noun, frozenset({"flag", "reject"}))
@@ -186,4 +202,5 @@ def bellhop(runtime: Runtime, config: Config) -> Caller:
 
 def ring(conn: sqlite3.Connection, message_id: str, bell: Caller, now: str) -> list[str]:
     _, warnings = ring_messages(conn, [message_id], bell, now)
+    ring_notices(conn, bell, now, message_id)
     return warnings

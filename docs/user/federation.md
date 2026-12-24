@@ -225,6 +225,8 @@ authorization for this command. Check with `loginctl show-user "$(id -un)" -p Li
 
 ## Use and diagnose
 
+- Upgrade all paired machines before anyone deletes a message in a shared group. An older machine can
+  permanently lose a receipt or read for a deleted post. See [Admin](admin.md#deleting-one-message).
 - Address a remote handle as `studio/alex`. A remote DM is queued in your local store
   and delivered when the worker reaches the peer. The receiving account must have
   joined the handle first. For shared groups, the home host controls membership and

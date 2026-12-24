@@ -3,7 +3,7 @@ import sqlite3
 from dataclasses import dataclass
 
 from callboard.federation_wire import Origin
-from callboard.group_wire import GroupKey
+from callboard.group_wire import MESSAGE_DELETED, MESSAGE_DELETED_UNCONFIRMED, GroupKey
 from callboard.models import Delivery
 
 GROUP_POST_JOINS = """
@@ -33,11 +33,12 @@ VISIBLE_THREAD = (
     + thread_hidden(thread="m.thread_id", handle=":caller")
     + " THEN m.thread_id END)"
 )
-_UNREACHABLE_ANCESTOR = """WITH RECURSIVE up(id, root) AS (
+_ANCESTORS = """WITH RECURSIVE up(id, root) AS (
   SELECT parent_id, thread_id FROM messages WHERE id = :message
   UNION ALL
   SELECT m.parent_id, up.root FROM messages AS m JOIN up ON m.id = up.id WHERE up.id != up.root
-)
+)"""
+_UNREACHABLE_ANCESTOR = f"""{_ANCESTORS}
 SELECT 1 FROM up WHERE up.id IS NOT NULL AND (
   NOT EXISTS (
     SELECT 1 FROM group_post_audience WHERE message_id = up.id AND handle = :handle
@@ -46,6 +47,15 @@ SELECT 1 FROM up WHERE up.id IS NOT NULL AND (
     WHERE message_id = up.id AND recipient = :handle AND state = 'failed'
   )
 ) LIMIT 1"""
+_DELETED_ANCESTOR = f"""{_ANCESTORS}
+SELECT 1 FROM up JOIN federation_deliveries AS d ON d.message_id = up.id AND d.recipient = :handle
+WHERE d.state = 'failed' AND d.error IN ('{MESSAGE_DELETED}', '{MESSAGE_DELETED_UNCONFIRMED}')
+LIMIT 1"""
+
+
+def awaits_deleted(conn: sqlite3.Connection, message_id: str, handle: str) -> bool:
+    found = conn.execute(_DELETED_ANCESTOR, {"message": message_id, "handle": handle})
+    return found.fetchone() is not None
 
 
 def reaches_thread(conn: sqlite3.Connection, message_id: str, handle: str) -> bool:

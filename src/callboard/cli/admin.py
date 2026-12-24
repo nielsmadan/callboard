@@ -10,6 +10,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TextIO
 
+from callboard.cli.deletion import admin_delete, admin_deletion
 from callboard.cli.presentation import emit
 from callboard.cli.redaction import redact
 from callboard.cli.rendering import (
@@ -380,6 +381,8 @@ def watch(args: argparse.Namespace, runtime: Runtime) -> int:
 
 ACTIONS: Mapping[str, Callable[[argparse.Namespace, Runtime], int]] = {
     "redact": redact,
+    "delete": admin_delete,
+    "deletion": admin_deletion,
     "audit": audit,
     "conversations": conversations,
     "history": history,

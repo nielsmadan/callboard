@@ -17,6 +17,7 @@ from callboard.cli.context import (
     group_attachment_guard,
     ring,
     screen_text,
+    session_route,
     settings,
 )
 from callboard.cli.presentation import diagnostic, emit
@@ -236,7 +237,12 @@ def dm(args: argparse.Namespace, runtime: Runtime) -> int:
             raise CallboardError("cannot send a direct message to yourself", code="usage")
         require_participants(conn, [recipient])
         draft = draft_of(
-            dm_id(caller.handle, recipient), caller.handle, body, args.reply_to, runtime
+            dm_id(caller.handle, recipient),
+            caller.handle,
+            body,
+            args.reply_to,
+            runtime,
+            session_route(args, runtime, caller),
         )
         check_parent(conn, draft.parent_id, draft.conversation_id, caller=caller.handle)
         admitted = admit(conn, draft, Destination((recipient,)), args.attach, config, runtime)
@@ -329,7 +335,14 @@ def _group_send(args: argparse.Namespace, runtime: Runtime) -> int:
         reach = broadcast(body)
         running, lookup = _here_routes(None if "/" in name else reach, bell)
         paused = time.monotonic()
-        draft = draft_of(f"group:{name}", caller.handle, body, args.reply_to, runtime)
+        draft = draft_of(
+            f"group:{name}",
+            caller.handle,
+            body,
+            args.reply_to,
+            runtime,
+            session_route(args, runtime, caller),
+        )
         with group_attachment_guard(runtime) if args.attach else nullcontext():
             recipients = _group_recipients(conn, draft, attached=bool(args.attach))
             admitted = admit(conn, draft, Destination(recipients), args.attach, config, runtime)
@@ -632,7 +645,9 @@ def _mail_send(args: argparse.Namespace, runtime: Runtime) -> int:
     bell = bellhop(runtime, config)
     with as_caller(args, runtime, bell) as (conn, caller):
         paused = time.monotonic()
-        draft = draft_of("", caller.handle, body, None, runtime)
+        draft = draft_of(
+            "", caller.handle, body, None, runtime, session_route(args, runtime, caller)
+        )
         draft = replace(draft, conversation_id=f"mail:{runtime.token()}")
         roles = addressees(caller.handle, to, cc)
         recipients = sorted(roles)
@@ -663,7 +678,14 @@ def _mail_reply(args: argparse.Namespace, runtime: Runtime) -> int:
         paused = time.monotonic()
         with read_transaction(conn):
             thread, recipients = require_mail_thread(conn, args.message_id, caller.handle)
-        draft = draft_of(thread.id, caller.handle, body, args.message_id, runtime)
+        draft = draft_of(
+            thread.id,
+            caller.handle,
+            body,
+            args.message_id,
+            runtime,
+            session_route(args, runtime, caller),
+        )
         admitted = admit(
             conn, draft, Destination(recipients, thread.subject), args.attach, config, runtime
         )

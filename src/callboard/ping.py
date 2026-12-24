@@ -62,7 +62,10 @@ MISMATCH = (
 OUTCOME_UNKNOWN = "the outcome is unknown; callboard doctor --reping settles it"
 STATE_ORDER = "|pending|sending|sent|failed|confirmed|read|"
 REMOTE_RING_LIMIT = 64
-PENDING_RING = "r.ping != 'none' AND r.ping_state = 'pending' AND r.bellhop_id IS NULL"
+PENDING_RING = (
+    "r.ping != 'none' AND r.ping_state = 'pending' AND r.bellhop_id IS NULL"
+    " AND m.deleted_at IS NULL"
+)
 CURRENT_ADMISSION = """(NOT EXISTS (
     SELECT 1 FROM group_posts AS gp JOIN group_instances AS gi ON gi.id = gp.instance_id
     WHERE gp.message_id = r.message_id AND gi.shared
@@ -422,6 +425,7 @@ def record(conn: sqlite3.Connection, rungs: Sequence[Rung], now: str) -> None:
                 "read_at": now if rung.bellhop and rung.bellhop.state in READ_STATES else None,
                 "message_id": rung.ring.message_id,
                 "recipient": rung.ring.recipient,
+                "route": rung.ring.route,
                 "order": STATE_ORDER,
             },
         )
@@ -438,8 +442,13 @@ def record(conn: sqlite3.Connection, rungs: Sequence[Rung], now: str) -> None:
     with write(conn):
         conn.executemany(
             "UPDATE receipts SET bellhop_id = :bellhop_id,"
+            " holder_route = CASE WHEN read_at IS NULL OR EXISTS (SELECT 1 FROM messages"
+            " WHERE id = :message_id AND deleted_at IS NOT NULL) THEN :route"
+            " ELSE holder_route END,"
             " bellhop_submitted_at = coalesce(bellhop_submitted_at, :submitted_at),"
-            " ping_state = :state, ping = coalesce(:ping, ping),"
+            " ping_state = :state, ping = CASE WHEN EXISTS (SELECT 1 FROM messages"
+            " WHERE id = :message_id AND deleted_at IS NOT NULL) THEN ping"
+            " ELSE coalesce(:ping, ping) END,"
             " read_at = CASE WHEN inline = 1 AND read_at IS NULL THEN :read_at ELSE read_at END"
             " WHERE message_id = :message_id AND recipient = :recipient"
             " AND ((bellhop_id IS NULL AND :bellhop_id IS NOT NULL)"
@@ -544,6 +553,145 @@ def _ring_and_record[T](
     return len(answered), [warning for rung in rungs for warning in rung.warnings]
 
 
+NOTICE_WINDOW = timedelta(days=7)
+NOTICE_SENDER = "callboard"
+KEY_MISMATCH = "is already stored for"
+NOTICE_ROWS = """SELECT d.message_id, d.recipient, d.holder_route, d.notice, d.notice_detail,
+  m.deleted_at,
+  p.route, p.kind = 'agent' AND p.peer IS NULL AND p.pruned_at IS NULL AS reachable,
+  a.attention = 'mute' AS muted, live.id IS NULL AS gone,
+  c.kind = 'group' AND a.handle IS NULL AS left_group
+FROM deletion_recipients AS d
+JOIN message_deletions AS m ON m.message_id = d.message_id
+LEFT JOIN participants AS p ON p.handle = d.recipient
+LEFT JOIN messages AS live ON live.id = d.message_id
+LEFT JOIN conversations AS c ON c.id = live.conversation_id
+LEFT JOIN members AS a ON a.conversation_id = c.id AND a.handle = d.recipient
+WHERE d.notice IN ('pending', 'uncertain') AND d.notice_detail IS NOT 'key_mismatch'
+  AND (NOT :unsent OR d.notice = 'pending')
+  AND (:message IS NULL OR d.message_id = :message)
+ORDER BY m.rowid, d.recipient"""
+
+
+def notice_text(message_id: str) -> str:
+    return f"Callboard message {message_id} was deleted. Please check your local copies."
+
+
+def _notice_obstacle(row: sqlite3.Row, oldest: str) -> str | None:
+    if not row["reachable"] or row["route"] is None:
+        return "no_local_agent"
+    if row["holder_route"] is None:
+        return "holder_unknown"
+    if row["holder_route"] != row["route"]:
+        return "handle_rebound"
+    if row["gone"]:
+        return "group_deleted"
+    if row["left_group"]:
+        return "not_a_member"
+    return "expired" if row["notice"] == "uncertain" and row["deleted_at"] < oldest else None
+
+
+def _due_notices(
+    conn: sqlite3.Connection, message_id: str | None, now: str, *, unsent: bool
+) -> list[tuple[sqlite3.Row, Ring]]:
+    scope = {"message": message_id, "unsent": unsent}
+    if conn.execute(NOTICE_ROWS, scope).fetchone() is None:
+        return []
+    oldest = (datetime.fromisoformat(now) - NOTICE_WINDOW).strftime(STAMP)
+    with write(conn):
+        rows = conn.execute(NOTICE_ROWS, scope).fetchall()
+        judged = [(row, _notice_obstacle(row, oldest)) for row in rows]
+        conn.executemany(
+            "UPDATE deletion_recipients SET notice_detail = ?,"
+            " notice = CASE notice WHEN 'pending' THEN 'skipped' ELSE notice END"
+            " WHERE message_id = ? AND recipient = ?",
+            [
+                (obstacle, row["message_id"], row["recipient"])
+                for row, obstacle in judged
+                if obstacle is not None
+            ],
+        )
+        conn.executemany(
+            "UPDATE deletion_recipients SET notice = 'uncertain', notice_detail = 'outcome_unknown'"
+            " WHERE message_id = ? AND recipient = ?",
+            [(row["message_id"], row["recipient"]) for row, obstacle in judged if obstacle is None],
+        )
+        away = away_now(conn, now)
+    return [
+        (
+            row,
+            Ring(
+                f"delete:{row['message_id']}",
+                row["recipient"],
+                row["route"],
+                "hold" if row["muted"] or row["recipient"] in away else "idle",
+                NOTICE_SENDER,
+                notice_text(row["message_id"]),
+                allow_wake=False,
+            ),
+        )
+        for row, obstacle in judged
+        if obstacle is None
+    ]
+
+
+def _notice_outcome(row: sqlite3.Row, rung: Rung) -> tuple[str, str | None]:
+    if any(KEY_MISMATCH in warning for warning in rung.warnings):
+        return "uncertain", "key_mismatch"
+    if rung.failed:
+        return "refused", "not_delivered"
+    if rung.bellhop is not None:
+        return "stored", None
+    if rung.attempted:
+        return "uncertain", "outcome_unknown"
+    return row["notice"], row["notice_detail"]
+
+
+def ring_notices(
+    conn: sqlite3.Connection,
+    caller: Caller,
+    now: str,
+    message_id: str | None = None,
+    *,
+    unsent: bool = False,
+) -> tuple[int, list[str]]:
+    due = _due_notices(conn, message_id, now, unsent=unsent)
+    if not due:
+        return 0, []
+    cancel = threading.Event()
+    with ThreadPoolExecutor(max_workers=min(MAX_PARALLEL, len(due))) as pool:
+        try:
+            rungs = list(pool.map(lambda item: ring_one(item[1], caller, cancel), due))
+        except BaseException:
+            cancel.set()
+            raise
+    outcomes = [
+        (*_notice_outcome(row, rung), rung, row) for (row, _), rung in zip(due, rungs, strict=True)
+    ]
+    with write(conn):
+        conn.executemany(
+            "UPDATE deletion_recipients SET notice = ?, notice_detail = ?, notice_bellhop_id = ?"
+            " WHERE message_id = ? AND recipient = ? AND notice IN ('pending', 'uncertain')",
+            [
+                (
+                    state,
+                    detail,
+                    rung.bellhop.id if rung.bellhop and detail != "key_mismatch" else None,
+                    row["message_id"],
+                    row["recipient"],
+                )
+                for state, detail, rung, row in outcomes
+            ],
+        )
+    stored = sum(state == "stored" for state, *_ in outcomes)
+    return stored, [
+        f"a deletion notice for {row['message_id']} is {state} ({detail});"
+        f" callboard admin deletion {row['message_id']} lists it"
+        for state, detail, _, row in outcomes
+        if state not in {"pending", "stored"}
+    ]
+
+
 def _cutoff(now: str) -> str:
     return (datetime.fromisoformat(now) - REFRESH_WINDOW).strftime(STAMP)
 
@@ -562,16 +710,18 @@ REFRESHABLE_FILTER = (
 )
 
 
-def _statuses(ids: Sequence[str], caller: Caller) -> tuple[dict[str, BellhopMessage], list[str]]:
+def _statuses(
+    ids: Sequence[str], caller: Caller
+) -> tuple[dict[str, BellhopMessage] | None, list[str]]:
     try:
         payload = call(caller, ["status", *ids, "--json"]).payload
         if payload.get("status") != "ok":
-            return {}, [f"refreshing receipts: bellhop status: {error_message(payload)}"]
+            return None, [f"refreshing receipts: bellhop status: {error_message(payload)}"]
         return parse_status(payload), [
             f"refreshing receipts: bellhop status: {item}" for item in warnings_of(payload)
         ]
     except CallboardError as error:
-        return {}, [f"refreshing receipts: {error}"]
+        return None, [f"refreshing receipts: {error}"]
 
 
 def refresh_invitation(
@@ -584,7 +734,7 @@ def refresh_invitation(
     ):
         return item, []
     found, warnings = _statuses([item.bellhop_id], caller)
-    updated = found.get(item.bellhop_id)
+    updated = (found or {}).get(item.bellhop_id)
     effective = _effective_ping(updated)
     if updated is not None and (
         updated.state != item.ping_state
@@ -605,6 +755,18 @@ def refresh_invitation(
 
 
 def refresh(
+    conn: sqlite3.Connection,
+    scope: Literal["recipient", "message"],
+    value: str,
+    caller: Caller,
+    now: str,
+) -> list[str]:
+    warnings = _refresh_receipts(conn, scope, value, caller, now)
+    ring_notices(conn, caller, now, unsent=True)
+    return warnings
+
+
+def _refresh_receipts(
     conn: sqlite3.Connection,
     scope: Literal["recipient", "message"],
     value: str,
@@ -635,3 +797,63 @@ def refresh(
             ],
         )
     return warnings
+
+
+CONFIRM_BATCH = 50
+CONFIRM_LIMIT = 200
+UNSETTLED_COPIES = """SELECT bellhop_id FROM receipts WHERE message_id = ? AND inline = 1
+AND bellhop_id IS NOT NULL AND ping_state IN ('pending', 'sending', 'sent') ORDER BY bellhop_id"""
+UNSETTLED_DELETIONS = """SELECT bellhop_copy FROM deletion_recipients
+WHERE evidence = 'uncertain' AND bellhop_copy IS NOT NULL
+  AND (:message IS NULL OR message_id = :message)
+ORDER BY checked_at IS NOT NULL, checked_at, rowid LIMIT :limit"""
+
+
+def _record_confirmed(
+    conn: sqlite3.Connection, batch: Sequence[str], found: Sequence[BellhopMessage], now: str
+) -> None:
+    confirmed = [
+        {"id": item.id, "state": item.state, "now": now, "order": STATE_ORDER}
+        for item in found
+        if item.state in READ_STATES
+    ]
+    with write(conn):
+        conn.executemany(
+            "UPDATE deletion_recipients SET checked_at = ? WHERE bellhop_copy = ?",
+            [(now, bellhop_id) for bellhop_id in batch],
+        )
+        conn.executemany(
+            "UPDATE receipts SET ping_state = :state, read_at = coalesce(read_at, :now)"
+            " WHERE bellhop_id = :id AND inline = 1"
+            " AND instr(:order, '|' || ping_state || '|') <= instr(:order, '|' || :state || '|')",
+            confirmed,
+        )
+        conn.executemany(
+            "UPDATE deletion_recipients SET evidence = 'known', detail = 'inline_ring_late',"
+            " notice = 'pending' WHERE bellhop_copy = :id AND evidence = 'uncertain'",
+            confirmed,
+        )
+
+
+def _confirm(conn: sqlite3.Connection, ids: Sequence[str], caller: Caller, now: str) -> list[str]:
+    for start in range(0, len(ids), CONFIRM_BATCH):
+        batch = ids[start : start + CONFIRM_BATCH]
+        found, warnings = _statuses(batch, caller)
+        _record_confirmed(conn, batch, list((found or {}).values()), now)
+        if found is None:
+            return warnings
+    return []
+
+
+def confirm_before_deletion(
+    conn: sqlite3.Connection, message_id: str, caller: Caller, now: str
+) -> list[str]:
+    ids = [row[0] for row in conn.execute(UNSETTLED_COPIES, (message_id,))]
+    return _confirm(conn, ids, caller, now)
+
+
+def confirm_deleted(
+    conn: sqlite3.Connection, caller: Caller, now: str, message_id: str | None = None
+) -> list[str]:
+    rows = conn.execute(UNSETTLED_DELETIONS, {"message": message_id, "limit": CONFIRM_LIMIT})
+    return _confirm(conn, [row[0] for row in rows], caller, now)

@@ -8,6 +8,7 @@ from callboard.cli.admin import admin
 from callboard.cli.chat import dm, group, mail
 from callboard.cli.commands import archive, away, back, join, prune, restore, who
 from callboard.cli.contacts import contacts
+from callboard.cli.deletion import delete
 from callboard.cli.doctor import doctor
 from callboard.cli.federation import federation
 from callboard.cli.invitations import invite
@@ -49,6 +50,7 @@ COMMANDS: Mapping[str, Command] = {
     "back": back,
     "conversations": conversations,
     "contacts": contacts,
+    "delete": delete,
     "dm": dm,
     "doctor": doctor,
     "federation": federation,
@@ -71,6 +73,7 @@ COMMANDS: Mapping[str, Command] = {
 }
 
 
+DELETIONS = (("delete",), ("admin", "delete"))
 UNTRACED = frozenset(
     {
         ("federation", "authorized-key"),
@@ -122,6 +125,11 @@ def _run(argv: Sequence[str], runtime: Runtime) -> tuple[tuple[str, ...], int | 
                 else "invalid redaction arguments"
             )
             return ("admin", "redact"), CallboardError(message, code="usage", extra=extra)
+        if not command and error.code == "usage" and private_operation(argv) in DELETIONS:
+            return private_operation(argv) or (), CallboardError(
+                "invalid delete arguments; give one message id and pipe the reason on stdin",
+                code="usage",
+            )
         return command or private_operation(argv) or (), error
 
 

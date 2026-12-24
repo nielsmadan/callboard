@@ -45,12 +45,17 @@ Before applying, the operator must establish and maintain a maintenance window:
    and verify before reopening. Restart fresh processes using the tested redaction-aware Callboard
    revision and a compatible schema.
 
-Apply supports schema versions 20 and 21; version 20 upgrades to 21 in the redaction transaction.
+Apply supports schema versions 20 to 22; version 20 upgrades to 21 in the redaction transaction.
 Older schemas must be upgraded before apply. Preview was tested with schemas 6, 7, 20 and 21;
 newer-than-supported schemas are refused. Other write-opening commands also migrate the store.
 Callboard 0.3.0, 0.4.0 and 0.5.0 cannot read schema 21. Restoring a pre-redaction backup can
 restore the original body and lose later changes; Callboard creates no automatic unredacted
 rollback copy. No upgrade of unrelated tools or peers is implied.
+
+`unconfirmed_peer_deliveries` counts copies that may have been sent and were never confirmed. It is
+separate from `recorded_peer_deliveries`, which counts confirmed ones. A queued direct message counts
+once a send was tried and its answer was lost. The upgrade to schema 22 cannot tell which direct
+messages queued at that moment had been tried, so all of them count until they settle.
 
 Canceled federation payloads leave existing delivery status unchanged; it may stay pending
 indefinitely or be settled by a late read. Queued replies waiting on that status may also remain
@@ -66,6 +71,90 @@ verification is partial. A repeat verifies the tombstone and queue, but cannot r
 original-body scan. Attachments are not removed.
 Notifications, remote peers, cached output, backups, SQLite WAL and free pages are outside this
 verification; logical redaction is not physical erasure or recall of delivered content.
+
+A message removed with `callboard delete <id>` or `callboard admin delete <id>` cannot be redacted, because
+its original text is gone. The preview and the apply both report `message_deleted`.
+
+## Deleting one message
+
+`callboard admin delete MESSAGE_ID --acknowledge-operator` deletes any one message while the store
+is in use. It follows the rules in [Chat](chat.md#deleting-a-message-you-sent) for the reason,
+screening and what stays. The flag is your statement that you act as the local operator. Callboard
+does not check who you are. The record says `local_operator`. If the command runs inside a session that
+holds a handle, the record also notes that handle as observed. It is a hint, not proof of who ran it. Anyone who can run
+commands as this OS account can use it, agents included; the flag prevents accidents, not misuse.
+
+```
+$ echo "posted in the wrong conversation" | callboard admin delete cb_3e12ecfa07cf --acknowledge-operator
+deleted: cb_3e12ecfa07cf from enki in dm:enki:nanna deleted by (local operator) at 2026-11-13T23:41:02Z: posted in the wrong conversation
+queued copies canceled: 0
+peer locations: none recorded
+  enki  author (author); notice stored
+  nanna  known (read); bellhop copy bh_775d2d2b02e9; notice stored
+```
+
+`callboard admin deletion MESSAGE_ID` prints the same record and cleanup list later, even after the
+group is gone. Without an ID it lists the latest deletions, 50 unless `--limit` says otherwise. The
+record cannot be changed or removed, not even with `admin redact`, so a secret typed as the reason
+stays in it. Callboard does not copy the original text into the record.
+
+| Evidence | What it means |
+| --- | --- |
+| `known` | The recipient read the message (`read`), or a ring with its full text was confirmed (`inline_ring`). `inline_ring_late` and `peer_read_late` mean the ring's confirmation, or a paired machine's report of a read, arrived after the deletion. |
+| `uncertain` | They may have it: they were sent a pointer (`pointer_only`), a ring never settled (`ring_unsettled`), Bellhop accepted a ring and later reported it failed or expired (`ring_undelivered`), or a paired machine may hold it (`peer_copy`). |
+| `author` | They wrote the message, so their session probably holds it. This is not evidence of a read. Listed only when the operator deletes it. |
+| `none` | No copy was recorded: they were not rung (`not_rung`), Bellhop refused the ring (`ring_failed`), or the queued copy was never sent (`canceled_before_send`). |
+
+`history`, `search` and `read --peek` record nothing, so `none` does not prove that nobody saw it.
+A paired machine is always `uncertain` unless it reported a read. A report that arrives after the deletion
+updates the list. It can also add a recipient on another machine whom only the group's home knew about.
+A late report of a failed delivery turns `none` into `uncertain` (`peer_copy`), because the other
+machine may still have had the text. Reading the `[deleted]` text never counts.
+
+Before deleting, Callboard asks Bellhop about every unsettled ring that carried the text, however old.
+`callboard receipts <id>` and `callboard doctor --reping` ask again later, and a ring confirmed then
+becomes `known`. `callboard inbox` and `callboard back` can also find a recent one. The notice is then
+sent at once, or by the next of these commands or the federation worker. Reping checks up to 200 such
+rings a run, those checked longest ago first. A missing, failed or expired answer never turns
+`uncertain` into `none`.
+
+Only `known` recipients and the author, on this machine, are notified. Whether someone had the text and whether they
+can safely be told are separate: a `known` recipient with a skipped notice still needs telling, and
+the command warns you with the reason. A notice's state is one of:
+
+- `stored`: Bellhop accepted it. That does not mean it was read. For a stopped agent it waits, and
+  does not start the agent.
+- `refused`: Bellhop refused it.
+- `skipped`: nothing was sent. The handle has no local agent (`no_local_agent`), now belongs to
+  another session (`handle_rebound`), has left or been removed from the group (`not_a_member`), or the
+  whole group was deleted (`group_deleted`), so membership can no longer be checked. The session
+  that held the text is not known (`holder_unknown`): the receipt or message is from before schema 22,
+  or the author sent it with `--as`.
+- `uncertain`: it may have been sent. `callboard doctor --reping` retries it with the same key until
+  seven days after the deletion (`expired`). A `key_mismatch` is not retried.
+
+Replies below a canceled copy are listed with the recipient they cannot reach: `is expected to fail`
+is a forecast, and `failed` has happened. A forecast can still change, if a copy thought unconfirmed
+turns out to have arrived.
+
+**Upgrade every paired machine before deleting messages in a shared group.** A home that deletes a relayed
+post reports it to the author's machine as `message_deleted` or `message_deleted_unconfirmed`. A machine
+on an older version accepts the second report, but then discards a later receipt or read for that
+copy. It has acknowledged them, so they are not sent again, and upgrading does not bring them back:
+
+- The delivery keeps showing as failed. Only a first read that happens after the upgrade corrects it.
+- If the author's machine later deletes the same message, that recipient is `uncertain`, not `known`.
+- `admin redact` there counts the copy as failed, not as received.
+
+What a deletion leaves for you to clean up:
+
+- Sessions, transcripts, Bellhop messages, paired machines, chat relays and backups keep their copies.
+- Mail subjects, conversation descriptions and attachments stay, as does the origin
+  fingerprint Callboard needs to recognise a repeated delivery.
+- SQLite free pages and the WAL can hold the old text.
+- A queued payload that could not be tied to a message is counted as unidentified and left queued.
+
+A redacted message cannot be deleted; the command reports `message_redacted`.
 
 ## Reviewing screening events
 

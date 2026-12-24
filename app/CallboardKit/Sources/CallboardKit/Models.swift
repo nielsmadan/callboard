@@ -64,7 +64,8 @@ public struct DeliveryStatus: Decodable, Sendable, Equatable {
         switch state {
         case "queued": "Queued"
         case "received": "Received"
-        case "failed" where error == "membership_ended_unconfirmed": "Unconfirmed"
+        case "failed" where error == "membership_ended_unconfirmed" || error == "message_deleted_unconfirmed":
+            "Unconfirmed"
         case "failed": "Failed"
         default: "Unknown delivery status"
         }
@@ -86,9 +87,9 @@ public struct ChatMessage: Decodable, Sendable, Equatable, Identifiable {
     public let id: String
     public let conversationId: String
     public let sender: String
-    public let body: String
+    public private(set) var body: String
     public let flagged: Bool?
-    public let bodyTruncated: Bool
+    public private(set) var bodyTruncated: Bool
     public private(set) var parentId: String?
     public let createdAt: Date
     public let attachments: [AttachmentInfo]
@@ -105,6 +106,10 @@ public struct ChatMessage: Decodable, Sendable, Equatable, Identifiable {
         message.deliveries = update.deliveries
         message.deliveriesTruncated = update.deliveriesTruncated
         message.statusRevision = update.statusRevision
+        if update.deleted == true, let tombstone = update.body {
+            message.body = tombstone
+            message.bodyTruncated = false
+        }
         return message
     }
 }
@@ -118,6 +123,8 @@ public struct MessageStatusUpdate: Decodable, Sendable, Equatable {
     public let deliveries: [DestinationDelivery]?
     public let deliveriesTruncated: Bool?
     public let statusRevision: Int64
+    public let deleted: Bool?
+    public let body: String?
 }
 
 public struct MessageStatusBatch: Decodable, Sendable, Equatable {

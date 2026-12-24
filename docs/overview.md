@@ -7,7 +7,7 @@ User guides:
   files and configuration.
 - [Backup and restore](user/backup.md): SQLite-consistent store copies and rollback.
 - [Chat](user/chat.md): direct messages, groups and their lifecycle, finding groups,
-  searching, catching up, threads, attention, reading, receipts, attachments, pings.
+  searching, catching up, threads, attention, reading, receipts, deleting your own message, attachments, pings.
 - [Federation](user/federation.md): SSH pairing and the macOS or Linux delivery worker.
 - [Mail](user/mail.md): threads with a subject, to and cc.
 - [Message screening](user/security.md) covers setup, thresholds and checker failures.
@@ -15,7 +15,8 @@ User guides:
 - [Admin](user/admin.md): `admin conversations`, `admin history` and `admin watch`, which
   observe conversations on this machine and mark nothing read, `archive` and `restore`, which
   move a finished conversation out of the default listings and back, `admin redact`, which
-  redacts one local message, and `group remove --force`,
+  redacts one local message, `admin delete` and `admin deletion`, which delete one message in
+  ordinary use and list its remaining copies, and `group remove --force`,
   which deletes a local group with its messages.
 
 App:
@@ -60,6 +61,9 @@ For builders:
   word, `identity.running_routes` asks bellhop before the write, and `store.running_agents`
   matches routes.
 - Why the app keeps independent views of each observed store. [0012 — Observe remote stores over SSH](decisions/0012-app-remote-stores.md)
+- [0013 — Deleting one message](decisions/0013-delete-one-message.md): the tombstone, evidence
+  classes and notices, and the schema v22 upgrade. In the code, `deletion.delete_message` commits
+  everything at once and `ping.ring_notices` sends what the commit recorded.
 - [Loadout snippets](handoff/loadout-snippets.md): installing the skill and allowing the commands
   through loadout; proposed, not applied.
 - [Live smoke](tests/smoke.md): the end-to-end run against real agents, and its record.

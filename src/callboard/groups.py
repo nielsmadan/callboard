@@ -1,3 +1,4 @@
+import json
 import sqlite3
 import uuid
 from collections.abc import Sequence
@@ -28,6 +29,7 @@ from callboard.federation_store import (
     find_origin,
     message_origin,
     record_group_read,
+    record_late_copy,
     record_origin,
     report_group_delivery,
     reserve_intake,
@@ -61,7 +63,7 @@ from callboard.group_store import (
 )
 from callboard.group_wire import (
     MAX_POSITION,
-    MEMBERSHIP_ENDED_UNCONFIRMED,
+    UNCONFIRMED_ERRORS,
     Change,
     GroupChange,
     GroupEvent,
@@ -1009,7 +1011,7 @@ def _replica_receipt(
         mentioned=event.mentioned or recipient in audience.followers,
         silenced=event.post.ping == "none",
     )
-    ping = wanted if target.kind == "agent" else "none"
+    ping = wanted if target.kind == "agent" and not stored.deleted else "none"
     if event.post.origin.machine == event.recipient.partition("/")[0]:
         conn.execute(
             "UPDATE message_origins SET relay_peer = ? WHERE message_id = ?",
@@ -1068,18 +1070,21 @@ def _receive_report(conn: sqlite3.Connection, event: GroupReport, machine: str) 
            ON CONFLICT (message_id, reader) DO UPDATE SET state = excluded.state, error = excluded.error,
              read_at = coalesce(group_reports.read_at, excluded.read_at)
            WHERE group_reports.state = 'queued'
-             OR (group_reports.state = excluded.state AND excluded.error IS NOT ?)
-             OR (group_reports.error = ? AND excluded.state = 'received')""",
+             OR (group_reports.state = excluded.state
+               AND coalesce(excluded.error, '') NOT IN (SELECT value FROM json_each(?)))
+             OR (group_reports.error IN (SELECT value FROM json_each(?))
+               AND excluded.state = 'received')""",
         (
             stored.id,
             destination,
             event.delivery.state,
             event.delivery.error,
             event.read_at,
-            MEMBERSHIP_ENDED_UNCONFIRMED,
-            MEMBERSHIP_ENDED_UNCONFIRMED,
+            json.dumps(UNCONFIRMED_ERRORS),
+            json.dumps(UNCONFIRMED_ERRORS),
         ),
     )
+    record_late_copy(conn, stored.id, destination, read=event.read_at is not None)
 
 
 def group_lookup(conn: sqlite3.Connection, name: str, machine: str) -> dict[str, object]:

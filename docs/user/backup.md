@@ -65,9 +65,11 @@ and retain any data-directory trace logs separately if needed.
 
 ## Restore for rollback
 
-The new store schema cannot be read by Callboard 0.3.0, 0.4.0 or 0.5.0. Restoring the pre-upgrade copy
+Schema 22 cannot be read by any Callboard released before it, including 0.3.0, 0.4.0 and 0.5.0, and
+the upgrade is one-way. Upgrade every executable that opens the store together. Restoring the pre-upgrade copy
 loses database and attachment changes made after that copy. A backup from before redaction can
-restore the original message body. Redaction creates no automatic unredacted rollback copy. Stop
+restore the original message body. So can one from before `callboard delete <id>`, and it drops the record of
+that deletion. Neither operation creates an automatic copy of the original. Stop
 every Callboard client and federation receiver using the store before restoring. If peer exchanges have resumed since the
 backup, do not restore one side alone: coordinate peer reconciliation because group positions and
 membership revisions may have diverged. Set `cb_data` as above and `cb_backup` to

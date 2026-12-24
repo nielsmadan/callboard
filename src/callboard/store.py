@@ -29,6 +29,7 @@ BUSY_TIMEOUT_SECONDS = 30.0
 FEDERATION_BUSY_SECONDS = 2.0
 WAL_RETRY_SECONDS = 0.02
 REDACTION_SCHEMA_VERSION = 21
+DELETION_SCHEMA_VERSION = 22
 REDACTION_DELIVERY_SCHEMA_VERSION = 8
 FEDERATION_DISPATCH_SCHEMA_VERSION = 11
 REDACTION_QUEUE_SCHEMA_VERSION = 10
@@ -714,6 +715,76 @@ SCHEMA_V21: tuple[str, ...] = (
 )""",
 )
 
+SCHEMA_V22: tuple[str, ...] = (
+    "ALTER TABLE messages ADD COLUMN deleted_at TEXT",
+    "ALTER TABLE messages ADD COLUMN sender_route TEXT",
+    "ALTER TABLE receipts ADD COLUMN holder_route TEXT",
+    "ALTER TABLE receipts ADD COLUMN tombstone_read INTEGER NOT NULL DEFAULT 0",
+    """CREATE TABLE message_deletions (
+  message_id TEXT PRIMARY KEY,
+  conversation_id TEXT NOT NULL,
+  sender TEXT NOT NULL,
+  deleted_by TEXT,
+  authority TEXT NOT NULL CHECK (authority IN ('sender', 'local_operator')),
+  observed_handle TEXT,
+  deleted_at TEXT NOT NULL,
+  reason TEXT NOT NULL,
+  queued_canceled INTEGER NOT NULL CHECK (queued_canceled >= 0),
+  queued_unidentified INTEGER NOT NULL CHECK (queued_unidentified >= 0),
+  peer_locations TEXT NOT NULL,
+  peer_locations_complete INTEGER NOT NULL CHECK (peer_locations_complete IN (0, 1)),
+  CHECK ((authority = 'sender') = (deleted_by IS NOT NULL))
+)""",
+    """CREATE TRIGGER message_deletions_keep BEFORE DELETE ON message_deletions BEGIN
+         SELECT RAISE(ABORT, 'deletion records are permanent');
+       END""",
+    """CREATE TRIGGER message_deletions_fixed BEFORE UPDATE ON message_deletions BEGIN
+         SELECT RAISE(ABORT, 'deletion records are permanent');
+       END""",
+    """CREATE TABLE deletion_recipients (
+  message_id TEXT NOT NULL REFERENCES message_deletions (message_id),
+  recipient TEXT NOT NULL,
+  evidence TEXT NOT NULL CHECK (evidence IN ('known', 'uncertain', 'none', 'author')),
+  detail TEXT NOT NULL,
+  holder_route TEXT,
+  bellhop_copy TEXT,
+  notice TEXT CHECK (notice IN ('pending', 'stored', 'refused', 'skipped', 'uncertain')),
+  notice_detail TEXT,
+  notice_bellhop_id TEXT,
+  checked_at TEXT,
+  PRIMARY KEY (message_id, recipient),
+  CHECK ((evidence IN ('known', 'author')) = (notice IS NOT NULL))
+)""",
+    """CREATE INDEX deletion_recipients_open ON deletion_recipients (message_id)
+       WHERE notice IN ('pending', 'uncertain')""",
+    """CREATE INDEX deletion_recipients_unsettled ON deletion_recipients (checked_at)
+       WHERE evidence = 'uncertain' AND bellhop_copy IS NOT NULL""",
+    """CREATE TRIGGER deletion_late_copy AFTER UPDATE OF bellhop_id ON receipts
+       WHEN new.inline = 1 AND new.bellhop_id IS NOT old.bellhop_id BEGIN
+         UPDATE deletion_recipients SET bellhop_copy = new.bellhop_id,
+           holder_route = new.holder_route
+         WHERE message_id = new.message_id AND recipient = new.recipient;
+       END""",
+    """CREATE TRIGGER deletion_late_evidence AFTER UPDATE OF ping_state ON receipts
+       WHEN new.inline = 1 AND new.bellhop_id IS NOT NULL
+         AND new.ping_state IN ('confirmed', 'read') AND old.ping_state IS NOT new.ping_state BEGIN
+         UPDATE deletion_recipients SET evidence = 'known', detail = 'inline_ring_late',
+           holder_route = new.holder_route, notice = 'pending'
+         WHERE message_id = new.message_id AND recipient = new.recipient AND evidence != 'known';
+       END""",
+    _observer_trigger(
+        "message_deleted",
+        "UPDATE OF deleted_at ON messages",
+        "new.id",
+        "old.deleted_at IS NOT new.deleted_at",
+    ),
+    """UPDATE federation_deliveries SET dispatch = 'started'
+       WHERE state = 'queued' AND dispatch IS NULL AND (message_id, recipient) IN (
+         SELECT message_id, recipient FROM federation_outbox
+         WHERE operation = 'deliver_dm' AND message_id IS NOT NULL
+       )""",
+)
+
 
 MIGRATIONS: tuple[tuple[str, ...], ...] = (
     SCHEMA_V1,
@@ -737,6 +808,7 @@ MIGRATIONS: tuple[tuple[str, ...], ...] = (
     SCHEMA_V19,
     SCHEMA_V20,
     SCHEMA_V21,
+    SCHEMA_V22,
 )
 
 
@@ -1048,7 +1120,11 @@ def contains_text(value: object, needle: str) -> bool:
     return False
 
 
-def _redaction_peers(
+def has_deletions(conn: sqlite3.Connection) -> bool:
+    return schema_version(conn) >= DELETION_SCHEMA_VERSION
+
+
+def message_peers(
     conn: sqlite3.Connection, message_id: str, version: int, selected: Sequence[int], body: str
 ) -> tuple[list[str], bool, int]:
     candidates: list[object] = []
@@ -1114,6 +1190,17 @@ def _redaction_peers(
     return peers, truncated, unknown
 
 
+def _refuse_deleted(conn: sqlite3.Connection, version: int, message_id: str) -> None:
+    if version < DELETION_SCHEMA_VERSION:
+        return
+    row = conn.execute("SELECT deleted_at FROM messages WHERE id = ?", (message_id,)).fetchone()
+    if row is not None and row["deleted_at"] is not None:
+        raise CallboardError(
+            f"{message_id} was deleted; its original text is not available to redact",
+            code="message_deleted",
+        )
+
+
 def redaction_inventory(
     conn: sqlite3.Connection,
     message_id: str,
@@ -1129,6 +1216,7 @@ def redaction_inventory(
             raise CallboardError("message not found", code="message_not_found")
         body = message_row["body"]
     version = schema_version(conn)
+    _refuse_deleted(conn, version, message_id)
     selected = (
         (list(selected_ids) if selected_ids is not None else redaction_queue(conn, message_id))
         if version >= REDACTION_QUEUE_SCHEMA_VERSION
@@ -1237,7 +1325,7 @@ def redaction_inventory(
     )
     redacted = audit is not None
     if audit is None:
-        peers, peers_truncated, unknown_peers = _redaction_peers(
+        peers, peers_truncated, unknown_peers = message_peers(
             conn, message_id, version, selected or (), body
         )
     else:

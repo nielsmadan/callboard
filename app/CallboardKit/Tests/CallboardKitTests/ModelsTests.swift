@@ -36,6 +36,25 @@ struct ModelsTests {
         #expect(snapshot.conversations.map(\.formerIds) == [[], []])
     }
 
+    @Test func aDeletionUpdateReplacesTheLoadedBody() throws {
+        let message = try decoder.decode(ChatMessage.self, from: Data("""
+        {"seq":3,"id":"cb_000000000003","conversation_id":"group:ops","sender":"enki","body":"original",
+         "body_truncated":true,"parent_id":null,"created_at":"2026-11-14T09:00:00Z","attachments":[],
+         "status_revision":1}
+        """.utf8))
+        func update(_ extra: String) throws -> MessageStatusUpdate {
+            try decoder.decode(MessageStatusUpdate.self, from: Data("""
+            {"seq":3,"id":"cb_000000000003","conversation_id":"group:ops","status_revision":2\(extra)}
+            """.utf8))
+        }
+        let deleted = try message.applying(update(#","deleted":true,"body":"[deleted]""#))
+        #expect(deleted.body == "[deleted]")
+        #expect(deleted.bodyTruncated == false)
+        let delivered = try message.applying(update(""))
+        #expect(delivered.body == "original")
+        #expect(delivered.bodyTruncated)
+    }
+
     @Test func archiveOnlyWatchLineDecodesAsAMetadataBatch() throws {
         let batch = try decoder.decode(MessageBatch.self, from: Fixture.data("admin-watch-archive"))
         #expect(batch.cursor == 3)
@@ -112,6 +131,7 @@ struct ModelsTests {
     @Test(arguments: [
         (#"{"state":"queued","error":null}"#, "Queued", nil),
         (#"{"state":"failed","error":"membership_ended_unconfirmed"}"#, "Unconfirmed", "membership ended unconfirmed"),
+        (#"{"state":"failed","error":"message_deleted_unconfirmed"}"#, "Unconfirmed", "message deleted unconfirmed"),
         (#"{"state":"failed","error":"membership_ended"}"#, "Failed", "membership ended"),
         (#"{"state":"recalled","future":true}"#, "Unknown delivery status", nil)
     ] as [(String, String, String?)])

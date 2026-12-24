@@ -61,7 +61,7 @@ if not fixture:
     print(f"fake bellhop: no fixture for '{command}'", file=sys.stderr)
     sys.exit(2)
 payload = json.loads((CONTRACT / fixture).read_text(encoding="utf-8"))
-if os.environ.get("FAKE_BELLHOP_KEYED_IDS") and "--key" in arguments:
+if os.environ.get("FAKE_BELLHOP_KEYED_IDS") and "--key" in arguments and "message" in payload:
     key = arguments[arguments.index("--key") + 1]
     payload["message"]["key"] = key
     payload["message"]["id"] = "bh_" + hashlib.sha256(key.encode()).hexdigest()[:12]
