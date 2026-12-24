@@ -18,7 +18,9 @@ from callboard.models import (
     Ping,
     Receipt,
     ThreadRef,
+    WaitingRing,
     attention_level,
+    waiting_rings,
 )
 from callboard.text import thread_subject
 
@@ -183,9 +185,9 @@ UNION SELECT reader FROM (
 
 def mark_read(
     conn: sqlite3.Connection, message_ids: Sequence[str], recipient: str, now: str
-) -> None:
+) -> list[WaitingRing]:
     if not message_ids:
-        return
+        return []
     changed = conn.execute(
         "UPDATE receipts SET read_at = :now,"
         " tombstone_read = m.deleted_at IS NOT NULL,"
@@ -194,7 +196,7 @@ def mark_read(
         " FROM messages AS m WHERE m.id = receipts.message_id"
         " AND receipts.message_id IN (SELECT value FROM json_each(:ids))"
         " AND recipient = :recipient AND read_at IS NULL"
-        " RETURNING receipts.message_id, tombstone_read",
+        " RETURNING receipts.message_id, tombstone_read, bellhop_id, ping_state",
         {"now": now, "ids": json.dumps(message_ids), "recipient": recipient},
     ).fetchall()
     enqueue_reads(
@@ -202,6 +204,9 @@ def mark_read(
         [row["message_id"] for row in changed if not row["tombstone_read"]],
         recipient,
         now,
+    )
+    return waiting_rings(
+        (row["message_id"], recipient, row["bellhop_id"], row["ping_state"]) for row in changed
     )
 
 

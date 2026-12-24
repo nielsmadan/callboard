@@ -21,6 +21,9 @@ Copied but read by no test, kept so the set stays bellhop's whole contract (`UNU
 `inbox.json`, `integration-export.json`, `integration-show.json`, `integration-show-claude.json`,
 `launch-failed.json`, `launch-live.json`, `launch-started.json`.
 
+`settle.json` is copied the same way from bellhop commit **1f6b981**, the first one with
+`bellhop settle`.
+
 ## Derived
 
 Derived files keep their source's `key` (null for most) unless the row says otherwise. callboard always sends `--key` but never

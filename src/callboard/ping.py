@@ -4,9 +4,9 @@ import math
 import sqlite3
 import threading
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from typing import Literal
 
@@ -17,20 +17,33 @@ from callboard.bellhop_client import (
     BellhopTimeout,
     Caller,
     Reply,
+    arrival,
     call,
     error_code,
     error_message,
     parse_message,
     parse_status,
+    require_ok,
     warnings_of,
 )
 from callboard.config import Federation, Peer
 from callboard.errors import CallboardError
 from callboard.group_store import thread_hidden
-from callboard.models import SCREENING_WARNING, STAMP, BellhopMessage, Invitation, PingState
+from callboard.models import (
+    SCREENING_WARNING,
+    STAMP,
+    WAITING_STATES,
+    BellhopMessage,
+    Emit,
+    Invitation,
+    PingState,
+    WaitingRing,
+    quiet,
+)
 from callboard.refs import INVITATION_ID
 from callboard.store import (
     away_now,
+    busy_at_most,
     hold_away_rings,
     invitation_with_current_receipt,
     pinned_machine,
@@ -49,22 +62,31 @@ MAX_PARALLEL = 8
 CONFIRM_SECONDS = 5.0
 WAKE_SECONDS = 10.0
 REFRESH_WINDOW = timedelta(minutes=15)
+SETTLE_SECONDS = 2.0
 ROUTINE_WARNINGS = (
     "not confirmed within ",
     "--confirm does not wait for a message that starts its agent",
 )
 REFUSED_CODES = frozenset({"target_not_found", "target_ambiguous", "no_route"})
-READ_STATES = frozenset({"confirmed", "read"})
 SUBJECT_LIMIT = 80
 MISMATCH = (
     "callboard and bellhop may not match; callboard doctor --reping rings it again once they do"
 )
-OUTCOME_UNKNOWN = "the outcome is unknown; callboard doctor --reping settles it"
+OUTCOME_UNKNOWN = (
+    "the outcome is unknown; callboard doctor --reping resolves it while the message is unread"
+)
 STATE_ORDER = "|pending|sending|sent|failed|confirmed|read|"
+NOT_BACKWARDS = "instr(:order, '|' || ping_state || '|') <= instr(:order, '|' || :state || '|')"
 REMOTE_RING_LIMIT = 64
 PENDING_RING = (
     "r.ping != 'none' AND r.ping_state = 'pending' AND r.bellhop_id IS NULL"
-    " AND m.deleted_at IS NULL"
+    " AND r.read_at IS NULL AND m.deleted_at IS NULL"
+)
+# A "read" that shows no arrival must never look like an inline text that arrived.
+STORED_STATE = (
+    "CASE WHEN :read_without_arrival AND inline = 1 AND (read_at IS NULL OR EXISTS (SELECT 1 FROM messages"
+    " AS gone WHERE gone.id = receipts.message_id AND gone.deleted_at IS NOT NULL))"
+    " THEN ping_state ELSE :state END"
 )
 CURRENT_ADMISSION = """(NOT EXISTS (
     SELECT 1 FROM group_posts AS gp JOIN group_instances AS gi ON gi.id = gp.instance_id
@@ -88,7 +110,7 @@ CROSS JOIN message_origins AS o ON o.message_id = r.message_id
 CROSS JOIN participants AS p ON p.handle = r.recipient
 CROSS JOIN messages AS m ON m.id = r.message_id
 CROSS JOIN conversations AS c ON c.id = m.conversation_id
-WHERE {PENDING_RING} AND r.read_at IS NULL
+WHERE {PENDING_RING}
   AND p.route IS NOT NULL AND p.peer IS NULL AND p.kind = 'agent'
   AND p.pruned_at IS NULL
   AND {CURRENT_ADMISSION}"""
@@ -249,7 +271,7 @@ def _pending_messages(conn: sqlite3.Connection, message_ids: Sequence[str] | Non
 
 PENDING_INVITATIONS = (
     "SELECT id, session_id, sender, body FROM invitations"
-    " WHERE ping_state = 'pending' AND bellhop_id IS NULL"
+    " WHERE ping_state = 'pending' AND bellhop_id IS NULL AND read_at IS NULL"
 )
 
 
@@ -398,6 +420,10 @@ def _state(rung: Rung) -> PingState | None:
     return "failed" if rung.failed else None
 
 
+def _read_without_arrival(message: BellhopMessage | None) -> bool:
+    return message is not None and message.state == "read" and arrival(message) != "arrived"
+
+
 def _effective_ping(stored: BellhopMessage | None) -> str | None:
     return (
         stored.urgency if stored is not None and stored.urgency in {"hold", "idle", "now"} else None
@@ -408,7 +434,7 @@ UPDATE_INVITATION = (
     "UPDATE invitations SET bellhop_id = coalesce(:bellhop_id, bellhop_id), ping_state = :state,"
     " effective_ping = coalesce(:effective_ping, effective_ping)"
     " WHERE id = :message_id"
-    " AND instr(:order, '|' || ping_state || '|') <= instr(:order, '|' || :state || '|')"
+    f" AND {NOT_BACKWARDS}"
 )
 
 
@@ -420,9 +446,10 @@ def record(conn: sqlite3.Connection, rungs: Sequence[Rung], now: str) -> None:
                 "bellhop_id": rung.bellhop.id if rung.bellhop else None,
                 "effective_ping": _effective_ping(rung.bellhop),
                 "state": state,
+                "read_without_arrival": _read_without_arrival(rung.bellhop),
                 "ping": rung.ring.level if rung.ring.remote else None,
                 "submitted_at": now if rung.ring.remote and rung.bellhop else None,
-                "read_at": now if rung.bellhop and rung.bellhop.state in READ_STATES else None,
+                "read_at": (now if rung.bellhop and arrival(rung.bellhop) == "arrived" else None),
                 "message_id": rung.ring.message_id,
                 "recipient": rung.ring.recipient,
                 "route": rung.ring.route,
@@ -446,14 +473,13 @@ def record(conn: sqlite3.Connection, rungs: Sequence[Rung], now: str) -> None:
             " WHERE id = :message_id AND deleted_at IS NOT NULL) THEN :route"
             " ELSE holder_route END,"
             " bellhop_submitted_at = coalesce(bellhop_submitted_at, :submitted_at),"
-            " ping_state = :state, ping = CASE WHEN EXISTS (SELECT 1 FROM messages"
+            f" ping_state = {STORED_STATE}, ping = CASE WHEN EXISTS (SELECT 1 FROM messages"
             " WHERE id = :message_id AND deleted_at IS NOT NULL) THEN ping"
             " ELSE coalesce(:ping, ping) END,"
             " read_at = CASE WHEN inline = 1 AND read_at IS NULL THEN :read_at ELSE read_at END"
             " WHERE message_id = :message_id AND recipient = :recipient"
             " AND ((bellhop_id IS NULL AND :bellhop_id IS NOT NULL)"
-            " OR (bellhop_id IS :bellhop_id"
-            " AND instr(:order, '|' || ping_state || '|') <= instr(:order, '|' || :state || '|')))",
+            f" OR (bellhop_id IS :bellhop_id AND {NOT_BACKWARDS}))",
             [params for is_invitation, params in updates if not is_invitation],
         )
         conn.executemany(
@@ -478,14 +504,132 @@ def _due_rings(conn: sqlite3.Connection, message_ids: Sequence[str] | None, now:
     return pending_rings(conn, message_ids)
 
 
+def _store_states(conn: sqlite3.Connection, found: Sequence[BellhopMessage], now: str) -> None:
+    conn.executemany(
+        f"UPDATE receipts SET ping_state = {STORED_STATE},"
+        " read_at = CASE WHEN inline = 1 AND read_at IS NULL THEN :read_at ELSE read_at END"
+        " WHERE bellhop_id = :id AND ping_state IN ('pending', 'sending', 'sent')"
+        f" AND {NOT_BACKWARDS}",
+        [
+            {
+                "state": item.state,
+                "read_without_arrival": _read_without_arrival(item),
+                "read_at": now if arrival(item) == "arrived" else None,
+                "id": item.id,
+                "order": STATE_ORDER,
+            }
+            for item in found
+        ],
+    )
+
+
+def _record_settled(
+    conn: sqlite3.Connection,
+    rings: Sequence[WaitingRing],
+    found: Mapping[str, BellhopMessage],
+    now: str,
+) -> None:
+    answered = [(ring, found[ring.bellhop_id]) for ring in rings if ring.bellhop_id in found]
+    if not answered:
+        return
+    with busy_at_most(conn, SETTLE_SECONDS), write(conn):
+        _store_states(
+            conn,
+            [item for ring, item in answered if not INVITATION_ID.fullmatch(ring.message_id)],
+            now,
+        )
+        conn.executemany(
+            UPDATE_INVITATION + " AND bellhop_id = :bellhop_id",
+            [
+                {
+                    "state": item.state,
+                    "bellhop_id": item.id,
+                    "effective_ping": None,
+                    "message_id": ring.message_id,
+                    "order": STATE_ORDER,
+                }
+                for ring, item in answered
+                if INVITATION_ID.fullmatch(ring.message_id)
+            ],
+        )
+
+
+def settle(
+    conn: sqlite3.Connection,
+    rings: Sequence[WaitingRing],
+    caller: Caller,
+    now: str,
+    trace: Emit,
+) -> None:
+    if not rings:
+        return
+    ids = [ring.bellhop_id for ring in rings]
+    within = replace(
+        caller,
+        deadline=min(caller.deadline, time.monotonic() + SETTLE_SECONDS),
+        budget=SETTLE_SECONDS,
+    )
+    found: dict[str, BellhopMessage] = {}
+    error: str | None = None
+    unsupported = False
+    try:
+        reply = call(within, ["settle", *ids, "--json"])
+        unsupported = error_code(reply.payload) == "usage"
+        if not unsupported:
+            found = parse_status(require_ok(reply, "settle"), "settle")
+            _record_settled(conn, rings, found, now)
+    except (CallboardError, sqlite3.Error) as failure:
+        error = str(failure)
+    trace(
+        "settle",
+        messages=[ring.message_id for ring in rings],
+        bellhop_ids=ids,
+        states=[found[item].state if item in found else None for item in ids] if found else None,
+        unsupported=unsupported or None,
+        error=error,
+    )
+
+
+READ_WHILE_SENDING = """SELECT message_id, recipient, bellhop_id FROM receipts
+WHERE message_id IN (SELECT value FROM json_each(:messages)) AND read_at IS NOT NULL
+  AND bellhop_id IN (SELECT value FROM json_each(:rings))
+  AND ping_state IN (SELECT value FROM json_each(:states))
+UNION ALL
+SELECT id, session_id, bellhop_id FROM invitations
+WHERE id IN (SELECT value FROM json_each(:messages)) AND read_at IS NOT NULL
+  AND bellhop_id IN (SELECT value FROM json_each(:rings))
+  AND ping_state IN (SELECT value FROM json_each(:states))"""
+
+
+def _read_while_sending(conn: sqlite3.Connection, rungs: Sequence[Rung]) -> list[WaitingRing]:
+    sent = [rung for rung in rungs if rung.bellhop and rung.bellhop.state in WAITING_STATES]
+    if not sent:
+        return []
+    rows = conn.execute(
+        READ_WHILE_SENDING,
+        {
+            "messages": json.dumps([rung.ring.message_id for rung in sent]),
+            "rings": json.dumps([rung.bellhop.id for rung in sent if rung.bellhop]),
+            "states": json.dumps(sorted(WAITING_STATES)),
+        },
+    )
+    return [WaitingRing(row["message_id"], row["recipient"], row["bellhop_id"]) for row in rows]
+
+
 def ring_messages(
-    conn: sqlite3.Connection, message_ids: Sequence[str] | None, caller: Caller, now: str
+    conn: sqlite3.Connection,
+    message_ids: Sequence[str] | None,
+    caller: Caller,
+    now: str,
+    trace: Emit = quiet,
 ) -> tuple[int, list[str]]:
     return _ring_and_record(
         conn,
         _due_rings(conn, message_ids, now),
         lambda ring, cancel: ring_one(ring, caller, cancel),
+        caller,
         now,
+        trace,
     )
 
 
@@ -496,6 +640,7 @@ def ring_remote_messages(
     now: str,
     *,
     reload: Callable[[], Federation | None] | None = None,
+    trace: Emit = quiet,
 ) -> tuple[int, list[str]]:
     policies = {peer.name: peer for peer in federation.peers}
     if not policies or pinned_machine(conn) != federation.machine:
@@ -530,14 +675,16 @@ def ring_remote_messages(
             return None
         return ring_one(_remote_ring(current_row, peer), caller, cancel)
 
-    return _ring_and_record(conn, rows, submit, now)
+    return _ring_and_record(conn, rows, submit, caller, now, trace)
 
 
 def _ring_and_record[T](
     conn: sqlite3.Connection,
     items: Sequence[T],
     submit: Callable[[T, threading.Event], Rung | None],
+    caller: Caller,
     now: str,
+    trace: Emit,
 ) -> tuple[int, list[str]]:
     if not items:
         return 0, []
@@ -549,6 +696,7 @@ def _ring_and_record[T](
             cancel.set()
             raise
     record(conn, rungs, now)
+    settle(conn, _read_while_sending(conn, rungs), caller, now, trace)
     answered = [rung for rung in rungs if rung.bellhop is not None or rung.failed]
     return len(answered), [warning for rung in rungs for warning in rung.warnings]
 
@@ -781,21 +929,7 @@ def _refresh_receipts(
     if not found:
         return warnings
     with write(conn):
-        conn.executemany(
-            "UPDATE receipts SET ping_state = :state,"
-            " read_at = CASE WHEN inline = 1 AND read_at IS NULL THEN :read_at ELSE read_at END"
-            " WHERE bellhop_id = :id AND ping_state IN ('pending', 'sending', 'sent')"
-            " AND instr(:order, '|' || ping_state || '|') <= instr(:order, '|' || :state || '|')",
-            [
-                {
-                    "state": item.state,
-                    "read_at": now if item.state in READ_STATES else None,
-                    "id": item.id,
-                    "order": STATE_ORDER,
-                }
-                for item in found.values()
-            ],
-        )
+        _store_states(conn, list(found.values()), now)
     return warnings
 
 
@@ -815,7 +949,7 @@ def _record_confirmed(
     confirmed = [
         {"id": item.id, "state": item.state, "now": now, "order": STATE_ORDER}
         for item in found
-        if item.state in READ_STATES
+        if arrival(item) == "arrived"
     ]
     with write(conn):
         conn.executemany(
@@ -825,7 +959,7 @@ def _record_confirmed(
         conn.executemany(
             "UPDATE receipts SET ping_state = :state, read_at = coalesce(read_at, :now)"
             " WHERE bellhop_id = :id AND inline = 1"
-            " AND instr(:order, '|' || ping_state || '|') <= instr(:order, '|' || :state || '|')",
+            f" AND {NOT_BACKWARDS}",
             confirmed,
         )
         conn.executemany(

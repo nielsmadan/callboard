@@ -9,9 +9,11 @@ from typing import Any, NamedTuple, Protocol
 
 import pytest
 
+from callboard.cli.dispatch import run
 from callboard.models import Runtime
 from callboard.paths import config_path, store_path
 from callboard.store import Session, join_participant, open_store
+from callboard.trace import tracer
 
 FAKES = Path(__file__).resolve().parent / "fakes"
 GOLDEN = Path(__file__).resolve().parent / "golden"
@@ -208,3 +210,36 @@ def audit(cb: Callboard, *args: str) -> list[dict[str, Any]]:
     assert (result.code, result.err) == (0, "")
     events: list[dict[str, Any]] = result.json()["events"]
     return events
+
+
+def send(cb: Callboard, *argv: str, sender: str = "enki") -> str:
+    result = cb("--as", sender, *argv, "--json")
+    assert result.code == 0, result
+    identifier: str = result.json()["message"]["id"]
+    return identifier
+
+
+def lose_outcome(bellhop: FakeBellhop) -> None:
+    failure = {"code": "internal_error", "message": "synthetic"}
+    bellhop.respond(
+        "send", {"schema_version": 1, "status": "error", "exit_code": 1, "error": failure}
+    )
+
+
+def traced_callboard(capsys: pytest.CaptureFixture[str], first_id: int) -> Callboard:
+    counter = itertools.count(first_id)
+
+    def call(*argv: str, stdin: str = "", deadline: float = 20.0, clock: str = CLOCK) -> Result:
+        runtime = Runtime(
+            os.environ,
+            lambda: clock,
+            lambda: f"{next(counter):012x}",
+            lambda: stdin,
+            deadline,
+            tracer(os.environ),
+        )
+        code = run(list(argv), runtime)
+        out, err = capsys.readouterr()
+        return Result(code, out, err)
+
+    return call

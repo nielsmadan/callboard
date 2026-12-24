@@ -97,11 +97,11 @@ $ callboard read group:release
 cb_e89d41083252  2026-11-13T23:50:28Z  enki: @utu can you tag 0.2 once CI is green? nanna, fyi
 ```
 
-`read` prints your unread messages there and marks them read; `--peek` leaves them unread. A short
-message that reached you in full is already marked read once bellhop confirms it, so `inbox` and
-`read` skip it; `callboard history <ref>` shows the latest messages whether read or not, and
-`callboard receipts <id>` shows who has read yours. A ref is `@handle`, `group:<name>`,
-`mail:<id>` or a message id `cb_…`.
+`read` prints your unread messages there, marks them read and withdraws their waiting rings;
+`--peek` does neither. A short message that reached you in full is already marked read once bellhop
+confirms it, so `inbox` and `read` skip it; `callboard history <ref>` shows the latest messages
+whether read or not, and `callboard receipts <id>` shows who has read yours. A ref is `@handle`,
+`group:<name>`, `mail:<id>` or a message id `cb_…`.
 
 A ping with `thread "…"` is a thread reply: answer with `--reply-to <its id>`. `inbox` and `read`
 list threads apart from the main stream; `callboard thread <id>` prints one and marks it read, and

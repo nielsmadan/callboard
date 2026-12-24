@@ -154,13 +154,18 @@ def _reping(
     path = config_path(runtime.env)
     with closing(open_store(store_path(runtime.env), check_same_thread=False)) as conn:
         now = runtime.clock()
-        count, warnings = ring_messages(conn, None, bell, now)
+        count, warnings = ring_messages(conn, None, bell, now, runtime.trace)
         warnings += confirm_deleted(conn, bell, runtime.clock())
         notices, notice_warnings = ring_notices(conn, bell, runtime.clock())
         warnings += notice_warnings
         if federation is not None:
             remote_count, remote_warnings = ring_remote_messages(
-                conn, federation, bell, runtime.clock(), reload=lambda: load_config(path).federation
+                conn,
+                federation,
+                bell,
+                runtime.clock(),
+                reload=lambda: load_config(path).federation,
+                trace=runtime.trace,
             )
             return count + remote_count, notices, [*warnings, *remote_warnings]
         return count, notices, warnings

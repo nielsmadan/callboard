@@ -2,8 +2,9 @@ import argparse
 import fcntl
 import os
 import sqlite3
+import sys
 from collections.abc import Iterator, Sequence
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, suppress
 from dataclasses import dataclass
 from typing import Literal
 
@@ -12,9 +13,17 @@ from callboard.bellhop_client import Caller, caller_for
 from callboard.config import Config, load_config
 from callboard.errors import CallboardError
 from callboard.identity import resolve_caller
-from callboard.models import Attachment, AuditOutcome, Message, Participant, Runtime
+from callboard.models import (
+    Attachment,
+    AuditOutcome,
+    Emit,
+    Message,
+    Participant,
+    Runtime,
+    WaitingRing,
+)
 from callboard.paths import attachments_dir, config_path, store_path
-from callboard.ping import ring_messages, ring_notices
+from callboard.ping import ring_messages, ring_notices, settle
 from callboard.security import ScreenAction, ScreenResult, screen
 from callboard.store import insert_audit, open_store, record_agent_activity, write
 
@@ -200,7 +209,19 @@ def bellhop(runtime: Runtime, config: Config) -> Caller:
     return caller_for(config.ping_command, runtime.env, runtime.deadline)
 
 
-def ring(conn: sqlite3.Connection, message_id: str, bell: Caller, now: str) -> list[str]:
-    _, warnings = ring_messages(conn, [message_id], bell, now)
+def ring(
+    conn: sqlite3.Connection, message_id: str, bell: Caller, now: str, trace: Emit
+) -> list[str]:
+    _, warnings = ring_messages(conn, [message_id], bell, now, trace)
     ring_notices(conn, bell, now, message_id)
     return warnings
+
+
+def settle_read(
+    conn: sqlite3.Connection, waiting: Sequence[WaitingRing], bell: Caller, runtime: Runtime
+) -> None:
+    if not waiting:
+        return
+    sys.stdout.flush()
+    with suppress(KeyboardInterrupt):
+        settle(conn, waiting, bell, runtime.clock(), runtime.trace)

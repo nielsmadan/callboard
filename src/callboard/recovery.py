@@ -11,6 +11,7 @@ from callboard.bellhop_client import (
     BellhopDeadlineExpired,
     BellhopTimeout,
     Caller,
+    arrival,
     call,
     parse_status,
     warnings_of,
@@ -27,7 +28,6 @@ WINDOW = timedelta(hours=24)
 REQUIRED_SCHEMA = 18
 UNRECHECKED_WARNING = "cannot recheck transcripts"
 UNKNOWN_DETAIL = "outcome unknown"
-ARRIVED = ("confirmed", "read")
 
 NO_OUTCOME = "no ring outcome recorded"
 LOOKUP_FAILED = "bellhop status failed"
@@ -36,6 +36,7 @@ NOT_RETURNED = "bellhop status did not return this ring"
 STILL_SENDING = "bellhop is still sending the ring"
 OUTCOME_UNKNOWN = "bellhop does not know the ring's outcome"
 NOT_RECHECKED = "bellhop could not recheck the transcript"
+UNCLEAR_READ = "bellhop does not say how the ring was read"
 LOOKUP_REASONS = (LOOKUP_FAILED, LOOKUP_TIMED_OUT, NOT_RECHECKED)
 STOPPED_EARLY = "stopped early at the scan cap or the deadline; next_cursor continues"
 NOTHING_SETTLED = "the deadline passed before any receipt was settled; no next_cursor"
@@ -146,8 +147,10 @@ def unproven_ring(ring: BellhopMessage | None, *, rechecked: bool) -> str | None
     if ring is None:
         return NOT_RETURNED
     match ring.state:
-        case "pending" | "failed" | "confirmed" | "read":
+        case "pending" | "failed" | "confirmed":
             return None
+        case "read":
+            return UNCLEAR_READ if arrival(ring) == "unproven" else None
         case "sending":
             return STILL_SENDING
         case "sent":
@@ -169,7 +172,7 @@ def judge(row: Unread, lookup: Lookup) -> Candidate | Skipped | None:
     if lookup.failure is not None:
         return Skipped(row.id, row.recipient, lookup.failure)
     ring = lookup.rings.get(row.bellhop_id)
-    if ring is not None and ring.state in ARRIVED:
+    if ring is not None and arrival(ring) == "arrived":
         return None
     reason = unproven_ring(ring, rechecked=lookup.rechecked)
     return candidate if reason is None else Skipped(row.id, row.recipient, reason)

@@ -9,6 +9,7 @@ from contextlib import closing
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -20,7 +21,8 @@ from callboard.federation_wire import DELIVER_DM, READ_ACK, accepted, decode_dir
 from callboard.group_wire import GROUP_LOOKUP
 from callboard.models import SCREENING_WARNING, Notification, RosterEntry, Runtime
 from callboard.paths import attachments_dir, config_path, store_path
-from callboard.ping import ring_one, ring_remote_messages
+from callboard.ping import Ring, Rung, ring_one, ring_remote_messages
+from callboard.receipts import mark_read
 from callboard.store import (
     connect,
     join_participant,
@@ -29,6 +31,7 @@ from callboard.store import (
     pin_machine,
     pinned_machine,
     replace_peer_snapshot,
+    write,
 )
 from callboard.transport import (
     DIRECTORY,
@@ -1648,3 +1651,35 @@ def test_contacts_report_only_recorded_remote_read_ack(cb: Callboard, bellhop: F
     assert after.code == 0
     assert after.json()["contacts"][0]["unread_by_them"] == 0
     assert bellhop.calls() == []
+
+
+def test_a_remote_message_read_while_its_ring_was_being_sent_is_settled(
+    bellhop: FakeBellhop, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config = _receiver_config()
+    federation = load_config(config).federation
+    assert federation is not None
+    store = store_path(os.environ).resolve()
+    seed(("sam", "alpha"))
+    _accepted(store, config, _direct(ping="idle"))
+    bellhop.replay("send", "send-pending.json")
+    ring_id = "bh_000000000001"
+    settled = {"id": ring_id, "state": "read", "detail": "settled before delivery"}
+    bellhop.respond(
+        "settle", {"schema_version": 1, "status": "ok", "warnings": [], "messages": [settled]}
+    )
+
+    def reading_first(ring: Ring, *args: Any, **kwargs: Any) -> Rung:
+        rung = ring_one(ring, *args, **kwargs)
+        with closing(open_store(store)) as other, write(other):
+            mark_read(other, [ring.message_id], ring.recipient, CLOCK)
+        return rung
+
+    monkeypatch.setattr("callboard.ping.ring_one", reading_first)
+    with closing(open_store(store, check_same_thread=False)) as conn:
+        caller = caller_for(("bellhop",), os.environ, 20.0)
+        assert ring_remote_messages(conn, federation, caller, CLOCK) == (1, [])
+    assert [call for call in bellhop.calls() if call[0] == "settle"] == [
+        ["settle", ring_id, "--json"]
+    ]
+    assert rows("SELECT ping_state FROM receipts") == [("read",)]

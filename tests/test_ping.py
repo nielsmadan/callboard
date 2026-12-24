@@ -402,7 +402,7 @@ def test_held_or_old_or_unrung_receipts_are_not_refreshed(
             "pending",
             (
                 "bellhop send timed out after 0.5s; the outcome is unknown;"
-                " callboard doctor --reping settles it"
+                " callboard doctor --reping resolves it while the message is unread"
             ),
         ),
     ],
@@ -862,7 +862,8 @@ def test_a_kill_refused_for_an_exited_child_still_reports_the_timeout(
     assert result.json()["warnings"] == [
         (
             "ping nanna for cb_000000000001: bellhop send timed out after 0.3s;"
-            " the outcome is unknown; callboard doctor --reping settles it"
+            " the outcome is unknown;"
+            " callboard doctor --reping resolves it while the message is unread"
         )
     ]
 

@@ -24,6 +24,8 @@ callboard killed a bellhop that had already pushed: the receipt kept no `bellhop
 - A send that still times out is reported as "the outcome is unknown"; its receipt stays
   `pending` without a `bellhop_id`, and `doctor --reping` re-rings it with the same `--key`, so
   bellhop answers with the message it already holds.
+- Amended 2026-12-24 by [0015](0015-settle-read-rings.md): `settle` gets at most 2 seconds, and a
+  send whose outcome is unknown is not repeated once its message is read.
 
 ## Consequences
 

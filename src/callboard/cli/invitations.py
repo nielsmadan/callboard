@@ -6,7 +6,15 @@ from contextlib import closing
 from dataclasses import replace
 
 from callboard.bellhop_client import Caller, resumed
-from callboard.cli.context import active_caller, as_caller, bellhop, body_of, ring, settings
+from callboard.cli.context import (
+    active_caller,
+    as_caller,
+    bellhop,
+    body_of,
+    ring,
+    settings,
+    settle_read,
+)
 from callboard.cli.presentation import diagnostic, emit
 from callboard.cli.rendering import receipt_table
 from callboard.cli.sessions import matching_sessions, require_unique_session
@@ -96,7 +104,7 @@ def _ring(
     conn: sqlite3.Connection, item: Invitation, bell: Caller, runtime: Runtime
 ) -> tuple[Invitation, list[str]]:
     try:
-        warnings = ring(conn, item.id, bell, runtime.clock())
+        warnings = ring(conn, item.id, bell, runtime.clock(), runtime.trace)
         return invitation_with_current_receipt(conn, item), warnings
     except sqlite3.Error as error:
         raise CallboardError(
@@ -181,17 +189,18 @@ def read_invitation(args: argparse.Namespace, runtime: Runtime) -> int:
     now = runtime.clock()
     with closing(open_store(store_path(runtime.env))) as conn:
         item, is_recipient = _visible_invitation(conn, args.ref, args.as_handle, bell, now)
-        if is_recipient and not args.peek:
-            mark_invitation_read(conn, item.id, now)
-    lines = [
-        f"{item.id}  {item.created_at}  {item.sender} invited session {one_line(item.session_id)}"
-    ]
-    lines.extend(f"  {line}" for line in visible(item.body).split("\n"))
-    emit(
-        ok_payload({"invitation": _invitation_json(item), "peek": args.peek}),
-        lines,
-        json_mode=args.json,
-    )
+        waiting_rings = (
+            mark_invitation_read(conn, item.id, now) if is_recipient and not args.peek else []
+        )
+        sender, session = item.sender, one_line(item.session_id)
+        lines = [f"{item.id}  {item.created_at}  {sender} invited session {session}"]
+        lines.extend(f"  {line}" for line in visible(item.body).split("\n"))
+        emit(
+            ok_payload({"invitation": _invitation_json(item), "peek": args.peek}),
+            lines,
+            json_mode=args.json,
+        )
+        settle_read(conn, waiting_rings, bell, runtime)
     return 0
 
 

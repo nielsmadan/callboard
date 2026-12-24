@@ -67,6 +67,8 @@ For builders:
   everything at once and `ping.ring_notices` sends what the commit recorded.
 - [0014 — Listing direct messages that never arrived](decisions/0014-recovery-candidates.md): what
   counts as not arrived, and why callboard only lists.
+- [0015 — Reading settles the ring](decisions/0015-settle-read-rings.md): which rings a read
+  withdraws, and why a settled ring is never evidence of delivery.
 - [Loadout snippets](handoff/loadout-snippets.md): installing the skill and allowing the commands
   through loadout; proposed, not applied.
 - [Live smoke](tests/smoke.md): the end-to-end run against real agents, and its record.

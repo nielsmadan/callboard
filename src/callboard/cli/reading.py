@@ -11,7 +11,7 @@ from typing import Literal, NamedTuple
 from callboard.attachments import attachment as attachment_of
 from callboard.attachments import attachments_of
 from callboard.bellhop_client import Caller
-from callboard.cli.context import as_caller, bellhop, settings
+from callboard.cli.context import as_caller, bellhop, settings, settle_read
 from callboard.cli.invitations import invitation_receipts, read_invitation
 from callboard.cli.presentation import diagnostic, emit
 from callboard.cli.rendering import (
@@ -305,11 +305,11 @@ def read(args: argparse.Namespace, runtime: Runtime) -> int:
         now = runtime.clock()
         whole = isinstance(ref, ConversationRef)
         if isinstance(ref, ConversationRef):
-            conversation, items = read_conversation(
+            conversation, items, waiting_rings = read_conversation(
                 conn, ref.conversation_id, caller.handle, now, peek=args.peek
             )
         else:
-            conversation, found = read_message(
+            conversation, found, waiting_rings = read_message(
                 conn, ref.message_id, caller.handle, now, peek=args.peek
             )
             items = [found]
@@ -325,14 +325,17 @@ def read(args: argparse.Namespace, runtime: Runtime) -> int:
             )
             files = attachments_of(conn, [item.id for item in items])
             threads = thread_summaries(conn, [item.id for item in items], caller.handle)
-    fields = (
-        {"threads": [thread_unread_json(entry, thread) for entry, thread in unread]}
-        if whole
-        else {}
-    )
-    footer = [thread_unread_line(entry, thread) for entry, thread in unread]
-    listing = Listing(items, files, fields, footer, threads)
-    return _show_messages(args, conversation, caller.handle, listing, attachments_dir(runtime.env))
+        fields = (
+            {"threads": [thread_unread_json(entry, thread) for entry, thread in unread]}
+            if whole
+            else {}
+        )
+        footer = [thread_unread_line(entry, thread) for entry, thread in unread]
+        listing = Listing(items, files, fields, footer, threads)
+        directory = attachments_dir(runtime.env)
+        code = _show_messages(args, conversation, caller.handle, listing, directory)
+        settle_read(conn, waiting_rings, bell, runtime)
+    return code
 
 
 def history(args: argparse.Namespace, runtime: Runtime) -> int:
@@ -366,20 +369,21 @@ def thread(args: argparse.Namespace, runtime: Runtime) -> int:
         view = read_thread(conn, args.message_id, caller.handle, runtime.clock(), peek=args.peek)
         with read_transaction(conn):
             files = attachments_of(conn, [item.id for item in view.messages])
-    root = view.root
-    fields: dict[str, object] = {"root": root}
-    state: list[str] = []
-    if view.following is not None:
-        fields["following"] = view.following
-        state.append(
-            f"following thread {root}"
-            if view.following
-            else f"not following thread {root}; run: callboard thread {root} --follow"
-        )
-    listing = Listing(view.messages, files, fields, state)
-    return _show_messages(
-        args, view.conversation, caller.handle, listing, attachments_dir(runtime.env)
-    )
+        root = view.root
+        fields: dict[str, object] = {"root": root}
+        state: list[str] = []
+        if view.following is not None:
+            fields["following"] = view.following
+            state.append(
+                f"following thread {root}"
+                if view.following
+                else f"not following thread {root}; run: callboard thread {root} --follow"
+            )
+        listing = Listing(view.messages, files, fields, state)
+        directory = attachments_dir(runtime.env)
+        code = _show_messages(args, view.conversation, caller.handle, listing, directory)
+        settle_read(conn, view.waiting_rings, bell, runtime)
+    return code
 
 
 def receipts(args: argparse.Namespace, runtime: Runtime) -> int:

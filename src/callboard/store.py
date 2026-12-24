@@ -20,7 +20,9 @@ from callboard.models import (
     Participant,
     ParticipantKind,
     RosterEntry,
+    WaitingRing,
     rebinds,
+    waiting_rings,
 )
 from callboard.paths import checked_directory, open_checked_file
 from callboard.refs import NAME
@@ -876,6 +878,16 @@ def connect_readonly(path: Path, busy_timeout: float = BUSY_TIMEOUT_SECONDS) -> 
     _add_functions(conn)
     conn.row_factory = sqlite3.Row
     return conn
+
+
+@contextmanager
+def busy_at_most(conn: sqlite3.Connection, seconds: float) -> Iterator[None]:
+    [previous] = conn.execute("PRAGMA busy_timeout").fetchone()
+    conn.execute(f"PRAGMA busy_timeout = {min(previous, round(seconds * 1000))}")
+    try:
+        yield
+    finally:
+        conn.execute(f"PRAGMA busy_timeout = {previous}")
 
 
 @contextmanager
@@ -1751,12 +1763,16 @@ def insert_invitation(conn: sqlite3.Connection, item: Invitation) -> None:
     )
 
 
-def mark_invitation_read(conn: sqlite3.Connection, identifier: str, now: str) -> None:
+def mark_invitation_read(conn: sqlite3.Connection, identifier: str, now: str) -> list[WaitingRing]:
     with write(conn):
-        conn.execute(
-            "UPDATE invitations SET read_at = ? WHERE id = ? AND read_at IS NULL",
+        rows = conn.execute(
+            "UPDATE invitations SET read_at = ? WHERE id = ? AND read_at IS NULL"
+            " RETURNING session_id, bellhop_id, ping_state",
             (now, identifier),
-        )
+        ).fetchall()
+    return waiting_rings(
+        (identifier, row["session_id"], row["bellhop_id"], row["ping_state"]) for row in rows
+    )
 
 
 def addressable_participant(conn: sqlite3.Connection, handle: str) -> Participant | None:

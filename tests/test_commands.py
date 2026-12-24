@@ -1051,7 +1051,10 @@ def test_members_keep_using_an_archived_conversation(cb: Callboard, ringing: Fak
         "cb_000000000002",
         sent.json()["message"]["id"],
     ]
-    assert ringing.calls()[-1][:2] == ["send", "enki"]
+    assert [call[:2] for call in ringing.calls()[-2:]] == [
+        ["send", "enki"],
+        ["settle", "bh_000000000001"],
+    ]
     assert ("group:ops", 1) in archived_state()
 
 
