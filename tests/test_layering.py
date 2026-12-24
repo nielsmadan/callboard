@@ -19,7 +19,7 @@ LAYERS: tuple[tuple[str, ...], ...] = (
     ("federation_store", "group_store"),
     ("receipts", "attachments", "threads"),
     ("messages",),
-    ("deletion", "federation", "groups", "mail", "ping", "observe"),
+    ("deletion", "federation", "groups", "mail", "ping", "observe", "recovery"),
     ("cli",),
     ("__main__",),
 )
@@ -117,6 +117,7 @@ IMPORTS_ALLOWED: Mapping[str, frozenset[str]] = {
     "observe": frozenset(
         {"attachments", "conversations", "group_store", "messages", "models", "receipts", "store"}
     ),
+    "recovery": frozenset({"bellhop_client", "config", "errors", "models", "store"}),
     "cli": frozenset(
         {
             "attachments",
@@ -142,6 +143,7 @@ IMPORTS_ALLOWED: Mapping[str, frozenset[str]] = {
             "paths",
             "ping",
             "receipts",
+            "recovery",
             "refs",
             "security",
             "store",
@@ -168,7 +170,8 @@ SIBLING_IMPORTS_ALLOWED: Mapping[str, Mapping[str, frozenset[str]]] = {
         "federation": frozenset({"context", "federation_setup", "presentation"}),
         "federation_setup": frozenset(),
         "log": frozenset({"presentation"}),
-        "admin": frozenset({"deletion", "presentation", "redaction", "rendering"}),
+        "admin": frozenset({"deletion", "presentation", "recovery", "redaction", "rendering"}),
+        "recovery": frozenset({"context"}),
         "chat": frozenset({"context", "presentation", "rendering"}),
         "reading": frozenset({"context", "invitations", "presentation", "rendering"}),
         "security": frozenset({"parsing", "presentation"}),

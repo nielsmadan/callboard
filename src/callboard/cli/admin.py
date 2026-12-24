@@ -12,6 +12,7 @@ from typing import TextIO
 
 from callboard.cli.deletion import admin_delete, admin_deletion
 from callboard.cli.presentation import emit
+from callboard.cli.recovery import recovery_candidates
 from callboard.cli.redaction import redact
 from callboard.cli.rendering import (
     admin_messages_json,
@@ -388,10 +389,13 @@ ACTIONS: Mapping[str, Callable[[argparse.Namespace, Runtime], int]] = {
     "history": history,
     "message-status": message_status,
     "watch": watch,
+    "recovery-candidates": recovery_candidates,
 }
+
+AS_ACCEPTED = frozenset({"recovery-candidates"})
 
 
 def admin(args: argparse.Namespace, runtime: Runtime) -> int:
-    if args.as_handle is not None:
+    if args.as_handle is not None and args.action not in AS_ACCEPTED:
         raise CallboardError("admin commands take no --as", code="usage")
     return ACTIONS[args.action](args, runtime)

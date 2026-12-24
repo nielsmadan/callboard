@@ -550,7 +550,7 @@ def test_admin_help_lists_its_actions(capsys: pytest.CaptureFixture[str]) -> Non
     listed = [
         line.split()[0]
         for line in help_text(capsys, "admin", "--help").splitlines()
-        if line[:4] == " " * 4
+        if line[:4] == " " * 4 and line[4] != " "
     ]
     assert listed == [
         "redact",
@@ -561,6 +561,7 @@ def test_admin_help_lists_its_actions(capsys: pytest.CaptureFixture[str]) -> Non
         "history",
         "message-status",
         "watch",
+        "recovery-candidates",
     ]
 
 

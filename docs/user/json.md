@@ -895,6 +895,33 @@ object also carries `submission` when available.
  ]}
 ```
 
+## `callboard admin recovery-candidates --json`
+
+Lists [direct messages that never arrived](admin.md#direct-messages-that-never-arrived). It takes
+`--limit N` and `--cursor TOKEN`.
+
+- `candidates`: oldest first. Each has `id`, `recipient`, `sender`, `created_at` (with a time zone)
+  and `away`, whether the recipient is away now.
+- `skipped`: messages that may or may not have arrived. Each has `id`, `recipient` and `reason`,
+  a short text for a person to read. `bellhop status ran out of time` means that Bellhop was slow,
+  and `bellhop status failed` that it gave no usable answer; the other reasons mean that the
+  evidence is missing or unclear.
+- `next_cursor`: always present. Pass it to `--cursor` for the next page; it is `null` when there
+  is none, and when the deadline passed before any receipt was settled. A page can be short or empty
+  and still have one.
+- `incomplete`: `true` when more receipts remain or anything was skipped.
+- `warnings`: a `bellhop status` call that failed, ran out of time or could not recheck a
+  transcript, or that the run stopped at its time or receipt limit. Other skip reasons appear only
+  in `skipped`.
+
+No message body, subject or attachment name appears. A missing store gives empty lists. A
+malformed cursor is `usage` (exit 2); a store older than schema 18 is `store_unavailable` (exit 1).
+
+```
+$ callboard --as scheduler admin recovery-candidates --json --limit 50
+{"schema_version": 1, "status": "ok", "warnings": [], "candidates": [{"id": "cb_7c627e047e95", "recipient": "nanna", "sender": "enki", "created_at": "2026-12-24T00:00:57Z", "away": true}, {"id": "cb_af57b7fd8b01", "recipient": "utu", "sender": "enki", "created_at": "2026-12-24T00:00:57Z", "away": false}], "next_cursor": null, "incomplete": true, "skipped": [{"id": "cb_dcf1b3b49d8f", "recipient": "brigid", "reason": "bellhop status did not return this ring"}]}
+```
+
 ## `callboard admin conversations --json`
 
 The [admin commands](admin.md) read conversations on this machine and mark nothing read.

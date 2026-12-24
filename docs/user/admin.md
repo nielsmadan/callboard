@@ -1,13 +1,15 @@
 # Admin conversations and history
 
-The `admin` commands provide local store access for the Callboard app, observers and operators.
+The `admin` commands provide local store access for the Callboard app, observers, operators and
+schedulers.
 Shared group history includes messages admitted to local participants. An earlier admission stays
 visible after a local member leaves. Remote authors appear as qualified handles such as `studio/alex`.
 `admin conversations` lists archived conversations only with `--include-archived`.
 The commands mark nothing read and are left out of callboard's own help. Admin reads append a line
-to `trace.jsonl`; redaction does not.
+to `trace.jsonl`; redaction and `recovery-candidates` do not.
 
-The admin commands act as nobody, so they refuse `--as` (exit 2).
+The admin commands act as nobody, so they refuse `--as` (exit 2), except
+[`recovery-candidates`](#direct-messages-that-never-arrived), which accepts and ignores it.
 
 ## Redacting one message
 
@@ -285,6 +287,65 @@ watching /home/u/.local/share/callboard/callboard.sqlite: 3 conversations, curso
   mode; with `--json` it sends a `messages` event whose `messages` list is empty and whose
   `conversations` holds the changed conversation's summary, with the cursor unchanged, as
   [JSON output](json.md#callboard-admin-watch---json) describes.
+
+## Direct messages that never arrived
+
+A message can be handed to an agent's session seconds before that session ends. It stays unread and
+nobody is woken. `callboard admin recovery-candidates --json` lists such direct messages, oldest
+first, so that a scheduler can start each stopped recipient:
+
+```
+callboard --as scheduler admin recovery-candidates --json --limit 50
+```
+
+The command does not check whether a recipient is running, and it starts nobody. The
+[JSON reference](json.md#callboard-admin-recovery-candidates---json) has the fields.
+
+It considers a message only when all of these hold:
+
+- it is a direct message from the last 24 hours, not a group, mail or topic message;
+- the recipient is an agent on this machine that has a route and has not been pruned;
+- it was to ring `idle` or `now`: not `--no-ping`, and not held because the recipient was away;
+- the recipient has not muted the conversation, also for `--now`, and it is not archived;
+- it is unread and has not been [deleted](#deleting-one-message);
+- if it came from a paired machine, that peer is configured with `allow_wake`.
+
+A short message is rung with its text, so the ring says whether it arrived. Callboard asks
+`bellhop status` about it:
+
+| Bellhop's answer | Result |
+|---|---|
+| `confirmed` or `read` | arrived; left out |
+| `sent`, `pending` or `failed` | candidate |
+| `sending` | skipped |
+| `sent` with a detail starting `outcome unknown`, or with a warning that transcripts could not be rechecked | skipped |
+| no answer about the ring, or a failed lookup | skipped |
+| no answer in time | skipped, or left for the next page |
+
+A ring whose lookup runs out of time is skipped when the run had settled nothing before that lookup.
+Otherwise the run stops ahead of it, and `next_cursor` starts there.
+
+A short message with no Bellhop ring ID is a candidate if the ring is recorded as failed, and
+skipped otherwise. A longer message, one with attachments, a flagged one and one from a paired
+machine ring a pointer, so an unread one is a candidate whatever happened to the ring.
+
+A skipped message is listed under `skipped` with a reason, because nothing shows that it did not
+arrive. `sent` means that Bellhop handed the ring over and has not seen it in the session's
+transcript. Where Bellhop cannot confirm a delivery, a message the agent saw can be a candidate
+until the agent reads it.
+
+`--limit` (default 50, at most 500) bounds the candidates. One run examines at most 500 receipts
+and finishes within 3 seconds, process start and Bellhop calls included. When it stops before the
+end, `next_cursor` continues after the last receipt it settled, so pages never overlap. A receipt is
+settled once the run has listed it, skipped it or left it out. A run that settles none before its
+deadline gives `next_cursor: null` with `incomplete: true` and a warning. Later pages keep the first
+page's upper bound, so they hold no message sent since. Run without `--cursor` for a fresh listing.
+
+The command writes nothing to Callboard's store: no read marks, no receipt updates, no migration
+and no store creation. SQLite may create WAL coordination files while reading. Asking Bellhop does
+have effects there: `bellhop status` can record a confirmation in Bellhop's own store and start its
+drainer. `--as` is accepted so that a caller can name itself; it grants nothing, and the handle
+need not have joined. A store older than schema 18 is refused and left as it is.
 
 ## JSON
 
