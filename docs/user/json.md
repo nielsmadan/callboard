@@ -851,14 +851,15 @@ and null for `unknown`. On a repeat, `applied: true` refers to the existing reda
   "own_waiting_replies": {"expected_to_fail": 0, "failed": 0}}
 ```
 
-A repeat returns the first record with `already_deleted: true` and does not read stdin. Problems
+A repeat returns the first record with `already_deleted: true` and does not read stdin. With
+`--no-reason`, stdin is not read and `reason` is `"no reason given"`. Problems
 with notices give one warning that names no recipient. `own_waiting_replies` counts the caller's own
 replies below a canceled copy: `expected_to_fail` is a forecast and `failed` has happened. Errors never contain the reason or the
 message.
 
 ## `callboard admin delete <message-id> --acknowledge-operator --json`
 
-The same object, with `authority: "local_operator"` and `deleted_by: null` for an operator's deletion.
+The same object (also with `--no-reason`), with `authority: "local_operator"` and `deleted_by: null` for an operator's deletion.
 `deletion` also has the cleanup list:
 
 - `observed_handle` is the handle of the session the command ran in, or null. It is not verified.

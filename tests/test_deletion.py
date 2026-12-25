@@ -12,7 +12,7 @@ import pytest
 from callboard.bellhop_client import caller_for
 from callboard.cli import deletion as cli_deletion
 from callboard.deletion import delete_message
-from callboard.models import BellhopMessage
+from callboard.models import BellhopMessage, Runtime
 from callboard.observe import batch, snapshot_with_fingerprint, status_changes
 from callboard.paths import config_path, store_path
 from callboard.ping import KEY_MISMATCH, Ring, Rung, record, ring_notices
@@ -240,7 +240,10 @@ def test_a_checker_failure_or_disabled_screening_refuses_the_deletion(
     config_path(os.environ).write_text("")
     disabled = delete(cb)
     assert error(disabled) == "screening_unavailable"
-    assert "callboard security setup" in disabled.json()["error"]["message"]
+    message = disabled.json()["error"]["message"]
+    assert "--no-reason" in message
+    assert "callboard security setup" in message
+    assert message.index("--no-reason") < message.index("callboard security setup")
     assert error(operator(cb)) == "screening_unavailable"
     assert bodies() == [CANARY]
 
@@ -1364,3 +1367,112 @@ def test_a_member_removed_before_a_retry_gets_no_notice(
         "not_a_member",
     )
     assert notices(screened) == []
+
+
+@pytest.mark.parametrize("with_screening", [False, True])
+@pytest.mark.parametrize("as_operator", [False, True])
+def test_no_reason_deletes_without_stdin_or_screening(
+    cb: Callboard,
+    ringing: FakeBellhop,
+    scorer: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    with_screening: bool,
+    as_operator: bool,
+) -> None:
+    ringing.replay("whoami", "whoami.json")
+    ringing.replay("send", "send-confirmed.json")
+    ringing.replay("status", "status-confirmed.json")
+    ringing.keyed_ids()
+    seed(("enki", "enki"), ("nanna", "sess-nanna"))
+    if with_screening:
+        monkeypatch.setenv("ADMISSION_SCORE", "0.01")
+        enable(scorer)
+        capture = Path(os.environ["ADMISSION_CAPTURE"])
+    else:
+        capture = None
+    message_id = send(cb, "dm", "nanna", CANARY)
+    if with_screening:
+        monkeypatch.setenv("ADMISSION_SCORE", "0.95")
+    if capture is not None and capture.exists():
+        capture.unlink()
+
+    def fail_stdin() -> str:
+        raise AssertionError("stdin must not be read with --no-reason")
+
+    monkeypatch.setattr(Runtime, "stdin", staticmethod(fail_stdin), raising=False)
+    argv = (
+        ("admin", "delete", message_id, "--acknowledge-operator", "--no-reason", "--json")
+        if as_operator
+        else ("delete", message_id, "--no-reason", "--json")
+    )
+    result = cb(*argv, stdin="piped-reason-that-must-be-ignored")
+    assert result.code == 0, result
+    data = result.json()
+    assert data["already_deleted"] is False
+    assert data["deletion"]["reason"] == "no reason given"
+    if capture is not None:
+        assert not capture.exists()
+    who = "the local operator" if as_operator else "enki"
+    assert bodies() == [f"[deleted]\nby {who} at {CLOCK}: no reason given"]
+    repeat = cb(*argv)
+    assert repeat.code == 0
+    assert repeat.json()["already_deleted"] is True
+    assert repeat.json()["deletion"]["reason"] == "no reason given"
+
+
+def test_no_reason_deletes_message_containing_the_fixed_text(
+    cb: Callboard, ringing: FakeBellhop
+) -> None:
+    ringing.replay("whoami", "whoami.json")
+    ringing.replay("send", "send-confirmed.json")
+    seed(("enki", "enki"), ("nanna", "sess-nanna"))
+    message_id = send(cb, "dm", "nanna", "no reason given")
+    result = cb("delete", message_id, "--no-reason", "--json")
+    assert result.code == 0, result
+    assert result.json()["deletion"]["reason"] == "no reason given"
+    assert bodies() == [f"[deleted]\nby enki at {CLOCK}: no reason given"]
+
+
+@pytest.mark.parametrize("as_operator", [False, True])
+def test_deleting_long_message_erases_overflow_pages_and_wal(
+    cb: Callboard, ringing: FakeBellhop, as_operator: bool
+) -> None:
+    ringing.replay("whoami", "whoami.json")
+    ringing.replay("send", "send-confirmed.json")
+    seed(("enki", "enki"), ("nanna", "sess-nanna"))
+    chunks = [f"synthetic-overflow-chunk-{index:04d}-7f3a" for index in range(300)]
+    long_body = " ".join(chunks)
+    assert len(long_body.encode("utf-8")) > 8000
+    message_id = send(cb, "dm", "nanna", long_body)
+    argv = (
+        ("admin", "delete", message_id, "--acknowledge-operator", "--no-reason", "--json")
+        if as_operator
+        else ("delete", message_id, "--no-reason", "--json")
+    )
+    result = cb(*argv)
+    assert result.code == 0, result
+    db = store_path(os.environ)
+    for suffix in ("", "-wal", "-shm"):
+        candidate = Path(f"{db}{suffix}")
+        if candidate.exists():
+            raw = candidate.read_bytes()
+            assert b"synthetic-overflow-chunk-" not in raw, candidate.name
+
+
+def test_deletion_succeeds_without_waiting_when_another_reader_holds_wal(
+    cb: Callboard, ringing: FakeBellhop
+) -> None:
+    ringing.replay("whoami", "whoami.json")
+    ringing.replay("send", "send-confirmed.json")
+    seed(("enki", "enki"), ("nanna", "sess-nanna"))
+    message_id = send(cb, "dm", "nanna", CANARY)
+    reader = open_readonly(store_path(os.environ))
+    assert reader is not None
+    try:
+        reader.execute("BEGIN")
+        reader.execute("SELECT count(*) FROM messages").fetchone()
+        result = cb("delete", message_id, "--no-reason", "--json")
+        assert result.code == 0, result
+        assert result.json()["deletion"]["reason"] == "no reason given"
+    finally:
+        reader.close()

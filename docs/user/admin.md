@@ -80,8 +80,8 @@ its original text is gone. The preview and the apply both report `message_delete
 ## Deleting one message
 
 `callboard admin delete MESSAGE_ID --acknowledge-operator` deletes any one message while the store
-is in use. It follows the rules in [Chat](chat.md#deleting-a-message-you-sent) for the reason,
-screening and what stays. The flag is your statement that you act as the local operator. Callboard
+is in use. It follows the rules in [Chat](chat.md#deleting-a-message-you-sent) for `--no-reason`,
+the reason, screening and what stays. The flag is your statement that you act as the local operator. Callboard
 does not check who you are. The record says `local_operator`. If the command runs inside a session that
 holds a handle, the record also notes that handle as observed. It is a hint, not proof of who ran it. Anyone who can run
 commands as this OS account can use it, agents included; the flag prevents accidents, not misuse.
@@ -149,12 +149,15 @@ copy. It has acknowledged them, so they are not sent again, and upgrading does n
 - If the author's machine later deletes the same message, that recipient is `uncertain`, not `known`.
 - `admin redact` there counts the copy as failed, not as received.
 
-What a deletion leaves for you to clean up:
+What a deletion changes and what it leaves behind:
 
-- Sessions, transcripts, Bellhop messages, paired machines, chat relays and backups keep their copies.
+- Callboard enables SQLite `secure_delete` on the deleting connection so the database file
+  overwrites the freed space (including overflow pages), and attempts a non-blocking WAL truncation
+  afterwards; if another user holds the store, the WAL is not truncated until a later checkpoint.
+- Backups, sessions' transcripts, Bellhop messages, paired machines, chat relays and a disk's own
+  copies are not reached.
 - Mail subjects, conversation descriptions and attachments stay, as does the origin
   fingerprint Callboard needs to recognise a repeated delivery.
-- SQLite free pages and the WAL can hold the old text.
 - A queued payload that could not be tied to a message is counted as unidentified and left queued.
 
 A redacted message cannot be deleted; the command reports `message_redacted`.

@@ -70,7 +70,8 @@ def _screen_reason(
 ) -> None:
     if not config.security.enabled:
         raise CallboardError(
-            "a deletion reason must be screened and screening is off; run: callboard security setup",
+            "a deletion reason must be screened and screening is off; pass --no-reason or run:"
+            " callboard security setup",
             code="screening_unavailable",
         )
     attempt = draft_of(f"deletion:{message_id}", who, reason, None, runtime)
@@ -174,21 +175,35 @@ def _observed_handle(conn: sqlite3.Connection, bell: Caller) -> str | None:
 
 
 def _delete(
-    conn: sqlite3.Connection, message_id: str, sender: str | None, config: Config, runtime: Runtime
+    conn: sqlite3.Connection,
+    message_id: str,
+    sender: str | None,
+    config: Config,
+    runtime: Runtime,
+    *,
+    no_reason: bool = False,
 ) -> tuple[Deletion, bool, list[str]]:
     existing = find_deletion(conn, message_id)
     if existing is not None and sender in (None, existing.sender):
         return existing, False, []
     _, _, body = original_body(conn, message_id, sender=sender)
-    reason = _reason(runtime)
-    if quotes_original(reason, body):
-        raise reason_quotes_message()
-    _screen_reason(conn, message_id, reason, sender or OPERATOR, config, runtime)
+    if no_reason:
+        reason: str | None = None
+    else:
+        reason = _reason(runtime)
+        if quotes_original(reason, body):
+            raise reason_quotes_message()
+        _screen_reason(conn, message_id, reason, sender or OPERATOR, config, runtime)
     bell = bellhop(runtime, config)
     observed = _observed_handle(conn, bell) if sender is None else None
     warnings = confirm_before_deletion(conn, message_id, bell, runtime.clock())
     deletion, created = delete_message(
-        conn, message_id, reason, runtime.clock(), sender=sender, observed=observed
+        conn,
+        message_id,
+        reason,
+        runtime.clock(),
+        sender=sender,
+        observed=observed,
     )
     if created:
         ring_notices(conn, bell, runtime.clock(), message_id)
@@ -206,7 +221,9 @@ def delete(args: argparse.Namespace, runtime: Runtime) -> int:
     config = settings(runtime)
     with closing(open_store(store_path(runtime.env))) as conn:
         caller = active_caller(conn, None, bellhop(runtime, config), runtime.clock())
-        deletion, created, issues = _delete(conn, message_id, caller.handle, config, runtime)
+        deletion, created, issues = _delete(
+            conn, message_id, caller.handle, config, runtime, no_reason=args.no_reason
+        )
         own = [item for item in waiting_replies(conn, message_id) if item.sender == caller.handle]
     expected, failed = (
         len({item.message_id for item in own if item.state == state})
@@ -254,7 +271,9 @@ def admin_delete(args: argparse.Namespace, runtime: Runtime) -> int:
     if not path.exists():
         raise CallboardError(f"no message {message_id}", code="message_not_found")
     with closing(open_store(path)) as conn:
-        deletion, created, warnings = _delete(conn, message_id, None, config, runtime)
+        deletion, created, warnings = _delete(
+            conn, message_id, None, config, runtime, no_reason=args.no_reason
+        )
         recipients = deletion_recipients(conn, message_id)
         replies = waiting_replies(conn, message_id)
     for warning in warnings:

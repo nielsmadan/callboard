@@ -1,6 +1,7 @@
 import json
 import sqlite3
 from collections.abc import Sequence
+from contextlib import suppress
 
 from callboard.errors import CallboardError
 from callboard.federation_store import CanceledPayloads, cancel_message_work
@@ -10,8 +11,15 @@ from callboard.group_wire import (
     PARENT_DELIVERY_FAILED,
 )
 from callboard.models import Deletion, DeletionRecipient, Evidence, WaitingReply
-from callboard.store import durable_write, has_deletions, message_peers, schema_version
+from callboard.store import (
+    busy_at_most,
+    durable_write,
+    has_deletions,
+    message_peers,
+    schema_version,
+)
 
+NO_REASON = "no reason given"
 REASON_LIMIT = 500
 QUOTED_RUN = 12
 TOMBSTONE = "[deleted]"
@@ -213,63 +221,73 @@ def _peers(
 def delete_message(
     conn: sqlite3.Connection,
     message_id: str,
-    reason: str,
+    reason: str | None,
     now: str,
     *,
     sender: str | None,
     observed: str | None = None,
 ) -> tuple[Deletion, bool]:
-    with durable_write(conn):
-        existing = find_deletion(conn, message_id)
-        if existing is not None:
-            return existing, False
-        conversation_id, original_sender, body = original_body(conn, message_id, sender=sender)
-        if quotes_original(reason, body):
-            raise reason_quotes_message()
-        canceled = cancel_message_work(conn, message_id)
-        peers, complete = _peers(conn, message_id, canceled, body)
-        deletion = Deletion(
-            message_id=message_id,
-            conversation_id=conversation_id,
-            sender=original_sender,
-            deleted_by=sender,
-            authority="local_operator" if sender is None else "sender",
-            observed_handle=observed if sender is None else None,
-            deleted_at=now,
-            reason=reason,
-            queued_canceled=canceled.count,
-            queued_unidentified=canceled.unidentified,
-            peer_locations=tuple(peers),
-            peer_locations_complete=complete and not canceled.unidentified,
-        )
-        conn.execute(
-            "INSERT INTO message_deletions (message_id, conversation_id, sender, deleted_by,"
-            " authority, observed_handle, deleted_at, reason, queued_canceled, queued_unidentified, peer_locations,"
-            " peer_locations_complete) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            (
-                message_id,
-                conversation_id,
-                original_sender,
-                sender,
-                deletion.authority,
-                deletion.observed_handle,
-                now,
-                reason,
-                canceled.count,
-                canceled.unidentified,
-                json.dumps(list(peers)),
-                int(deletion.peer_locations_complete),
-            ),
-        )
-        _record_recipients(conn, message_id, canceled.never_sent)
-        if sender is None:
-            _record_author(conn, message_id)
-        _silence_rings(conn, message_id)
-        conn.execute(
-            "UPDATE messages SET body = ?, deleted_at = ? WHERE id = ?",
-            (tombstone_text(deletion), now, message_id),
-        )
-        return deletion, True
+    previous_secure = int(conn.execute("PRAGMA secure_delete").fetchone()[0])
+    conn.execute("PRAGMA secure_delete = ON")
+    try:
+        with durable_write(conn):
+            existing = find_deletion(conn, message_id)
+            if existing is not None:
+                return existing, False
+            conversation_id, original_sender, body = original_body(conn, message_id, sender=sender)
+            if reason is not None and quotes_original(reason, body):
+                raise reason_quotes_message()
+            canceled = cancel_message_work(conn, message_id)
+            peers, complete = _peers(conn, message_id, canceled, body)
+            deletion = Deletion(
+                message_id=message_id,
+                conversation_id=conversation_id,
+                sender=original_sender,
+                deleted_by=sender,
+                authority="local_operator" if sender is None else "sender",
+                observed_handle=observed if sender is None else None,
+                deleted_at=now,
+                reason=NO_REASON if reason is None else reason,
+                queued_canceled=canceled.count,
+                queued_unidentified=canceled.unidentified,
+                peer_locations=tuple(peers),
+                peer_locations_complete=complete and not canceled.unidentified,
+            )
+            conn.execute(
+                "INSERT INTO message_deletions (message_id, conversation_id, sender, deleted_by,"
+                " authority, observed_handle, deleted_at, reason, queued_canceled,"
+                " queued_unidentified, peer_locations, peer_locations_complete)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    message_id,
+                    conversation_id,
+                    original_sender,
+                    sender,
+                    deletion.authority,
+                    deletion.observed_handle,
+                    now,
+                    deletion.reason,
+                    canceled.count,
+                    canceled.unidentified,
+                    json.dumps(list(peers)),
+                    int(deletion.peer_locations_complete),
+                ),
+            )
+            _record_recipients(conn, message_id, canceled.never_sent)
+            if sender is None:
+                _record_author(conn, message_id)
+            _silence_rings(conn, message_id)
+            conn.execute(
+                "UPDATE messages SET body = ?, deleted_at = ? WHERE id = ?",
+                (tombstone_text(deletion), now, message_id),
+            )
+            created = True
+    finally:
+        conn.execute(f"PRAGMA secure_delete = {previous_secure}")
+    if created:
+        with suppress(sqlite3.Error), busy_at_most(conn, 0):
+            conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    return deletion, True
 
 
 def reason_quotes_message() -> CallboardError:
