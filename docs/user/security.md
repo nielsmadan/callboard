@@ -8,9 +8,11 @@ same way, and one that is flagged or rejected is not stored. So is an away note 
 `callboard away`: a flagged or rejected note is refused, and its audit event names the
 conversation `away:<handle>` with no recipients. Notes and descriptions are screened when they
 are set, so one set while screening was off is not screened later.
-The reason given to `callboard delete <id>` or `callboard admin delete <id>` is submitted too, without the
-message it is about. Anything but an allow refuses the deletion, and so does disabled screening. Its
-audit event names the conversation `deletion:<message-id>` with no recipients.
+A written reason given to `callboard delete <id>` or `callboard admin delete <id>` is submitted too,
+without the message it is about. Anything but an allow refuses the deletion, and so does disabled
+screening. Its audit event names the conversation `deletion:<message-id>` with no recipients. Pass
+`--no-reason` to skip stdin and screening and store `no reason given`, which works when screening
+is off as well as when it is on.
 Attachment contents stay on the machine. Text or secrets pasted into a body are submitted.
 Check the routing and retention settings on the OpenRouter account before enabling it.
 Each receiving machine applies its own screening configuration to incoming federated messages.

@@ -30,6 +30,10 @@ readable, say who withdrew what and why, and be honest about copies that already
   before screening and again in the transaction. It then screens the reason alone. Anything but an
   allow, including disabled screening, refuses the deletion. Errors and audit events never repeat
   the reason or the message.
+  - Amended 2026-12-25: `--no-reason` deletes without reading stdin or screening, storing the fixed
+    text `no reason given` without running the quotation check, so messages can be deleted when
+    screening is off as well as when it is on. A written reason still requires screening to be
+    enabled.
 - **A permanent record.** `message_deletions` has no foreign key to the message and triggers that
   refuse updates and deletes, so it outlives a deleted group.
 - **Evidence in classes.** For each recipient, `known` means a recorded read or a confirmed
@@ -71,6 +75,15 @@ readable, say who withdrew what and why, and be honest about copies that already
 
 - Nothing is recalled from sessions, transcripts, Bellhop, peers, relays or backups. SQLite free
   pages and the WAL are not erased.
+  - Amended 2026-12-25: Callboard enables `PRAGMA secure_delete = ON` during the deletion write;
+    after committing the deletion, it runs a best-effort `VACUUM` and non-blocking
+    `PRAGMA wal_checkpoint(TRUNCATE)` (also on a repeat of the same deletion). When both succeed,
+    no copy of the deleted text remains in the database file or the WAL; when either cannot
+    complete (for example when another reader holds the store or disk space is tight), the
+    database file or the WAL can still hold old text, and the command warns to run the same command
+    again. On a busy store an incomplete clean-up is normal and a repeat settles it. Backups,
+    sessions' transcripts, Bellhop, paired machines, relays and a disk's own copies are still not
+    reached.
 - Screening and the quotation check cannot prove that a reason quotes no part of the message. A short
   secret typed as the reason can pass both, and nothing can then erase it from the permanent record.
 - `own message` means the same handle, not the same session, so that a restarted agent can delete its

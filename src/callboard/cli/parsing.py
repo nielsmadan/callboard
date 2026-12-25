@@ -337,12 +337,18 @@ def _add_chat(commands: "argparse._SubParsersAction[_Parser]") -> None:
     delete = commands.add_parser(
         "delete",
         parents=[_rejected_as()],
-        help="delete one message you sent; the reason is read from stdin",
-        description="Delete one message this session's handle sent from this machine. The reason is"
-        " read from stdin, screened and kept permanently; do not quote the message or paste"
-        " secrets. Copies already delivered are not recalled.",
+        help="delete one message you sent; reason from stdin or --no-reason",
+        description="Delete one message this session's handle sent from this machine. Unless"
+        " --no-reason is given, the reason is read from stdin, screened and kept permanently; do"
+        " not quote the message or paste secrets. With --no-reason, stdin is not read and 'no"
+        " reason given' is stored. Copies already delivered are not recalled.",
     )
     delete.add_argument("message_id", metavar="MESSAGE_ID", help="the exact cb_… id")
+    delete.add_argument(
+        "--no-reason",
+        action="store_true",
+        help="delete without a reason (stores 'no reason given'; ignores stdin)",
+    )
     delete.add_argument("--json", action="store_true", help="print one JSON object")
 
 
@@ -532,15 +538,21 @@ def _add_admin(commands: "argparse._SubParsersAction[_Parser]") -> None:
         "delete",
         parents=[_rejected_as()],
         help="delete one message as the local operator",
-        description="Delete any one message as this store's local operator. The reason is read from"
-        " stdin, screened and kept permanently; do not quote the message or paste secrets."
-        " Callboard does not verify who runs this command.",
+        description="Delete any one message as this store's local operator. Unless --no-reason is"
+        " given, the reason is read from stdin, screened and kept permanently; do not quote the"
+        " message or paste secrets. With --no-reason, stdin is not read and 'no reason given' is"
+        " stored. Callboard does not verify who runs this command.",
     )
     delete.add_argument("message_id", metavar="MESSAGE_ID", help="the exact cb_… id")
     delete.add_argument(
         "--acknowledge-operator",
         action="store_true",
         help="attest that you act as this store's local operator",
+    )
+    delete.add_argument(
+        "--no-reason",
+        action="store_true",
+        help="delete without a reason (stores 'no reason given'; ignores stdin)",
     )
     delete.add_argument("--json", action="store_true", help="print one JSON object")
     deletion = actions.add_parser(
