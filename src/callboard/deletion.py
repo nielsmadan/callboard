@@ -281,13 +281,21 @@ def delete_message(
                 "UPDATE messages SET body = ?, deleted_at = ? WHERE id = ?",
                 (tombstone_text(deletion), now, message_id),
             )
-            created = True
     finally:
         conn.execute(f"PRAGMA secure_delete = {previous_secure}")
-    if created:
-        with suppress(sqlite3.Error), busy_at_most(conn, 0):
-            conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
     return deletion, True
+
+
+def clean_store(conn: sqlite3.Connection) -> bool:
+    vacuumed = False
+    with suppress(sqlite3.Error), busy_at_most(conn, 0.5):
+        conn.execute("VACUUM")
+        vacuumed = True
+    checkpointed = False
+    with suppress(sqlite3.Error), busy_at_most(conn, 0):
+        busy = conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0]
+        checkpointed = int(busy) == 0
+    return vacuumed and checkpointed
 
 
 def reason_quotes_message() -> CallboardError:

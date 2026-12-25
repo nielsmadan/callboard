@@ -151,9 +151,11 @@ copy. It has acknowledged them, so they are not sent again, and upgrading does n
 
 What a deletion changes and what it leaves behind:
 
-- Callboard enables SQLite `secure_delete` on the deleting connection so the database file
-  overwrites the freed space (including overflow pages), and attempts a non-blocking WAL truncation
-  afterwards; if another user holds the store, the WAL is not truncated until a later checkpoint.
+- Callboard enables SQLite `secure_delete` for the deletion write and then runs a best-effort
+  `VACUUM` and non-blocking WAL truncation. When both succeed, no copy of the text stays in the
+  database file or the WAL. If another user holds the store or `VACUUM` cannot complete, the
+  database file or the WAL may still hold old text; the command warns you to run the same command
+  again, and a repeat retries the clean-up.
 - Backups, sessions' transcripts, Bellhop messages, paired machines, chat relays and a disk's own
   copies are not reached.
 - Mail subjects, conversation descriptions and attachments stay, as does the origin

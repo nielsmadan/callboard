@@ -844,7 +844,7 @@ and null for `unknown`. On a repeat, `applied: true` refers to the existing reda
 ## `callboard delete <message-id> --json`
 
 ```json
-{"schema_version": 1, "status": "ok", "warnings": [], "already_deleted": false, "deletion": {
+{"schema_version": 1, "status": "ok", "warnings": [], "already_deleted": false, "store_cleaned": true, "deletion": {
   "message_id": "cb_000000000001", "conversation_id": "dm:enki:nanna", "sender": "enki",
   "deleted_by": "enki", "authority": "sender", "deleted_at": "2026-11-14T09:00:00Z",
   "reason": "posted in the wrong conversation"},
@@ -852,7 +852,10 @@ and null for `unknown`. On a repeat, `applied: true` refers to the existing reda
 ```
 
 A repeat returns the first record with `already_deleted: true` and does not read stdin. With
-`--no-reason`, stdin is not read and `reason` is `"no reason given"`. Problems
+`--no-reason`, stdin is not read and `reason` is `"no reason given"`. `store_cleaned` is `true`
+when `VACUUM` and WAL truncation both completed, and `false` when the database file or WAL could
+not be cleaned (in which case `warnings` advises running the same command again, and a repeat
+retries the clean-up). Problems
 with notices give one warning that names no recipient. `own_waiting_replies` counts the caller's own
 replies below a canceled copy: `expected_to_fail` is a forecast and `failed` has happened. Errors never contain the reason or the
 message.

@@ -12,6 +12,7 @@ from callboard.config import Config
 from callboard.conversations import clean_text
 from callboard.deletion import (
     REASON_LIMIT,
+    clean_store,
     delete_message,
     deletion_recipients,
     find_deletion,
@@ -182,10 +183,10 @@ def _delete(
     runtime: Runtime,
     *,
     no_reason: bool = False,
-) -> tuple[Deletion, bool, list[str]]:
+) -> tuple[Deletion, bool, list[str], bool]:
     existing = find_deletion(conn, message_id)
     if existing is not None and sender in (None, existing.sender):
-        return existing, False, []
+        return existing, False, [], clean_store(conn)
     _, _, body = original_body(conn, message_id, sender=sender)
     if no_reason:
         reason: str | None = None
@@ -208,7 +209,7 @@ def _delete(
     if created:
         ring_notices(conn, bell, runtime.clock(), message_id)
         warnings += _unnotified(message_id, deletion_recipients(conn, message_id))
-    return deletion, created, warnings
+    return deletion, created, warnings, clean_store(conn)
 
 
 def delete(args: argparse.Namespace, runtime: Runtime) -> int:
@@ -221,7 +222,7 @@ def delete(args: argparse.Namespace, runtime: Runtime) -> int:
     config = settings(runtime)
     with closing(open_store(store_path(runtime.env))) as conn:
         caller = active_caller(conn, None, bellhop(runtime, config), runtime.clock())
-        deletion, created, issues = _delete(
+        deletion, created, issues, store_cleaned = _delete(
             conn, message_id, caller.handle, config, runtime, no_reason=args.no_reason
         )
         own = [item for item in waiting_replies(conn, message_id) if item.sender == caller.handle]
@@ -240,6 +241,10 @@ def delete(args: argparse.Namespace, runtime: Runtime) -> int:
         f" the local operator can run: callboard admin deletion {message_id}"
     )
     warnings = [incomplete] if issues else []
+    if not store_cleaned:
+        warnings.append(
+            "the old text may still be in the store's files; run the same command again"
+        )
     for warning in warnings:
         diagnostic(warning)
     status = "deleted" if created else "already deleted"
@@ -248,6 +253,7 @@ def delete(args: argparse.Namespace, runtime: Runtime) -> int:
             {
                 "deletion": deletion_json(deletion),
                 "already_deleted": not created,
+                "store_cleaned": store_cleaned,
                 "own_waiting_replies": {"expected_to_fail": expected, "failed": failed},
             },
             warnings,
@@ -271,11 +277,15 @@ def admin_delete(args: argparse.Namespace, runtime: Runtime) -> int:
     if not path.exists():
         raise CallboardError(f"no message {message_id}", code="message_not_found")
     with closing(open_store(path)) as conn:
-        deletion, created, warnings = _delete(
+        deletion, created, warnings, store_cleaned = _delete(
             conn, message_id, None, config, runtime, no_reason=args.no_reason
         )
         recipients = deletion_recipients(conn, message_id)
         replies = waiting_replies(conn, message_id)
+    if not store_cleaned:
+        warnings.append(
+            "the old text may still be in the store's files; run the same command again"
+        )
     for warning in warnings:
         diagnostic(warning)
     status = "deleted" if created else "already deleted"
@@ -287,6 +297,7 @@ def admin_delete(args: argparse.Namespace, runtime: Runtime) -> int:
                     **_inventory_json(deletion, recipients, replies),
                 },
                 "already_deleted": not created,
+                "store_cleaned": store_cleaned,
             },
             warnings,
         ),

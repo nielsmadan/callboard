@@ -713,9 +713,11 @@ cb_3e12ecfa07cf  2026-11-13T23:38:10Z  enki: [deleted]
 - For a written reason, [screening](security.md) must be on, and has to allow the reason. These checks are a guard, not proof:
   a reworded or shorter quotation can still get through.
 - The ID, replies, receipts, subject and attachments stay. Deleting again returns the first result.
-- Callboard enables SQLite `secure_delete` on the connection that deletes so the freed space in
-  the database file (including overflow pages) is overwritten, and attempts a non-blocking WAL
-  truncation afterwards when no other user holds the store.
+- Callboard enables SQLite `secure_delete` for the deletion write and then runs a best-effort
+  `VACUUM` and non-blocking WAL truncation. When both succeed, no copy of the text stays in the
+  database file or the WAL. If another user holds the store or the clean-up cannot complete, the
+  database file or the WAL may still hold old text; the command warns you to run the same command
+  again, and repeating it retries the clean-up.
 - This is not a recall. Backups, sessions' transcripts, Bellhop, paired machines and a disk's own
   copies are not reached. An earlier notice about a reply in the thread may have quoted the
   message's first line. A viewer may keep text it already loaded.

@@ -11,7 +11,7 @@ import pytest
 
 from callboard.bellhop_client import caller_for
 from callboard.cli import deletion as cli_deletion
-from callboard.deletion import delete_message
+from callboard.deletion import clean_store, delete_message
 from callboard.models import BellhopMessage, Runtime
 from callboard.observe import batch, snapshot_with_fingerprint, status_changes
 from callboard.paths import config_path, store_path
@@ -1433,6 +1433,14 @@ def test_no_reason_deletes_message_containing_the_fixed_text(
     assert bodies() == [f"[deleted]\nby enki at {CLOCK}: no reason given"]
 
 
+def _assert_no_bytes_in_store(needle: bytes) -> None:
+    db = store_path(os.environ)
+    for suffix in ("", "-wal", "-shm", "-journal"):
+        candidate = Path(f"{db}{suffix}")
+        if candidate.exists():
+            assert needle not in candidate.read_bytes(), candidate.name
+
+
 @pytest.mark.parametrize("as_operator", [False, True])
 def test_deleting_long_message_erases_overflow_pages_and_wal(
     cb: Callboard, ringing: FakeBellhop, as_operator: bool
@@ -1451,28 +1459,145 @@ def test_deleting_long_message_erases_overflow_pages_and_wal(
     )
     result = cb(*argv)
     assert result.code == 0, result
-    db = store_path(os.environ)
-    for suffix in ("", "-wal", "-shm"):
-        candidate = Path(f"{db}{suffix}")
-        if candidate.exists():
-            raw = candidate.read_bytes()
-            assert b"synthetic-overflow-chunk-" not in raw, candidate.name
+    assert result.json()["store_cleaned"] is True
+    _assert_no_bytes_in_store(b"synthetic-overflow-chunk-")
 
 
-def test_deletion_succeeds_without_waiting_when_another_reader_holds_wal(
+def test_deleting_message_that_got_thread_id_later_erases_all_copies(
     cb: Callboard, ringing: FakeBellhop
 ) -> None:
     ringing.replay("whoami", "whoami.json")
     ringing.replay("send", "send-confirmed.json")
     seed(("enki", "enki"), ("nanna", "sess-nanna"))
-    message_id = send(cb, "dm", "nanna", CANARY)
+    marker = "synthetic-thread-rebuilt-7f3a"
+    root = send(cb, "dm", "nanna", "root message")
+    message_id = send(cb, "dm", "nanna", marker)
+    with closing(open_store(store_path(os.environ))) as conn:
+        conn.execute("UPDATE messages SET thread_id = ? WHERE id = ?", (root, message_id))
+        conn.commit()
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    result = cb("delete", message_id, "--no-reason", "--json")
+    assert result.code == 0, result
+    assert result.json()["store_cleaned"] is True
+    _assert_no_bytes_in_store(marker.encode("utf-8"))
+
+
+def test_deleting_message_after_neighbours_grew_erases_all_copies(
+    cb: Callboard, ringing: FakeBellhop
+) -> None:
+    ringing.replay("whoami", "whoami.json")
+    ringing.replay("send", "send-confirmed.json")
+    seed(("enki", "enki"), ("nanna", "sess-nanna"))
+    marker = "synthetic-neighbour-target-7f3a"
+    target = send(cb, "dm", "nanna", marker)
+    other1 = send(cb, "dm", "nanna", "short-one")
+    other2 = send(cb, "dm", "nanna", "short-two")
+    with closing(open_store(store_path(os.environ))) as conn:
+        conn.execute(
+            "UPDATE messages SET body = ? WHERE id IN (?, ?)",
+            ("expanded-" + ("x" * 2000), other1, other2),
+        )
+        conn.commit()
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    result = cb("delete", target, "--no-reason", "--json")
+    assert result.code == 0, result
+    assert result.json()["store_cleaned"] is True
+    _assert_no_bytes_in_store(marker.encode("utf-8"))
+
+
+def test_deleting_message_after_queue_row_delivered_erases_all_copies(
+    cb: Callboard, ringing: FakeBellhop
+) -> None:
+    ringing.replay("whoami", "whoami.json")
+    ringing.replay("send", "send-confirmed.json")
+    seed(("enki", "enki"), ("nanna", "sess-nanna"))
+    marker = "synthetic-queued-copy-7f3a"
+    message_id = send(cb, "dm", "nanna", marker)
+    with closing(open_store(store_path(os.environ))) as conn:
+        conn.execute(
+            "INSERT INTO federation_outbox (peer, operation, payload) VALUES (?, ?, ?)",
+            ("studio", "dm", json.dumps({"id": message_id, "body": marker})),
+        )
+        conn.commit()
+        conn.execute("DELETE FROM federation_outbox WHERE peer = 'studio'")
+        conn.commit()
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    result = cb("delete", message_id, "--no-reason", "--json")
+    assert result.code == 0, result
+    assert result.json()["store_cleaned"] is True
+    _assert_no_bytes_in_store(marker.encode("utf-8"))
+
+
+@pytest.mark.parametrize("as_operator", [False, True])
+def test_open_reader_warns_and_repeat_after_close_cleans_store(
+    cb: Callboard, ringing: FakeBellhop, as_operator: bool
+) -> None:
+    ringing.replay("whoami", "whoami.json")
+    ringing.replay("send", "send-confirmed.json")
+    seed(("enki", "enki"), ("nanna", "sess-nanna"))
+    marker = "synthetic-reader-held-7f3a"
+    message_id = send(cb, "dm", "nanna", marker)
+    argv = (
+        ("admin", "delete", message_id, "--acknowledge-operator", "--no-reason", "--json")
+        if as_operator
+        else ("delete", message_id, "--no-reason", "--json")
+    )
     reader = open_readonly(store_path(os.environ))
     assert reader is not None
     try:
         reader.execute("BEGIN")
         reader.execute("SELECT count(*) FROM messages").fetchone()
-        result = cb("delete", message_id, "--no-reason", "--json")
+        result = cb(*argv)
         assert result.code == 0, result
-        assert result.json()["deletion"]["reason"] == "no reason given"
+        data = result.json()
+        assert data["already_deleted"] is False
+        assert data["store_cleaned"] is False
+        expected_warning = (
+            "the old text may still be in the store's files; run the same command again"
+        )
+        assert expected_warning in data["warnings"]
+        assert expected_warning in result.err
     finally:
         reader.close()
+    repeat = cb(*argv)
+    assert repeat.code == 0, repeat
+    repeat_data = repeat.json()
+    assert repeat_data["already_deleted"] is True
+    assert repeat_data["store_cleaned"] is True
+    assert repeat_data["warnings"] == []
+    assert repeat_data["deletion"]["reason"] == "no reason given"
+    _assert_no_bytes_in_store(marker.encode("utf-8"))
+
+
+def test_failing_vacuum_keeps_deletion_and_warns(
+    cb: Callboard, ringing: FakeBellhop, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ringing.replay("whoami", "whoami.json")
+    ringing.replay("send", "send-confirmed.json")
+    seed(("enki", "enki"), ("nanna", "sess-nanna"))
+    message_id = send(cb, "dm", "nanna", CANARY)
+    locker: list[sqlite3.Connection] = []
+    real_clean_store = clean_store
+
+    def lock_before_clean(conn: sqlite3.Connection) -> bool:
+        other = open_store(store_path(os.environ))
+        other.execute("BEGIN IMMEDIATE")
+        locker.append(other)
+        return real_clean_store(conn)
+
+    monkeypatch.setattr(cli_deletion, "clean_store", lock_before_clean)
+    try:
+        result = cb("delete", message_id, "--no-reason", "--json")
+    finally:
+        for conn in locker:
+            if conn.in_transaction:
+                conn.execute("ROLLBACK")
+            conn.close()
+    assert result.code == 0, result
+    data = result.json()
+    assert data["deletion"]["reason"] == "no reason given"
+    assert data["store_cleaned"] is False
+    expected_warning = "the old text may still be in the store's files; run the same command again"
+    assert expected_warning in data["warnings"]
+    assert expected_warning in result.err
+    assert bodies() == [f"[deleted]\nby enki at {CLOCK}: no reason given"]
