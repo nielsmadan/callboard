@@ -26,6 +26,16 @@ SETTLED_DETAIL = "settled before delivery"
 type Arrival = Literal["arrived", "settled", "unproven"]
 
 
+class BellhopNotStarted(CallboardError):
+    pass
+
+
+class _SpawnError(Exception):
+    def __init__(self, cause: OSError) -> None:
+        super().__init__(cause)
+        self.cause = cause
+
+
 class BellhopTimeout(CallboardError):
     pass
 
@@ -67,7 +77,7 @@ def executable(command: Sequence[str], env: Mapping[str, str]) -> str:
         return first
     found = shutil.which(first, path=env.get("PATH", os.defpath))
     if found is None:
-        raise CallboardError(f"{first} not found on PATH", code="bellhop_failed")
+        raise BellhopNotStarted(f"{first} not found on PATH", code="bellhop_failed")
     return found
 
 
@@ -105,14 +115,18 @@ def _exchange(
     stdin: str | None,
     cancel: threading.Event | None,
 ) -> tuple[int, bytes, bytes]:
-    with subprocess.Popen(
-        argv,
-        stdin=subprocess.PIPE if stdin is not None else subprocess.DEVNULL,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        env=dict(env),
-        start_new_session=True,
-    ) as process:
+    try:
+        process = subprocess.Popen(
+            argv,
+            stdin=subprocess.PIPE if stdin is not None else subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=dict(env),
+            start_new_session=True,
+        )
+    except OSError as error:
+        raise _SpawnError(error) from error
+    with process:
         try:
             stdout, stderr = _wait(
                 process, None if stdin is None else stdin.encode(), timeout, cancel
@@ -143,12 +157,16 @@ def run(
             [found, *command[1:], *arguments], env, timeout, stdin, cancel
         )
         text = raw.decode()
+    except _SpawnError as error:
+        raise BellhopNotStarted(
+            f"cannot run {name}: {error.cause}", code="bellhop_failed"
+        ) from error.cause
     except subprocess.TimeoutExpired as error:
         raise BellhopTimeout(
             f"{name} timed out after {timeout:.1f}s", code="bellhop_failed"
         ) from error
     except OSError as error:
-        raise CallboardError(f"cannot run {name}: {error}", code="bellhop_failed") from error
+        raise CallboardError(f"{name} failed: {error}", code="bellhop_failed") from error
     except UnicodeDecodeError as error:
         raise CallboardError(
             f"{name} printed output that is not UTF-8", code="bellhop_failed"

@@ -212,7 +212,12 @@ def test_invite_keeps_a_failed_receipt_when_bellhop_reports_a_different_target(
     result = _invite(cb, "--session", BETA)
     assert result.code == 0
     payload = result.json()
-    assert "bellhop resolved a different target" in payload["warnings"][0]
+    assert payload["warnings"] == [
+        (
+            f"ring failed for {BETA} ({payload['invitation']['id']}); invitation stored:"
+            " bellhop resolved a different target"
+        )
+    ]
     assert payload["receipts"][0]["ping_state"] == "failed"
     assert payload["receipts"][0]["bellhop_id"] is None
 

@@ -599,7 +599,15 @@ tracks the group home's acknowledgement. Both objects have a `state` of `queued`
 ```
 
 Ringing never fails the command. Problems with a recipient's ping add strings to `warnings`
-(also printed to stderr), such as `"ping nanna for cb_000000000001: bellhop not found on PATH"`.
+(also printed to stderr), stating whether the ring failed (`ring failed`), was not sent
+(`ring not sent`), has an unclear outcome (`ring outcome unclear`, or
+`ring outcome unclear (bellhop state <state>)` when bellhop returned an error alongside a
+non-failed stored message), was held (`ring held by bellhop`), or was handed to bellhop with a
+warning (`ring handed to bellhop (<state>)`), such as
+`"ring not sent for nanna (cb_000000000001); message stored: bellhop not found on PATH"`. The
+primary line for a failed, not-sent or unclear ring notes `; message stored` (or
+`; invitation stored` for an invitation); accompanying `; warning:` lines, held rings and deletion
+notices omit it.
 Text from bellhop in them (error messages, details, warnings) shows control characters escaped
 and is cut to 300 characters.
 A receipt stays `pending` without a `bellhop_id` when bellhop was missing, slow, printed malformed
@@ -616,12 +624,13 @@ errors, such as `invalid_config` or `store_error`, leave it `pending` for `docto
 When bellhop had already stored the ping before failing (`interrupted`, `internal_error`), the
 receipt gets its `bellhop_id` and state and can be refreshed. A stored ping reported as `failed`,
 such as an expired ping, keeps that state and adds a warning. A direct or group ping bellhop
-returns with urgency `hold`,
-because the target had no usable route, adds a warning ending in
-`held by bellhop; no usable route for idle`; a `--now` ping bellhop delivered as `idle` is not held
-and adds nothing. Warnings bellhop itself attached to a send, such as
-`cannot confirm: no transcript to read for this session`, are passed on as
-`ping <recipient> for <id>: bellhop send: <warning>`. Two routine ones are left out:
+returns with urgency `hold`, because the target had no usable route, adds
+`ring held by bellhop for <recipient> (<id>): no usable route for idle`; a `--now` ping bellhop
+delivered as `idle` is not held and adds nothing. Warnings bellhop itself attached to a send, such
+as `cannot confirm: no transcript to read for this session`, are passed on as
+`ring handed to bellhop (<state>) for <recipient> (<id>); warning: <warning>` when the ring was
+accepted (or prefixed `ring failed` / `ring not sent` / `ring outcome unclear` when the ring did
+not succeed). Two routine ones are left out:
 `not confirmed within 5s`, since the receipt already says `sent` and a later refresh upgrades it,
 and `--confirm does not wait for a message that starts its agent`, since the receipt of a ping that
 woke its recipient is `pending` until the agent is up. Every other bellhop warning is passed on,

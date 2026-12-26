@@ -12,6 +12,7 @@ from typing import Any, TypedDict
 
 import pytest
 
+from callboard.bellhop_client import caller_for
 from callboard.mail import mail_level
 from callboard.messages import send_direct
 from callboard.models import (
@@ -23,7 +24,7 @@ from callboard.models import (
     PingState,
 )
 from callboard.paths import store_path
-from callboard.ping import Ring, Rung, record, send_worst
+from callboard.ping import Ring, Rung, record, ring_notices, ring_one, send_worst
 from callboard.receipts import attended, ring_level
 from callboard.store import open_store
 from helpers import FAKES, Callboard, FakeBellhop, rows, seed
@@ -337,7 +338,7 @@ def test_held_or_old_or_unrung_receipts_are_not_refreshed(
                 "exit_code": 4,
             },
             "failed",
-            "bellhop send: no usable route",
+            "ring failed for nanna (cb_000000000001); message stored: bellhop send: no usable route",
         ),
         (
             {
@@ -352,7 +353,7 @@ def test_held_or_old_or_unrung_receipts_are_not_refreshed(
                 "exit_code": 3,
             },
             "failed",
-            "bellhop send: no target sess-nanna",
+            "ring failed for nanna (cb_000000000001); message stored: bellhop send: no target sess-nanna",
         ),
         (
             {
@@ -368,7 +369,8 @@ def test_held_or_old_or_unrung_receipts_are_not_refreshed(
             },
             "pending",
             (
-                "bellhop send: body longer than 8000 characters; callboard and bellhop may not"
+                "ring not sent for nanna (cb_000000000001); message stored:"
+                " bellhop send: body longer than 8000 characters; callboard and bellhop may not"
                 " match; callboard doctor --reping rings it again once they do"
             ),
         ),
@@ -385,23 +387,30 @@ def test_held_or_old_or_unrung_receipts_are_not_refreshed(
                 "exit_code": 5,
             },
             "pending",
-            "bellhop send: hls timed out",
+            "ring outcome unclear for nanna (cb_000000000001); message stored: bellhop send: hls timed out",
         ),
         (
             {"raw": "not json at all"},
             "pending",
-            "bellhop send printed no schema_version 1 JSON (exit 0)",
+            (
+                "ring outcome unclear for nanna (cb_000000000001); message stored:"
+                " bellhop send printed no schema_version 1 JSON (exit 0)"
+            ),
         ),
         (
             {"raw": '{"schema_version": 1, "status": "ok", "message": {"id": 7}}'},
             "pending",
-            "bellhop send returned no message",
+            (
+                "ring outcome unclear for nanna (cb_000000000001); message stored:"
+                " bellhop send returned no message"
+            ),
         ),
         (
             {"sleep": 3},
             "pending",
             (
-                "bellhop send timed out after 0.5s; the outcome is unknown;"
+                "ring outcome unclear for nanna (cb_000000000001); message stored:"
+                " bellhop send timed out after 0.5s; the outcome is unknown;"
                 " callboard doctor --reping resolves it while the message is unread"
             ),
         ),
@@ -413,9 +422,8 @@ def test_a_failing_bellhop_never_loses_the_message(
     bellhop.behave(**behaviour)
     result = cb("--as", "enki", "dm", "nanna", "hello", "--json", deadline=0.5)
     assert result.code == 0
-    expected = f"ping nanna for cb_000000000001: {warning}"
-    assert result.json()["warnings"] == [expected]
-    assert result.err == f"callboard: {expected}\n"
+    assert result.json()["warnings"] == [warning]
+    assert result.err == f"callboard: {warning}\n"
     assert rows("SELECT count(*) FROM messages") == [(1,)]
     assert _receipt("cb_000000000001", "nanna")[:2] == (None, state)
 
@@ -428,7 +436,10 @@ def test_a_missing_bellhop_leaves_the_receipt_pending(
     assert result == (
         0,
         "sent cb_000000000001 to @nanna\n",
-        "callboard: ping nanna for cb_000000000001: bellhop not found on PATH\n",
+        (
+            "callboard: ring not sent for nanna (cb_000000000001); message stored:"
+            " bellhop not found on PATH\n"
+        ),
     )
     assert _receipt("cb_000000000001", "nanna")[:2] == (None, "pending")
 
@@ -439,7 +450,7 @@ def test_a_rejected_push_records_the_bellhop_message_as_failed(
     bellhop.replay("send", "send-push-rejected.json")
     result = cb("--as", "enki", "dm", "nanna", "hello")
     assert result.err == (
-        "callboard: ping nanna for cb_000000000001: bellhop send:"
+        "callboard: ring failed for nanna (cb_000000000001); message stored: bellhop send:"
         " the receiver rejected bh_000000000001: fake rejected\n"
     )
     assert _receipt("cb_000000000001", "nanna")[:2] == ("bh_000000000001", "failed")
@@ -458,7 +469,7 @@ def test_a_ping_bellhop_held_is_kept_and_reported(cb: Callboard, bellhop: FakeBe
     bellhop.replay("send", "send-held.json")
     result = cb("--as", "enki", "dm", "nanna", "hello")
     assert result.err == (
-        "callboard: ping nanna for cb_000000000001: held by bellhop; no usable route for idle\n"
+        "callboard: ring held by bellhop for nanna (cb_000000000001): no usable route for idle\n"
     )
     assert _receipt("cb_000000000001", "nanna")[:2] == ("bh_000000000001", "pending")
 
@@ -478,7 +489,7 @@ def test_a_confirm_bellhop_could_not_do_is_passed_on_not_failed(
         0,
         [
             (
-                "ping nanna for cb_000000000001: bellhop send:"
+                "ring handed to bellhop (sent) for nanna (cb_000000000001); warning:"
                 " cannot confirm: no transcript to read for this session"
             )
         ],
@@ -493,7 +504,7 @@ def test_any_other_bellhop_send_warning_is_passed_on(cb: Callboard, bellhop: Fak
         0,
         [
             (
-                "ping nanna for cb_000000000001: bellhop send:"
+                "ring handed to bellhop (pending) for nanna (cb_000000000001); warning:"
                 " 'nanna' is not running; the message waits (use --wake to start it)"
             )
         ],
@@ -680,7 +691,10 @@ def test_output_that_is_not_utf8_is_malformed_not_a_crash(
     result = cb("--as", "enki", "dm", "nanna", "hello", "--json")
     assert result.code == 0
     assert result.json()["warnings"] == [
-        "ping nanna for cb_000000000001: bellhop send printed output that is not UTF-8"
+        (
+            "ring outcome unclear for nanna (cb_000000000001); message stored:"
+            " bellhop send printed output that is not UTF-8"
+        )
     ]
     assert _receipt("cb_000000000001", "nanna")[:2] == (None, "pending")
 
@@ -761,7 +775,10 @@ def test_reping_counts_only_rings_bellhop_answered(
     result = cb("doctor", "--reping", "--json")
     assert result.json()["repinged"] == 0
     assert result.json()["warnings"] == [
-        "ping nanna for cb_000000000001: bellhop send printed no schema_version 1 JSON (exit 0)"
+        (
+            "ring outcome unclear for nanna (cb_000000000001); message stored:"
+            " bellhop send printed no schema_version 1 JSON (exit 0)"
+        )
     ]
     assert _receipt("cb_000000000001", "nanna")[:2] == (None, "pending")
 
@@ -861,8 +878,8 @@ def test_a_kill_refused_for_an_exited_child_still_reports_the_timeout(
     result = cb("--as", "enki", "dm", "nanna", "hello", "--json", deadline=0.3)
     assert result.json()["warnings"] == [
         (
-            "ping nanna for cb_000000000001: bellhop send timed out after 0.3s;"
-            " the outcome is unknown;"
+            "ring outcome unclear for nanna (cb_000000000001); message stored:"
+            " bellhop send timed out after 0.3s; the outcome is unknown;"
             " callboard doctor --reping resolves it while the message is unread"
         )
     ]
@@ -947,7 +964,9 @@ def test_a_bellhop_config_error_stays_pending_for_reping(
 def test_an_ok_send_whose_message_failed_warns(cb: Callboard, bellhop: FakeBellhop) -> None:
     bellhop.replay("send", "send-expired.json")
     result = cb("--as", "enki", "dm", "nanna", "hello", "--json")
-    assert result.json()["warnings"] == ["ping nanna for cb_000000000001: bellhop send: expired"]
+    assert result.json()["warnings"] == [
+        "ring failed for nanna (cb_000000000001); message stored: bellhop send: expired"
+    ]
     assert _receipt("cb_000000000001", "nanna")[:2] == ("bh_000000000001", "failed")
 
 
@@ -974,7 +993,12 @@ def test_an_error_after_bellhop_stored_the_ping_records_its_message(
 ) -> None:
     bellhop.replay("send", fixture)
     result = cb("--as", "enki", "dm", "nanna", "hello", "--json")
-    assert result.json()["warnings"] == [f"ping nanna for cb_000000000001: bellhop send: {warning}"]
+    assert result.json()["warnings"] == [
+        (
+            f"ring outcome unclear (bellhop state {state}) for nanna (cb_000000000001);"
+            f" message stored: bellhop send: {warning}"
+        )
+    ]
     assert _receipt("cb_000000000001", "nanna")[:2] == ("bh_000000000001", state)
     assert cb("doctor", "--reping", "--json").json().get("repinged") == 0
 
@@ -1023,7 +1047,8 @@ def test_a_wake_that_cannot_start_keeps_the_ping_pending_and_passes_the_warning_
         0,
         [
             (
-                "ping nanna for cb_000000000001: bellhop send: cannot launch 'enki':"
+                "ring handed to bellhop (pending) for nanna (cb_000000000001); warning:"
+                " cannot launch 'enki':"
                 " its cwd /no/such/dir is not a directory; the message waits"
             )
         ],
@@ -1040,7 +1065,8 @@ def test_a_wake_after_a_failed_start_records_the_ping_failed_with_its_detail(
         0,
         [
             (
-                "ping nanna for cb_000000000001: bellhop send: cannot wake 'enki': start failed:"
+                "ring failed for nanna (cb_000000000001); message stored: bellhop send:"
+                " cannot wake 'enki': start failed:"
                 " stopped at the trust-folder screen; attach with: tmux -S <tmux-socket> attach"
                 " -t =enki; run `bellhop launch enki` to retry"
             )
@@ -1072,18 +1098,27 @@ def test_bellhop_text_in_a_warning_is_escaped_and_cut(cb: Callboard, bellhop: Fa
     bellhop.behave(raw=json.dumps(envelope), exit_code=1)
     warning = cb("--as", "enki", "dm", "nanna", "hello", "--json").json()["warnings"][0]
     shown = "x\\x1b[2J" + "y" * 1000
-    assert warning == f"ping nanna for cb_000000000001: bellhop send: {shown[:299]}…"
+    assert (
+        warning
+        == f"ring outcome unclear for nanna (cb_000000000001); message stored: bellhop send: {shown[:299]}…"
+    )
 
 
 @pytest.mark.parametrize(
-    ("message", "warnings", "raw"),
+    ("message", "warnings", "raw", "prefix"),
     [
         (
             {"id": "bh_1", "state": "failed", "detail": "z\x07" + "q" * 1000},
             [],
             "z\x07" + "q" * 1000,
+            "ring failed for nanna (cb_000000000001); message stored: bellhop send:",
         ),
-        ({"id": "bh_1", "state": "sent"}, ["w\x1b" + "r" * 1000], "w\x1b" + "r" * 1000),
+        (
+            {"id": "bh_1", "state": "sent"},
+            ["w\x1b" + "r" * 1000],
+            "w\x1b" + "r" * 1000,
+            "ring handed to bellhop (sent) for nanna (cb_000000000001); warning:",
+        ),
     ],
 )
 def test_a_detail_or_warning_from_bellhop_is_escaped_and_cut(
@@ -1092,14 +1127,13 @@ def test_a_detail_or_warning_from_bellhop_is_escaped_and_cut(
     message: dict[str, object],
     warnings: list[str],
     raw: str,
+    prefix: str,
 ) -> None:
     envelope = {"schema_version": 1, "status": "ok", "warnings": warnings, "message": message}
     bellhop.behave(raw=json.dumps(envelope))
     shown = raw.replace("\x07", "\\x07").replace("\x1b", "\\x1b")
     result = cb("--as", "enki", "dm", "nanna", "hello", "--json")
-    assert result.json()["warnings"] == [
-        f"ping nanna for cb_000000000001: bellhop send: {shown[:299]}…"
-    ]
+    assert result.json()["warnings"] == [f"{prefix} {shown[:299]}…"]
 
 
 KINDS: tuple[ConversationKind, ...] = ("dm", "group", "mail", "topic")
@@ -1161,3 +1195,174 @@ def test_default_levels_reproduce_the_pings_from_before_attention() -> None:
             "mail", None, requested=mail_level(urgent=urgent), mentioned=tagged, silenced=False
         )
         assert mail == mail_level(urgent=urgent)
+
+
+def test_session_probe_warning_with_confirmed_ring_says_handed_to_bellhop(
+    cb: Callboard, bellhop: FakeBellhop
+) -> None:
+    envelope = {
+        "schema_version": 1,
+        "status": "ok",
+        "warnings": ["cannot reach pi sessions: timed out"],
+        "message": {"id": "bh_000000000001", "state": "confirmed", "urgency": "idle"},
+    }
+    bellhop.behave(raw=json.dumps(envelope))
+    result = cb("--as", "enki", "dm", "nanna", "hello", "--json")
+    expected = (
+        "ring handed to bellhop (confirmed) for nanna (cb_000000000001); warning:"
+        " cannot reach pi sessions: timed out"
+    )
+    assert (result.code, result.err, result.json()["warnings"]) == (
+        0,
+        f"callboard: {expected}\n",
+        [expected],
+    )
+    assert _receipt("cb_000000000001", "nanna") == (
+        "bh_000000000001",
+        "confirmed",
+        "2026-11-14T09:00:00Z",
+        1,
+    )
+
+
+def test_failed_ring_with_session_warning_marks_both_as_failed_and_notes_stored_once(
+    cb: Callboard, bellhop: FakeBellhop
+) -> None:
+    envelope = {
+        "schema_version": 1,
+        "status": "error",
+        "exit_code": 4,
+        "warnings": ["cannot reach pi sessions: timed out"],
+        "error": {"code": "no_route", "message": "no usable route"},
+    }
+    bellhop.behave(raw=json.dumps(envelope), exit_code=4)
+    result = cb("--as", "enki", "dm", "nanna", "hello", "--json")
+    expected = [
+        "ring failed for nanna (cb_000000000001); message stored: bellhop send: no usable route",
+        "ring failed for nanna (cb_000000000001); warning: cannot reach pi sessions: timed out",
+    ]
+    assert result.code == 0
+    assert result.json()["warnings"] == expected
+    assert result.err == "".join(f"callboard: {line}\n" for line in expected)
+    assert _receipt("cb_000000000001", "nanna")[:2] == (None, "failed")
+
+
+def test_group_send_with_handed_warning_and_failed_ring_distinguishes_both(
+    cb: Callboard, tmp_path: Path
+) -> None:
+    assert cb("--as", "enki", "group", "create", "ops", "--members", "nanna,utu").code == 0
+    script = tmp_path / "bellhop-mixed"
+    script.write_text(
+        "#!/usr/bin/env python3\n"
+        "import json, sys\n"
+        "target = sys.argv[2] if len(sys.argv) > 2 else ''\n"
+        "if target == 'sess-nanna':\n"
+        "    print(json.dumps({'schema_version': 1, 'status': 'ok',\n"
+        "        'warnings': ['cannot reach pi sessions: timed out'],\n"
+        "        'message': {'id': 'bh_nanna', 'state': 'confirmed', 'urgency': 'idle'}}))\n"
+        "    sys.exit(0)\n"
+        "print(json.dumps({'schema_version': 1, 'status': 'error', 'exit_code': 4,\n"
+        "    'error': {'code': 'no_route', 'message': 'no usable route'}}))\n"
+        "sys.exit(4)\n"
+    )
+    script.chmod(0o755)
+    config = Path(os.environ["XDG_CONFIG_HOME"]) / "callboard" / "config.toml"
+    config.parent.mkdir(parents=True)
+    config.write_text(f'ping_command = ["{script}"]\n')
+    result = cb("--as", "enki", "group", "send", "ops", "@nanna @utu hello", "--json")
+    assert result.code == 0
+    assert result.json()["warnings"] == [
+        (
+            "ring handed to bellhop (confirmed) for nanna (cb_000000000001); warning:"
+            " cannot reach pi sessions: timed out"
+        ),
+        "ring failed for utu (cb_000000000001); message stored: bellhop send: no usable route",
+    ]
+    assert _receipt("cb_000000000001", "nanna")[:2] == ("bh_nanna", "confirmed")
+    assert _receipt("cb_000000000001", "utu")[:2] == (None, "failed")
+
+
+def test_oserror_before_and_after_start_distinguish_not_sent_from_unclear(
+    cb: Callboard, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    missing = tmp_path / "no-such-bellhop"
+    config = Path(os.environ["XDG_CONFIG_HOME"]) / "callboard" / "config.toml"
+    config.parent.mkdir(parents=True)
+    config.write_text(f'ping_command = ["{missing}"]\n')
+    before = cb("--as", "enki", "dm", "nanna", "first", "--json")
+    assert before.code == 0
+    assert before.json()["warnings"][0].startswith(
+        "ring not sent for nanna (cb_000000000001); message stored: cannot run bellhop send:"
+    )
+    assert _receipt("cb_000000000001", "nanna")[:2] == (None, "pending")
+
+    config.write_text(f'ping_command = ["{FAKES / "bellhop"}"]\n')
+
+    def broken_wait(*_args: object, **_kwargs: object) -> tuple[bytes, bytes]:
+        raise OSError("broken pipe")
+
+    monkeypatch.setattr("callboard.bellhop_client._wait", broken_wait)
+    after = cb("--as", "enki", "dm", "nanna", "second", "--json")
+    assert after.code == 0
+    assert after.json()["warnings"] == [
+        (
+            "ring outcome unclear for nanna (cb_000000000002); message stored:"
+            " bellhop send failed: broken pipe"
+        )
+    ]
+    assert _receipt("cb_000000000002", "nanna")[:2] == (None, "pending")
+
+
+def test_deadline_expired_reports_ring_not_sent_and_not_attempted() -> None:
+    ring = Ring("cb_000000000001", "nanna", SESSION, "idle", "enki", "text")
+    caller = caller_for([str(FAKES / "bellhop")], os.environ, budget=1.0, now=lambda: 10.0)
+    rung = ring_one(ring, caller, now=lambda: 12.0)
+    assert (rung.failed, rung.attempted, rung.bellhop) == (False, False, None)
+    assert rung.warnings == (
+        (
+            "ring not sent for nanna (cb_000000000001); message stored:"
+            " bellhop send: no time left before the deadline"
+        ),
+    )
+
+
+def test_deletion_notice_key_mismatch_still_records_key_mismatch(
+    cb: Callboard, bellhop: FakeBellhop, tmp_path: Path
+) -> None:
+    bellhop.replay("send", "send-confirmed.json")
+    assert cb("--as", "enki", "dm", "nanna", "secret").code == 0
+    script = tmp_path / "bellhop-delete-mismatch"
+    script.write_text(
+        "#!/usr/bin/env python3\n"
+        "import json, sys\n"
+        "cmd = sys.argv[1] if len(sys.argv) > 1 else ''\n"
+        "if cmd == 'whoami':\n"
+        "    print(json.dumps({'schema_version': 1, 'status': 'ok',\n"
+        "        'session': {'session_id': 'sess-enki', 'agent': 'enki'}}))\n"
+        "    sys.exit(0)\n"
+        "print(json.dumps({'schema_version': 1, 'status': 'ok',\n"
+        "    'warnings': [\"key 'delete:cb_000000000001:nanna' is already stored for bh_old\"\n"
+        "        ' with another target or text'],\n"
+        "    'message': {'id': 'bh_old', 'state': 'pending', 'urgency': 'idle'}}))\n"
+    )
+    script.chmod(0o755)
+    config = Path(os.environ["XDG_CONFIG_HOME"]) / "callboard" / "config.toml"
+    config.parent.mkdir(parents=True)
+    config.write_text(f'ping_command = ["{script}"]\n')
+    assert cb("delete", "cb_000000000001", "--no-reason").code == 0
+    assert rows(
+        "SELECT notice, notice_detail, notice_bellhop_id FROM deletion_recipients"
+        " WHERE message_id = 'cb_000000000001' AND recipient = 'nanna'"
+    ) == [("uncertain", "key_mismatch", None)]
+
+    ring = Ring("delete:cb_000000000001", "nanna", SESSION, "idle", "callboard", "deleted")
+    caller = caller_for([str(FAKES / "bellhop")], os.environ, budget=1.0, now=lambda: 10.0)
+    rung = ring_one(ring, caller, now=lambda: 12.0)
+    assert rung.warnings == (
+        (
+            "ring not sent for nanna (delete:cb_000000000001):"
+            " bellhop send: no time left before the deadline"
+        ),
+    )
+    with closing(open_store(store_path(os.environ))) as conn:
+        assert ring_notices(conn, caller, "2026-11-14T09:05:00Z", "cb_000000000001") == (0, [])
