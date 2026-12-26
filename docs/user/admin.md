@@ -47,7 +47,7 @@ Before applying, the operator must establish and maintain a maintenance window:
    and verify before reopening. Restart fresh processes using the tested redaction-aware Callboard
    revision and a compatible schema.
 
-Apply supports schema versions 20 to 22; version 20 upgrades to 21 in the redaction transaction.
+Apply supports schema versions 20 to 23; version 20 upgrades to 21 in the redaction transaction.
 Older schemas must be upgraded before apply. Preview was tested with schemas 6, 7, 20 and 21;
 newer-than-supported schemas are refused. Other write-opening commands also migrate the store.
 Callboard 0.3.0, 0.4.0 and 0.5.0 cannot read schema 21. Restoring a pre-redaction backup can

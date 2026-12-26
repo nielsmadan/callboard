@@ -212,8 +212,8 @@ same-route join with ambiguous identity clears enrollment; inventory failure or 
 not. Enroll again using the commands above. This is a read-only snapshot, not authorization;
 `--reping`, `--prune` and `--as` cannot be combined with this inspection.
 
-This upgrade migrates the store to schema version 22 when a command opens it for writing.
-Callboard 0.3.0, 0.4.0 and 0.5.0 cannot read the upgraded store.
+This upgrade migrates the store to schema version 23 when a command opens it for writing.
+Callboard 0.3.0, 0.4.0, 0.5.0 and 0.6.0 cannot read the upgraded store.
 Take a SQLite-consistent pre-upgrade backup before opening the store with the new version; rolling
 back requires restoring that copy and loses changes made since it. Follow the [backup and restore
 procedure](backup.md). Older Callboard versions also reject unknown config keys: upgrade every

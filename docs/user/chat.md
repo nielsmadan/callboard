@@ -210,6 +210,12 @@ message ordering, and delivery to the other machines.
   Leaving cancels queued deliveries to you. A delivery that was already attempted can still be
   confirmed by the receiving machine.
 - `group leave laptop/release` queues your leave at the home, as `group remove` does for others.
+- `group rename`, `group describe` and `group create --description` work on shared groups too.
+  `group create` always creates the group locally (making this machine its home); `group rename`
+  and `group describe` apply right away at the home and replicate to paired machines, and elsewhere
+  queue an edit for the home (`group rename` accepts a bare new name or `home/<name>`). Former
+  names keep resolving on every machine, including for remote `--remote-open` joins.
+- `group remove --force` still works only on groups that were never shared.
 - A federated group's name becomes available when its last member leaves. Previously delivered
   messages belong to the previous group.
 - Attachments are available in local groups. Remote notifications identify the sender and the
@@ -266,7 +272,7 @@ left group:ship2
   description is shown on one line in `group list` and `group info`. When
   [screening](security.md) is configured, a description is checked like a message; a flagged or
   rejected one is not stored, and the command exits 1 with `screening_rejected`. Descriptions
-  never reach `trace.jsonl`.
+  never reach `trace.jsonl` or rings.
 - A rename moves the whole conversation: messages, members, receipts and attention carry over
   and message ids do not change. The old name becomes a former name that resolves to the group
   in `read`, `history`, `search --in`, `group send`, `group join` and the rest. It stays
@@ -276,8 +282,17 @@ left group:ship2
 - `group leave NAME` removes only you. When you were the last member, the group and its
   messages are deleted, as with `group remove NAME YOU`. Leaving drops your attention setting
   for the group.
-- `group describe`, `group rename` and `group remove --force` work only on a group that was never
-  shared with a paired machine. On a shared group they exit 2 with `usage`, naming its home.
+- `group describe` and `group rename` work on shared and previously-shared groups, and
+  `group create --description` works when creating a shared group (always at its home). At the home
+  they apply immediately and queue metadata updates for paired machines; from another machine
+  `group describe` and `group rename` queue an edit for the home (which applies during federation
+  sync), and `group rename` accepts either a bare new name or `home/<name>`. If the
+  home refuses a queued edit, the sync result or worker log reports the request ID and reason
+  without repeating description text. On a shared group, a peer receiving the group for the first
+  time after renames gets the current name, the description, and the original name as a former name
+  (not intermediate names).
+- `group remove --force` works only on a group that was never shared with a paired machine. On a
+  shared or previously-shared group it exits 2 with `usage` (naming its home while still shared).
 - `group remove NAME --force --as HUMAN` deletes a group and all its messages even though it
   still has members, and its former names with it. `--as` must name a registered human and be
   given on the command line, as for [archive](admin.md#archiving-conversations); no membership

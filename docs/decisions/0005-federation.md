@@ -40,6 +40,10 @@ short notices to sessions on the machine where it runs. [ADR 0001](0001-foundati
   Replies expose a parent only where the recipient can see it. The home resolves mentions
   using the author's namespace and current group membership while preserving the authored text.
   [Group handling](../../src/callboard/groups.py)
+- Amended 2026-12-26 by [0016](0016-shared-group-rename-describe.md): shared-group renames and
+  descriptions replicate through additive `group_edit` and `group_metadata` operations, with
+  outbox replacement of superseded `group_metadata` per peer and deferral when an older peer
+  returns `unsupported_operation`.
 - Intake is bounded by operation count, payload volume and free disk space. New local
   submissions also face an outbox limit. Replays and work that settles existing operations
   can still proceed under the admission limits, so pressure on new traffic leaves a path

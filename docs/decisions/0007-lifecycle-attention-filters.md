@@ -101,6 +101,9 @@ mail always, a group only on a mention. A group with members could not be remove
   (`CALLER_CAN_READ_POST`), while bounds and order use this machine's `seq`, its arrival order.
   Attention also decides the ping on receipts created for incoming federated direct messages and
   shared group posts, at the home and on each replica.
+- Amended 2026-12-26 by [0016](0016-shared-group-rename-describe.md): `group rename`,
+  `group describe` and `group create --description` now work on shared and previously-shared groups
+  (replicated through the group's home); only `group remove --force` remains local-only.
 - **Schema v17 locks out older binaries.** It adds `conversations.description`,
   `members.attention`, `conversation_aliases` and `messages_parent`. Once a v17 callboard opens a
   store, an older one fails with `schema_too_new`, and the app stops until relaunched. Upgrade

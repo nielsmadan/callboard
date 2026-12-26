@@ -35,6 +35,26 @@ def is_target_name(text: str) -> bool:
     return NAME.fullmatch(text) is not None or split_qualified_name(text) is not None
 
 
+def validate_handle(handle: str, source: str = "handle") -> str:
+    if NAME.fullmatch(handle) is None:
+        raise CallboardError(
+            f"{source} '{handle}' is not a valid handle; use up to {NAME_LIMIT} lowercase"
+            " letters, digits, '_' and '-', starting with a letter or digit",
+            code="usage",
+        )
+    return handle
+
+
+def validate_target(handle: str, source: str = "handle") -> str:
+    if is_target_name(handle):
+        return handle
+    if "/" not in handle:
+        return validate_handle(handle, source)
+    raise CallboardError(
+        f"{source} '{handle}' is not a valid target; use handle or machine/handle", code="usage"
+    )
+
+
 def dm_id(one: str, other: str) -> str:
     first, second = sorted((one, other))
     return f"dm:{first}:{second}"

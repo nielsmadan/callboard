@@ -1,6 +1,6 @@
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
-from typing import Literal
+from typing import Literal, Self
 
 from callboard.federation_wire import (
     WIRE_ID,
@@ -11,12 +11,14 @@ from callboard.federation_wire import (
     qualified_by,
     timestamp,
 )
-from callboard.models import Delivery, Notification, ParticipantKind
+from callboard.models import DESCRIPTION_LIMIT, Delivery, Notification, ParticipantKind
 from callboard.refs import NAME, split_qualified_name
 from callboard.transport import Request
 
 GROUP_LOOKUP = "group_lookup"
 GROUP_CHANGE = "group_change"
+GROUP_EDIT = "group_edit"
+GROUP_METADATA = "group_metadata"
 GROUP_MEMBERSHIP = "group_membership"
 GROUP_SUBMIT = "group_submit"
 GROUP_EVENT = "group_event"
@@ -31,6 +33,8 @@ GROUP_OPERATIONS = frozenset(
     {
         GROUP_LOOKUP,
         GROUP_CHANGE,
+        GROUP_EDIT,
+        GROUP_METADATA,
         GROUP_MEMBERSHIP,
         GROUP_SUBMIT,
         GROUP_EVENT,
@@ -41,6 +45,7 @@ GROUP_OPERATIONS = frozenset(
 MAX_POSITION = 2**63 - 1
 
 type Change = Literal["add", "remove", "join"]
+type EditAction = Literal["rename", "describe"]
 
 
 @dataclass(frozen=True)
@@ -216,8 +221,84 @@ class GroupReport:
         )
 
 
+@dataclass(frozen=True)
+class GroupEdit:
+    group: GroupKey
+    origin: Origin
+    actor: str
+    action: EditAction
+    name: str | None
+    description: str | None
+    admission: int
+
+    def __post_init__(self) -> None:
+        if self.action == "rename":
+            if self.name is None or self.description is not None:
+                raise ValueError("rename edit requires name and no description")
+        elif self.action == "describe":
+            if self.name is not None:
+                raise ValueError("describe edit cannot carry a name")
+        else:
+            raise ValueError(f"unsupported group edit action: {self.action!r}")
+
+    @classmethod
+    def rename(cls, group: GroupKey, origin: Origin, actor: str, name: str, admission: int) -> Self:
+        return cls(group, origin, actor, "rename", name, None, admission)
+
+    @classmethod
+    def describe(
+        cls,
+        group: GroupKey,
+        origin: Origin,
+        actor: str,
+        description: str | None,
+        admission: int,
+    ) -> Self:
+        return cls(group, origin, actor, "describe", None, description, admission)
+
+    def request(self) -> Request:
+        return Request(
+            GROUP_EDIT,
+            {
+                "group": self.group.payload(),
+                "origin": self.origin.payload(),
+                "actor": self.actor,
+                "action": self.action,
+                "name": self.name,
+                "description": self.description,
+                "admission": self.admission,
+            },
+        )
+
+
+@dataclass(frozen=True)
+class GroupMetadata:
+    group: GroupKey
+    revision: int
+    name: str
+    description: str | None
+
+    def request(self) -> Request:
+        return Request(
+            GROUP_METADATA,
+            {
+                "group": self.group.payload(),
+                "revision": self.revision,
+                "name": self.name,
+                "description": self.description,
+            },
+        )
+
+
 type GroupExchange = (
-    GroupMembership | GroupChange | GroupSubmission | GroupEvent | GroupRead | GroupReport
+    GroupMembership
+    | GroupChange
+    | GroupEdit
+    | GroupMetadata
+    | GroupSubmission
+    | GroupEvent
+    | GroupRead
+    | GroupReport
 )
 
 
@@ -266,6 +347,20 @@ def _boolean(value: object) -> bool:
     if not isinstance(value, bool):
         raise invalid()
     return value
+
+
+def _description(value: object) -> str | None:
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise invalid()
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError as error:
+        raise invalid() from error
+    if len(value) > DESCRIPTION_LIMIT:
+        raise invalid()
+    return value.strip() or None
 
 
 def _post(value: object) -> GroupPost:
@@ -408,6 +503,40 @@ def _report(payload: Mapping[str, object], peer: str, machine: str) -> GroupRepo
     )
 
 
+def _edit(payload: Mapping[str, object], peer: str, machine: str) -> GroupEdit:
+    if payload.keys() != {"group", "origin", "actor", "action", "name", "description", "admission"}:
+        raise invalid()
+    group = wire_group(payload["group"], machine)
+    origin = decode_origin(payload["origin"])
+    actor = qualified_by(payload["actor"], peer)
+    action = payload["action"]
+    if origin.machine != peer:
+        raise invalid()
+    admission = position(payload["admission"])
+    if action == "rename":
+        if payload["description"] is not None:
+            raise invalid()
+        return GroupEdit.rename(group, origin, actor, group_name(payload["name"]), admission)
+    if action == "describe":
+        if payload["name"] is not None:
+            raise invalid()
+        return GroupEdit.describe(
+            group, origin, actor, _description(payload["description"]), admission
+        )
+    raise invalid()
+
+
+def _metadata(payload: Mapping[str, object], peer: str, _machine: str) -> GroupMetadata:
+    if payload.keys() != {"group", "revision", "name", "description"}:
+        raise invalid()
+    return GroupMetadata(
+        wire_group(payload["group"], peer),
+        position(payload["revision"]),
+        group_name(payload["name"]),
+        _description(payload["description"]),
+    )
+
+
 def decode_group(request: Request, peer: str, machine: str) -> GroupExchange | str:
     if request.operation == GROUP_LOOKUP:
         if request.payload.keys() != {"name"}:
@@ -415,6 +544,8 @@ def decode_group(request: Request, peer: str, machine: str) -> GroupExchange | s
         return group_name(request.payload["name"])
     decoders: Mapping[str, Callable[[Mapping[str, object], str, str], GroupExchange]] = {
         GROUP_CHANGE: _change,
+        GROUP_EDIT: _edit,
+        GROUP_METADATA: _metadata,
         GROUP_MEMBERSHIP: _membership,
         GROUP_SUBMIT: _submission,
         GROUP_EVENT: _event,

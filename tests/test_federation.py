@@ -16,10 +16,40 @@ import pytest
 from callboard.bellhop_client import BellhopTimeout, Caller, Reply, caller_for
 from callboard.cli import federation as cli
 from callboard.config import Peer, load_config
-from callboard.federation import receive_direct
-from callboard.federation_wire import DELIVER_DM, READ_ACK, accepted, decode_direct
-from callboard.group_wire import GROUP_LOOKUP
-from callboard.models import SCREENING_WARNING, Notification, RosterEntry, Runtime
+from callboard.conversations import define_group
+from callboard.federation import drain_peer, receive_direct
+from callboard.federation_store import (
+    EditRejection,
+    defer_work,
+    enqueue,
+    enqueue_metadata,
+    next_work,
+    settle_work,
+)
+from callboard.federation_wire import DELIVER_DM, READ_ACK, Origin, accepted, decode_direct
+from callboard.group_store import GroupInstance, add_instance
+from callboard.group_wire import (
+    GROUP_CHANGE,
+    GROUP_EDIT,
+    GROUP_LOOKUP,
+    GROUP_MEMBERSHIP,
+    GROUP_METADATA,
+    GroupChange,
+    GroupEdit,
+    GroupKey,
+    GroupMembership,
+    GroupMetadata,
+    decode_group,
+    group_accepted,
+)
+from callboard.models import (
+    DESCRIPTION_LIMIT,
+    SCREENING_WARNING,
+    NewGroup,
+    Notification,
+    RosterEntry,
+    Runtime,
+)
 from callboard.paths import attachments_dir, config_path, store_path
 from callboard.ping import Ring, Rung, ring_one, ring_remote_messages
 from callboard.receipts import mark_read
@@ -1683,3 +1713,628 @@ def test_a_remote_message_read_while_its_ring_was_being_sent_is_settled(
         ["settle", ring_id, "--json"]
     ]
     assert rows("SELECT ping_state FROM receipts") == [("read",)]
+
+
+def test_group_edit_and_metadata_wire_round_trip_and_strict_validation() -> None:
+    key = GroupKey("laptop", "ops", "11111111111111111111111111111111", 1)
+    origin = Origin("studio", "22222222222222222222222222222222")
+
+    rename = GroupEdit(key, origin, "studio/sam", "rename", "platform", None, 2)
+    assert decode_group(rename.request(), "studio", "laptop") == rename
+
+    describe = GroupEdit(key, origin, "studio/sam", "describe", None, "  release team  ", 2)
+    assert decode_group(describe.request(), "studio", "laptop") == GroupEdit(
+        key, origin, "studio/sam", "describe", None, "release team", 2
+    )
+
+    clear = GroupEdit(key, origin, "studio/sam", "describe", None, "   ", 2)
+    assert decode_group(clear.request(), "studio", "laptop") == GroupEdit(
+        key, origin, "studio/sam", "describe", None, None, 2
+    )
+
+    metadata = GroupMetadata(key, 3, "platform", "  shared ops  ")
+    assert decode_group(metadata.request(), "laptop", "studio") == GroupMetadata(
+        key, 3, "platform", "shared ops"
+    )
+    cleared_metadata = GroupMetadata(key, 4, "platform", None)
+    assert decode_group(cleared_metadata.request(), "laptop", "studio") == cleared_metadata
+
+    bad_edits: list[tuple[dict[str, object], str, str]] = [
+        ({**rename.request().payload, "extra": 1}, "studio", "laptop"),
+        (
+            {k: v for k, v in rename.request().payload.items() if k != "admission"},
+            "studio",
+            "laptop",
+        ),
+        (rename.request().payload, "studio", "shed"),
+        (
+            {**rename.request().payload, "origin": {"machine": "shed", "id": origin.id}},
+            "studio",
+            "laptop",
+        ),
+        ({**rename.request().payload, "actor": "shed/sam"}, "studio", "laptop"),
+        ({**rename.request().payload, "name": "laptop/platform"}, "studio", "laptop"),
+        ({**rename.request().payload, "description": "no desc on rename"}, "studio", "laptop"),
+        ({**describe.request().payload, "name": "platform"}, "studio", "laptop"),
+        (
+            {**describe.request().payload, "description": "x" * (DESCRIPTION_LIMIT + 1)},
+            "studio",
+            "laptop",
+        ),
+        ({**describe.request().payload, "description": "bad\ud800utf8"}, "studio", "laptop"),
+        ({**describe.request().payload, "description": 42}, "studio", "laptop"),
+        ({**rename.request().payload, "action": "delete"}, "studio", "laptop"),
+        ({**rename.request().payload, "admission": 0}, "studio", "laptop"),
+    ]
+    for payload, peer, machine in bad_edits:
+        with pytest.raises(ExchangeError) as failure:
+            decode_group(Request(GROUP_EDIT, payload), peer, machine)
+        assert (failure.value.kind, failure.value.code) == ("rejected", "invalid_request")
+
+    bad_metadata: list[tuple[dict[str, object], str, str]] = [
+        ({**metadata.request().payload, "extra": 1}, "laptop", "studio"),
+        (
+            {k: v for k, v in metadata.request().payload.items() if k != "description"},
+            "laptop",
+            "studio",
+        ),
+        (metadata.request().payload, "shed", "studio"),
+        ({**metadata.request().payload, "name": "laptop/platform"}, "laptop", "studio"),
+        (
+            {**metadata.request().payload, "description": "x" * (DESCRIPTION_LIMIT + 1)},
+            "laptop",
+            "studio",
+        ),
+        ({**metadata.request().payload, "description": "bad\ud800utf8"}, "laptop", "studio"),
+        ({**metadata.request().payload, "description": 123}, "laptop", "studio"),
+        ({**metadata.request().payload, "revision": 0}, "laptop", "studio"),
+    ]
+    for payload, peer, machine in bad_metadata:
+        with pytest.raises(ExchangeError) as failure:
+            decode_group(Request(GROUP_METADATA, payload), peer, machine)
+        assert (failure.value.kind, failure.value.code) == ("rejected", "invalid_request")
+
+
+def test_group_edit_enforces_action_invariants() -> None:
+    key = GroupKey("laptop", "ops", "11111111111111111111111111111111", 1)
+    origin = Origin("studio", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+    with pytest.raises(ValueError, match="rename edit requires name"):
+        GroupEdit(key, origin, "studio/sam", "rename", None, None, 1)
+    with pytest.raises(ValueError, match="rename edit requires name"):
+        GroupEdit(key, origin, "studio/sam", "rename", "crew", "extra", 1)
+    with pytest.raises(ValueError, match="describe edit cannot carry a name"):
+        GroupEdit(key, origin, "studio/sam", "describe", "crew", "text", 1)
+
+
+def test_enqueue_metadata_replaces_only_older_metadata_for_same_peer_and_group(
+    cb: Callboard,
+) -> None:
+    store = store_path(os.environ).resolve()
+    group_a = GroupKey("laptop", "ops", "11111111111111111111111111111111", 1)
+    group_b = GroupKey("laptop", "dev", "22222222222222222222222222222222", 1)
+    with closing(open_store(store)) as conn, write(conn):
+        enqueue_metadata(conn, "laptop", "studio", GroupMetadata(group_a, 1, "ops", "first"))
+        enqueue_metadata(conn, "laptop", "studio", GroupMetadata(group_b, 1, "dev", "other"))
+        enqueue_metadata(conn, "laptop", "shed", GroupMetadata(group_a, 1, "ops", "peer copy"))
+        enqueue_metadata(
+            conn,
+            "laptop",
+            "studio",
+            GroupMetadata(group_a, 2, "platform", "second"),
+            lane="relay",
+        )
+        enqueue_metadata(
+            conn,
+            "laptop",
+            "shed",
+            GroupMetadata(group_a, 3, "platform", "progress copy"),
+            lane="progress",
+        )
+
+    queued = [
+        (peer, json.loads(payload), relay)
+        for peer, payload, relay in rows(
+            "SELECT peer, payload, relay FROM federation_outbox WHERE operation = ? ORDER BY seq",
+            GROUP_METADATA,
+        )
+    ]
+    assert queued == [
+        ("studio", GroupMetadata(group_b, 1, "dev", "other").request().payload, 0),
+        ("studio", GroupMetadata(group_a, 2, "platform", "second").request().payload, 1),
+        ("shed", GroupMetadata(group_a, 3, "platform", "progress copy").request().payload, 0),
+    ]
+    assert rows("SELECT pending_count, relay_count FROM federation_capacity") == [(3, 1)]
+
+
+def test_next_work_orders_active_membership_ahead_of_group_metadata(cb: Callboard) -> None:
+    store = store_path(os.environ).resolve()
+    group_a = GroupKey("laptop", "ops", "11111111111111111111111111111111", 1)
+    group_b = GroupKey("laptop", "dev", "22222222222222222222222222222222", 1)
+    grant_a = GroupMembership(group_a, "studio/sam", 1, True, False, "laptop/alex", CLOCK).request()
+    revoke_b = GroupMembership(
+        group_b, "studio/sam", 2, False, False, "laptop/alex", CLOCK
+    ).request()
+    meta_a = GroupMetadata(group_a, 1, "platform", "ops desc")
+    meta_b = GroupMetadata(group_b, 1, "eng", "dev desc")
+
+    with closing(open_store(store)) as conn:
+        with write(conn):
+            enqueue_metadata(conn, "laptop", "studio", meta_a)
+            enqueue(conn, "laptop", "studio", grant_a)
+            enqueue_metadata(conn, "laptop", "studio", meta_b)
+            enqueue(conn, "laptop", "studio", revoke_b)
+
+        first = next_work(conn, "studio", [])
+        assert first is not None
+        assert first.request == grant_a
+
+        second = next_work(conn, "studio", [first.seq])
+        assert second is not None
+        assert second.request == meta_b.request()
+
+        with write(conn):
+            defer_work(conn, first)
+        unblocked = next_work(conn, "studio", [])
+        assert unblocked is not None
+        assert unblocked.request == meta_a.request()
+
+        assert settle_work(conn, first) is True
+        after_grant = next_work(conn, "studio", [])
+        assert after_grant is not None
+        assert after_grant.request == meta_a.request()
+
+
+def test_next_work_preserves_fifo_order_for_group_edits_per_group(cb: Callboard) -> None:
+    store = store_path(os.environ).resolve()
+    group_a = GroupKey("studio", "ops", "11111111111111111111111111111111", 1)
+    group_b = GroupKey("studio", "dev", "22222222222222222222222222222222", 1)
+    edit_a1 = GroupEdit.rename(
+        group_a, Origin("laptop", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"), "laptop/alex", "first", 1
+    ).request()
+    edit_a2 = GroupEdit.rename(
+        group_a, Origin("laptop", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"), "laptop/alex", "second", 1
+    ).request()
+    edit_b1 = GroupEdit.rename(
+        group_b, Origin("laptop", "cccccccccccccccccccccccccccccccc"), "laptop/alex", "other", 1
+    ).request()
+
+    with closing(open_store(store)) as conn:
+        with write(conn):
+            enqueue(conn, "laptop", "studio", edit_a1)
+            first = next_work(conn, "studio", [])
+            assert first is not None
+            defer_work(conn, first)
+            enqueue(conn, "laptop", "studio", edit_a2)
+            enqueue(conn, "laptop", "studio", edit_b1)
+
+        picked_b = next_work(conn, "studio", [])
+        assert picked_b is not None
+        assert picked_b.request == edit_b1
+        assert settle_work(conn, picked_b) is True
+
+        picked_a1 = next_work(conn, "studio", [])
+        assert picked_a1 is not None
+        assert picked_a1.request == edit_a1
+        assert next_work(conn, "studio", [picked_a1.seq]) is None
+
+        assert settle_work(conn, picked_a1) is True
+        picked_a2 = next_work(conn, "studio", [])
+        assert picked_a2 is not None
+        assert picked_a2.request == edit_a2
+
+
+def test_drain_peer_defers_unsupported_group_metadata_and_edit_without_blocking(
+    cb: Callboard,
+) -> None:
+    config = _config("laptop", "studio")
+    federation = load_config(config).federation
+    assert federation is not None
+    peer = federation.peers[0]
+    store = store_path(os.environ).resolve()
+    key = GroupKey("laptop", "ops", "11111111111111111111111111111111", 1)
+    key_two = GroupKey("laptop", "dev", "55555555555555555555555555555555", 1)
+    peer_key = GroupKey("studio", "team", "22222222222222222222222222222222", 1)
+    peer_key_two = GroupKey("studio", "eng", "66666666666666666666666666666666", 1)
+    meta_one = GroupMetadata(key, 1, "platform", "shared")
+    meta_two = GroupMetadata(key_two, 1, "infra", "second")
+    edit_req = GroupEdit.rename(
+        peer_key, Origin("laptop", "33333333333333333333333333333333"), "laptop/alex", "core", 1
+    ).request()
+    edit_two = GroupEdit.describe(
+        peer_key_two, Origin("laptop", "77777777777777777777777777777777"), "laptop/alex", "hi", 1
+    ).request()
+    change_req = GroupChange(
+        peer_key,
+        Origin("laptop", "44444444444444444444444444444444"),
+        "laptop/alex",
+        "human",
+        "remove",
+        "laptop/alex",
+        1,
+    ).request()
+    membership_req = GroupMembership(
+        key, "studio/sam", 2, False, False, "laptop/alex", CLOCK
+    ).request()
+
+    upgraded = False
+    delivered: list[str] = []
+
+    def send(
+        _peer: Peer, _machine: str, operation: str, payload: Mapping[str, object]
+    ) -> dict[str, object]:
+        delivered.append(operation)
+        if not upgraded and operation in (GROUP_METADATA, GROUP_EDIT, GROUP_CHANGE):
+            raise ExchangeError("rejected", "unsupported operation", code="unsupported_operation")
+        return group_accepted(Request(operation, dict(payload)))
+
+    with closing(open_store(store)) as conn:
+        with write(conn):
+            enqueue_metadata(conn, "laptop", "studio", meta_one)
+            enqueue_metadata(conn, "laptop", "studio", meta_two)
+            enqueue(conn, "laptop", "studio", edit_req)
+            enqueue(conn, "laptop", "studio", edit_two)
+            enqueue(conn, "laptop", "studio", membership_req)
+            enqueue(conn, "laptop", "studio", change_req)
+
+        first = drain_peer(conn, "laptop", peer, send)
+        assert (
+            first.completed,
+            first.failed,
+            first.remaining,
+            first.error,
+            first.cooldown_operations,
+        ) == (1, 1, 4, None, (GROUP_METADATA, GROUP_EDIT))
+        assert delivered == [GROUP_METADATA, GROUP_EDIT, GROUP_MEMBERSHIP, GROUP_CHANGE]
+        assert rows("SELECT operation, deferrals FROM federation_outbox ORDER BY seq") == [
+            (GROUP_METADATA, 1),
+            (GROUP_METADATA, 0),
+            (GROUP_EDIT, 1),
+            (GROUP_EDIT, 0),
+        ]
+
+        upgraded = True
+        delivered.clear()
+        second = drain_peer(conn, "laptop", peer, send)
+        assert (
+            second.completed,
+            second.failed,
+            second.remaining,
+            second.error,
+            second.cooldown_operations,
+        ) == (4, 0, 0, None, ())
+        assert sorted(delivered) == [GROUP_EDIT, GROUP_EDIT, GROUP_METADATA, GROUP_METADATA]
+        assert rows("SELECT operation FROM federation_outbox") == []
+
+
+def test_worker_peer_cools_down_cooldown_operations_without_backing_off_posts(
+    cb: Callboard, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    config = _config("laptop", "studio")
+    federation = load_config(config).federation
+    assert federation is not None
+    peer = federation.peers[0]
+    store = store_path(os.environ).resolve()
+    key = GroupKey("laptop", "ops", "11111111111111111111111111111111", 1)
+    meta = GroupMetadata(key, 1, "platform", "shared")
+    membership = GroupMembership(key, "studio/sam", 2, False, False, "laptop/alex", CLOCK).request()
+    retryable = GroupMembership(key, "studio/sam", 3, True, False, "laptop/alex", CLOCK).request()
+
+    now = [100.0]
+    upgraded = False
+    defer_membership = False
+    probed: list[str] = []
+
+    def fake_exchange(
+        _peer: Peer,
+        _sender: str,
+        operation: str,
+        payload: Mapping[str, object],
+        **_kwargs: object,
+    ) -> dict[str, object]:
+        probed.append(operation)
+        if not upgraded and operation == GROUP_METADATA:
+            raise ExchangeError("rejected", "unsupported operation", code="unsupported_operation")
+        if defer_membership and operation == GROUP_MEMBERSHIP:
+            raise ExchangeError("temporary", "intake busy", code="intake_capacity")
+        return group_accepted(Request(operation, dict(payload)))
+
+    monkeypatch.setattr("callboard.cli.federation.time.monotonic", lambda: now[0])
+    monkeypatch.setattr("callboard.cli.federation._check_credentials", lambda _peer: None)
+    monkeypatch.setattr("callboard.cli.federation.exchange", fake_exchange)
+    paths = cli.WorkerPaths(config, store, tmp_path / "bellhop")
+    schedule = cli.PeerSchedule(peer, due=100.0, roster_due=200.0)
+    reports: list[str] = []
+
+    with closing(open_store(store)) as conn:
+        with write(conn):
+            pin_machine(conn, "laptop")
+            enqueue_metadata(conn, "laptop", "studio", meta)
+
+        schedule = cli._worker_peer(conn, "laptop", schedule, paths, lambda: CLOCK, reports.append)
+        assert (probed, schedule.backoff, schedule.due, schedule.cooldown_until, reports) == (
+            [GROUP_METADATA],
+            0.0,
+            100.0 + cli.POLL_SECONDS,
+            ((GROUP_METADATA, 100.0 + cli.MAX_BACKOFF_SECONDS),),
+            [],
+        )
+
+        probed.clear()
+        now[0] = 102.0
+        with write(conn):
+            enqueue(conn, "laptop", "studio", membership)
+        schedule = cli._worker_peer(conn, "laptop", schedule, paths, lambda: CLOCK, reports.append)
+        assert (probed, schedule.backoff, schedule.due) == (
+            [GROUP_MEMBERSHIP],
+            0.0,
+            102.0 + cli.POLL_SECONDS,
+        )
+
+        probed.clear()
+        defer_membership = True
+        now[0] = 100.0 + cli.MAX_BACKOFF_SECONDS - cli.POLL_SECONDS
+        with write(conn):
+            enqueue(conn, "laptop", "studio", retryable)
+        schedule = cli._worker_peer(conn, "laptop", schedule, paths, lambda: CLOCK, reports.append)
+        assert (probed, schedule.backoff, schedule.due, schedule.next_due) == (
+            [GROUP_MEMBERSHIP],
+            cli.POLL_SECONDS * 2,
+            now[0] + cli.POLL_SECONDS * 2,
+            now[0] + cli.POLL_SECONDS * 2,
+        )
+        assert schedule.due > 100.0 + cli.MAX_BACKOFF_SECONDS
+
+        probed.clear()
+        defer_membership = False
+        upgraded = True
+        now[0] = schedule.next_due
+        schedule = cli._worker_peer(conn, "laptop", schedule, paths, lambda: CLOCK, reports.append)
+        assert (sorted(probed), schedule.backoff, schedule.cooldown_until) == (
+            [GROUP_MEMBERSHIP, GROUP_METADATA],
+            0.0,
+            (),
+        )
+        assert rows("SELECT operation FROM federation_outbox") == []
+
+
+def test_worker_peer_cools_down_screening_unavailable_for_metadata_but_not_posts(
+    cb: Callboard, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    config = _config("laptop", "studio")
+    federation = load_config(config).federation
+    assert federation is not None
+    peer = federation.peers[0]
+    store = store_path(os.environ).resolve()
+    key = GroupKey("laptop", "ops", "11111111111111111111111111111111", 1)
+    meta = GroupMetadata(key, 1, "platform", "secret note")
+    membership = GroupMembership(key, "studio/sam", 2, False, False, "laptop/alex", CLOCK).request()
+    direct = Request("deliver_direct", _direct())
+
+    now = [100.0]
+    screening_down = True
+    probed: list[str] = []
+
+    def fake_exchange(
+        _peer: Peer,
+        _sender: str,
+        operation: str,
+        payload: Mapping[str, object],
+        **_kwargs: object,
+    ) -> dict[str, object]:
+        probed.append(operation)
+        if screening_down and operation in (GROUP_METADATA, "deliver_direct"):
+            raise ExchangeError(
+                "temporary", "screening is unavailable", code="screening_unavailable"
+            )
+        if operation == "deliver_direct":
+            return accepted(Request(operation, dict(payload)))
+        return group_accepted(Request(operation, dict(payload)))
+
+    monkeypatch.setattr("callboard.cli.federation.time.monotonic", lambda: now[0])
+    monkeypatch.setattr("callboard.cli.federation._check_credentials", lambda _peer: None)
+    monkeypatch.setattr("callboard.cli.federation.exchange", fake_exchange)
+    paths = cli.WorkerPaths(config, store, tmp_path / "bellhop")
+    schedule = cli.PeerSchedule(peer, due=100.0, roster_due=200.0)
+    reports: list[str] = []
+
+    with closing(open_store(store)) as conn:
+        with write(conn):
+            pin_machine(conn, "laptop")
+            enqueue_metadata(conn, "laptop", "studio", meta)
+            enqueue(conn, "laptop", "studio", membership)
+
+        schedule = cli._worker_peer(conn, "laptop", schedule, paths, lambda: CLOCK, reports.append)
+        assert probed == [GROUP_METADATA, GROUP_MEMBERSHIP]
+        assert schedule.backoff == 0.0
+        assert schedule.due == 100.0 + cli.POLL_SECONDS
+        assert any("screening is unavailable" in line for line in reports)
+        assert not any("secret note" in line for line in reports)
+
+        probed.clear()
+        now[0] = 102.0
+        with write(conn):
+            enqueue(conn, "laptop", "studio", direct)
+        schedule = cli._worker_peer(conn, "laptop", schedule, paths, lambda: CLOCK, reports.append)
+        assert probed == ["deliver_direct"]
+        assert schedule.backoff == cli.POLL_SECONDS * 2
+        assert schedule.due == 102.0 + cli.POLL_SECONDS * 2
+
+        probed.clear()
+        screening_down = False
+        now[0] = 100.0 + cli.MAX_BACKOFF_SECONDS
+        schedule = cli._worker_peer(conn, "laptop", schedule, paths, lambda: CLOCK, reports.append)
+        assert sorted(probed) == ["deliver_direct", GROUP_METADATA]
+        assert schedule.backoff == 0.0
+        assert rows("SELECT operation FROM federation_outbox") == []
+
+        conflict_reports: list[str] = []
+
+        def conflict(
+            _peer: Peer,
+            _sender: str,
+            operation: str,
+            _payload: Mapping[str, object],
+            **_kwargs: object,
+        ) -> dict[str, object]:
+            assert operation == GROUP_METADATA
+            raise ExchangeError("rejected", "group conflict", code="group_conflict")
+
+        monkeypatch.setattr("callboard.cli.federation.exchange", conflict)
+        with write(conn):
+            enqueue_metadata(conn, "laptop", "studio", GroupMetadata(key, 2, "ops", "secret body"))
+        now[0] += cli.POLL_SECONDS
+        schedule = cli._worker_peer(
+            conn, "laptop", schedule, paths, lambda: CLOCK, conflict_reports.append
+        )
+        assert (
+            "studio outbox: metadata group:laptop/ops (name ops): group_conflict"
+            in conflict_reports
+        )
+        assert not any("secret body" in line for line in conflict_reports)
+
+
+def test_drain_peer_and_cli_report_edit_rejections_without_description_text(
+    cb: Callboard, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config = _config("studio", "laptop")
+    federation = load_config(config).federation
+    assert federation is not None
+    peer = federation.peers[0]
+    store = store_path(os.environ).resolve()
+    seed(("sam", "alpha"))
+    key = GroupKey("laptop", "ops", "11111111111111111111111111111111", 1)
+    fallback_key = GroupKey("laptop", "old", "22222222222222222222222222222222", 1)
+    private_text = "sensitive-description-must-not-leak"
+
+    rename_origin = Origin("studio", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+    describe_origin = Origin("studio", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+    fallback_origin = Origin("studio", "cccccccccccccccccccccccccccccccc")
+    change_origin = Origin("studio", "dddddddddddddddddddddddddddddddd")
+
+    with closing(open_store(store)) as conn, write(conn):
+        pin_machine(conn, "studio")
+        define_group(conn, NewGroup("laptop/current", None, False), "sam", CLOCK, reuse=False)
+        add_instance(conn, GroupInstance(key, "group:laptop/current", False, False))
+
+    def reject(
+        _peer: Peer, _machine: str, operation: str, payload: Mapping[str, object], **_kwargs: object
+    ) -> dict[str, object]:
+        if operation == DIRECTORY:
+            return {"roster": []}
+        if operation == GROUP_CHANGE:
+            raise ExchangeError("rejected", "unknown target", code="unknown_handle")
+        assert operation == GROUP_EDIT
+        code = "group_exists" if payload["action"] == "rename" else "screening_rejected"
+        raise ExchangeError("rejected", "group edit refused", code=code)
+
+    with closing(open_store(store)) as conn, write(conn):
+        enqueue(
+            conn,
+            "studio",
+            "laptop",
+            GroupEdit.rename(key, rename_origin, "studio/sam", "taken", 1).request(),
+        )
+        enqueue(
+            conn,
+            "studio",
+            "laptop",
+            GroupEdit.describe(key, describe_origin, "studio/sam", private_text, 1).request(),
+        )
+        enqueue(
+            conn,
+            "studio",
+            "laptop",
+            GroupEdit.rename(fallback_key, fallback_origin, "studio/sam", "other", 1).request(),
+        )
+        enqueue(
+            conn,
+            "studio",
+            "laptop",
+            GroupChange(
+                key, change_origin, "studio/sam", "agent", "add", "shed/missing", 1
+            ).request(),
+        )
+
+    monkeypatch.setattr("callboard.cli.federation.exchange", reject)
+    synced_json = cb("federation", "sync", "laptop", "--json")
+    assert synced_json.code == 1
+    outbox = synced_json.json()["peers"][0]["outbox"]
+    assert outbox["edit_rejections"] == [
+        {
+            "id": rename_origin.id,
+            "action": "rename",
+            "group": "group:laptop/current",
+            "error": "group_exists",
+            "name": "laptop/taken",
+        },
+        {
+            "id": describe_origin.id,
+            "action": "describe",
+            "group": "group:laptop/current",
+            "error": "screening_rejected",
+            "name": None,
+        },
+        {
+            "id": fallback_origin.id,
+            "action": "rename",
+            "group": "group:laptop/old",
+            "error": "group_exists",
+            "name": "laptop/other",
+        },
+    ]
+    assert outbox["membership_rejections"] == [
+        {
+            "id": change_origin.id,
+            "action": "add",
+            "group": "group:laptop/current",
+            "target": "shed/missing",
+            "error": "unknown_handle",
+        }
+    ]
+    assert private_text not in synced_json.out
+    assert private_text not in synced_json.err
+
+    with closing(open_store(store)) as conn, write(conn):
+        enqueue(
+            conn,
+            "studio",
+            "laptop",
+            GroupEdit.describe(key, describe_origin, "studio/sam", private_text, 1).request(),
+        )
+        enqueue(
+            conn,
+            "studio",
+            "laptop",
+            GroupEdit.rename(fallback_key, fallback_origin, "studio/sam", "other", 1).request(),
+        )
+    synced = cb("federation", "sync", "laptop")
+    assert synced.code == 1
+    assert (
+        f"laptop outbox: describe group:laptop/current ({describe_origin.id}): screening_rejected"
+        in synced.err
+    )
+    assert (
+        f"laptop outbox: rename group:laptop/old to group:laptop/other ({fallback_origin.id}):"
+        " group_exists" in synced.err
+    )
+    assert private_text not in synced.err
+    assert private_text not in synced.out
+
+    with closing(open_store(store)) as conn:
+        with write(conn):
+            enqueue(
+                conn,
+                "studio",
+                "laptop",
+                GroupEdit.rename(key, rename_origin, "studio/sam", "taken", 1).request(),
+            )
+        drained = drain_peer(conn, "studio", peer, reject)
+    assert drained.edit_rejections == (
+        EditRejection(
+            rename_origin.id,
+            "rename",
+            "group:laptop/current",
+            "group_exists",
+            "laptop/taken",
+        ),
+    )

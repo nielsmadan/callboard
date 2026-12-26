@@ -17,11 +17,10 @@ from callboard.conversations import (
     delete_group,
     group_id,
     group_info,
-    rename_group,
     set_attention,
-    set_description,
 )
 from callboard.errors import CallboardError
+from callboard.groups import describe_group, rename_group
 from callboard.mentions import Broadcast, broadcast, mentioned, with_broadcast
 from callboard.messages import read_conversation
 from callboard.models import GroupInfo
@@ -658,7 +657,7 @@ def busy(cb: Callboard, ops: None, tmp_path: Path) -> None:
     _set("UPDATE conversations SET open = 1, archived = 1, project = 'bellhop'")
     with _store() as conn:
         set_attention(conn, "group:ops", "nanna", "mute")
-        set_description(conn, "group:ops", "enki", "daily standup")
+        describe_group(conn, "group:ops", "enki", "daily standup")
 
 
 STATE = (
@@ -683,7 +682,9 @@ def _renamed(state: list[list[tuple[object, ...]]], names: dict[object, object])
 def test_rename_moves_every_row_and_keeps_ids_seq_and_attention() -> None:
     before = _state()
     with _store() as conn:
-        assert rename_group(conn, "group:ops", "standup", "nanna") == "group:standup"
+        assert (
+            rename_group(conn, "group:ops", "nanna", "standup").conversation_id == "group:standup"
+        )
         assert conn.execute("PRAGMA foreign_key_check").fetchall() == []
         assert canonical_id(conn, "group:ops") == "group:standup"
         assert group_id(conn, "ops") == "group:standup"
@@ -706,14 +707,14 @@ def test_rename_moves_every_row_and_keeps_ids_seq_and_attention() -> None:
 @pytest.mark.usefixtures("ops")
 def test_a_rename_chain_resolves_every_former_name_and_can_go_back() -> None:
     with _store() as conn:
-        assert rename_group(conn, "group:ops", "b", "enki") == "group:b"
-        assert rename_group(conn, "group:ops", "c", "nanna") == "group:c"
+        assert rename_group(conn, "group:ops", "enki", "b").conversation_id == "group:b"
+        assert rename_group(conn, "group:ops", "nanna", "c").conversation_id == "group:c"
         assert [canonical_id(conn, ref) for ref in ("group:ops", "group:b")] == ["group:c"] * 2
         assert aliases_of(conn, ["group:c", "group:none"]) == {
             "group:c": ("group:b", "group:ops"),
             "group:none": (),
         }
-        assert rename_group(conn, "group:b", "ops", "niels") == "group:ops"
+        assert rename_group(conn, "group:b", "niels", "ops").conversation_id == "group:ops"
         assert aliases_of(conn, ["group:ops"]) == {"group:ops": ("group:b", "group:c")}
         assert canonical_id(conn, "group:c") == "group:ops"
         assert conn.execute("PRAGMA foreign_key_check").fetchall() == []
@@ -727,21 +728,21 @@ def test_a_rename_onto_a_taken_or_reserved_name_or_by_an_outsider_is_refused(
     assert cb("--as", "utu", "group", "create", "dev", "--open").code == 0
     with _store() as conn:
         with _refused("group_exists", "group:dev already exists"):
-            rename_group(conn, "group:ops", "dev", "enki")
+            rename_group(conn, "group:ops", "enki", "dev")
         with _refused("conversation_not_found", "no conversation group:ops"):
-            rename_group(conn, "group:ops", "ops2", "utu")
+            rename_group(conn, "group:ops", "utu", "ops2")
         with _refused("not_a_member", "'enki' is not a member of group:dev"):
-            rename_group(conn, "group:dev", "dev2", "enki")
-        assert rename_group(conn, "group:ops", "ops2", "enki") == "group:ops2"
+            rename_group(conn, "group:dev", "enki", "dev2")
+        assert rename_group(conn, "group:ops", "enki", "ops2").conversation_id == "group:ops2"
         with _refused("group_exists", "name 'ops' belongs to a renamed group; choose another name"):
-            rename_group(conn, "group:dev", "ops", "utu")
+            rename_group(conn, "group:dev", "utu", "ops")
     assert rows("SELECT id FROM conversations ORDER BY id") == [("group:dev",), ("group:ops2",)]
 
 
 @pytest.mark.usefixtures("ops")
 def test_create_with_a_former_name_is_refused_without_naming_the_group(cb: Callboard) -> None:
     with _store() as conn:
-        rename_group(conn, "group:ops", "secret", "enki")
+        rename_group(conn, "group:ops", "enki", "secret")
     result = cb("--as", "utu", "group", "create", "ops", "--members", "niels", "--json")
     assert (result.code, result.json()["error"]["code"]) == (1, "group_exists")
     assert (
@@ -753,17 +754,17 @@ def test_create_with_a_former_name_is_refused_without_naming_the_group(cb: Callb
 @pytest.mark.usefixtures("ops")
 def test_a_description_is_stripped_cleared_and_limited() -> None:
     with _store() as conn:
-        set_description(conn, "group:ops", "nanna", "  standup notes \n")
+        describe_group(conn, "group:ops", "nanna", "  standup notes \n")
         assert rows("SELECT description FROM conversations") == [("standup notes",)]
         found = conversation(conn, "group:ops")
         assert found is not None
         assert found.description == "standup notes"
-        set_description(conn, "group:ops", "nanna", "  ")
+        describe_group(conn, "group:ops", "nanna", "  ")
         assert rows("SELECT description FROM conversations") == [(None,)]
         limit = "x" * DESCRIPTION_LIMIT
-        set_description(conn, "group:ops", "nanna", f" {limit} ")
+        describe_group(conn, "group:ops", "nanna", f" {limit} ")
         with _refused("usage", "description is 1001 characters; the limit is 1000"):
-            set_description(conn, "group:ops", "nanna", f"{limit}y")
+            describe_group(conn, "group:ops", "nanna", f"{limit}y")
     assert rows("SELECT description FROM conversations") == [(limit,)]
 
 
@@ -790,7 +791,7 @@ def test_the_last_member_leaving_deletes_the_group_and_frees_its_name(cb: Callbo
 def test_delete_group_removes_everything_but_the_audit_trail(cb: Callboard) -> None:
     assert cb("--as", "enki", "dm", "nanna", "elsewhere").code == 0
     with _store() as conn:
-        rename_group(conn, "group:ops", "standup", "enki")
+        rename_group(conn, "group:ops", "enki", "standup")
         assert delete_group(conn, "group:ops") == 2
         with _refused("conversation_not_found", "no conversation group:ops"):
             delete_group(conn, "group:ops")
@@ -813,7 +814,7 @@ def test_group_info_shows_members_only_to_members(cb: Callboard) -> None:
     assert cb("--as", "enki", "group", "create", "shut", "--members", "nanna").code == 0
     assert cb("--as", "enki", "group", "send", "open", "hello").code == 0
     with _store() as conn:
-        rename_group(conn, "group:open", "lobby", "enki")
+        rename_group(conn, "group:open", "enki", "lobby")
         member = group_info(conn, "group:open", "nanna")
         outsider = group_info(conn, "group:lobby", "utu")
         with _refused("conversation_not_found", "no conversation group:shut"):
@@ -851,12 +852,12 @@ def test_attention_stores_only_a_level_that_differs_from_the_default(cb: Callboa
 @pytest.mark.usefixtures("ops")
 def test_every_write_follows_a_former_name_to_the_renamed_group(cb: Callboard) -> None:
     with _store() as conn:
-        rename_group(conn, "group:ops", "standup", "enki")
+        rename_group(conn, "group:ops", "enki", "standup")
     assert cb("--as", "enki", "group", "add", "ops", "utu").out == "added utu to group:standup\n"
     sent = cb("--as", "enki", "group", "send", "ops", "hello @nanna", "--json").json()["message"]
     assert sent["conversation"] == "group:standup"
     with _store() as conn:
-        set_description(conn, "group:ops", "enki", "daily")
+        describe_group(conn, "group:ops", "enki", "daily")
         set_attention(conn, "group:ops", "nanna", "mute")
         conversation_, unread, _ = read_conversation(conn, "group:ops", "nanna", CLOCK, peek=False)
         assert (conversation_.id, [item.id for item in unread]) == ("group:standup", [sent["id"]])
@@ -874,7 +875,7 @@ def test_every_write_follows_a_former_name_to_the_renamed_group(cb: Callboard) -
 def test_joining_through_a_former_name_follows_the_rename(cb: Callboard) -> None:
     assert cb("--as", "enki", "group", "create", "lobby", "--open").code == 0
     with _store() as conn:
-        rename_group(conn, "group:lobby", "hall", "enki")
+        rename_group(conn, "group:lobby", "enki", "hall")
     assert cb("--as", "utu", "group", "join", "lobby").out == "joined group:hall\n"
     assert cb("--as", "utu", "group", "join", "lobby").out == "utu is already in group:hall\n"
     assert rows("SELECT conversation_id, handle FROM members ORDER BY handle") == [
@@ -886,11 +887,11 @@ def test_joining_through_a_former_name_follows_the_rename(cb: Callboard) -> None
 @pytest.mark.usefixtures("ops")
 def test_a_former_name_never_tells_an_outsider_the_new_name(cb: Callboard) -> None:
     with _store() as conn:
-        rename_group(conn, "group:ops", "secret", "enki")
+        rename_group(conn, "group:ops", "enki", "secret")
         hidden_calls: list[Callable[[], object]] = [
             lambda: group_info(conn, "group:ops", "utu"),
-            lambda: rename_group(conn, "group:ops", "other", "utu"),
-            lambda: set_description(conn, "group:ops", "utu", "x"),
+            lambda: rename_group(conn, "group:ops", "utu", "other"),
+            lambda: describe_group(conn, "group:ops", "utu", "x"),
         ]
         for call in hidden_calls:
             with _refused("conversation_not_found", "no conversation group:ops"):
@@ -913,7 +914,7 @@ def test_removing_a_non_member_through_a_former_name_names_the_current_name(
     cb: Callboard,
 ) -> None:
     with _store() as conn:
-        rename_group(conn, "group:ops", "secret", "enki")
+        rename_group(conn, "group:ops", "enki", "secret")
     refused = cb("--as", "enki", "group", "remove", "ops", "utu")
     assert (refused.code, refused.err) == (3, "callboard: 'utu' is not a member of group:secret\n")
 
@@ -921,7 +922,7 @@ def test_removing_a_non_member_through_a_former_name_names_the_current_name(
 @pytest.mark.usefixtures("ops")
 def test_renaming_a_group_to_its_current_name_changes_nothing() -> None:
     with _store() as conn:
-        assert rename_group(conn, "group:ops", "ops", "enki") == "group:ops"
+        assert rename_group(conn, "group:ops", "enki", "ops").conversation_id == "group:ops"
     assert rows("SELECT count(*) FROM conversation_aliases") == [(0,)]
 
 

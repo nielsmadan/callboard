@@ -3,27 +3,40 @@ import sqlite3
 import uuid
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
+from typing import Literal, assert_never
 
 from callboard.config import Federation, Peer
 from callboard.conversations import (
     add_member,
+    aliases_of,
     attention_of,
+    canonical_id,
+    clean_description,
     conversation,
     create_group,
     define_group,
     join_group,
     members,
     remove_member,
+    repoint_group,
+    require_free_name,
+    require_group_member,
     require_member,
     require_participant,
     require_participants,
+    require_rename_target,
+    reserved_for,
+    update_description,
+    visible_group_name,
 )
 from callboard.errors import CallboardError
 from callboard.federation_store import (
     DeliveryKey,
     cancel_group_deliveries,
+    cancel_group_metadata,
     check_screening_refusal,
     enqueue,
+    enqueue_metadata,
     enqueue_progress,
     enqueue_relay,
     find_origin,
@@ -46,10 +59,11 @@ from callboard.group_store import (
     admitted,
     apply_membership,
     audience_revision,
+    bump_metadata_revision,
     current_group,
     drop_local_posts,
+    group_by_id,
     import_legacy_posts,
-    instance_of,
     next_position,
     placement,
     position_used,
@@ -59,17 +73,21 @@ from callboard.group_store import (
     remember_post,
     remember_revocation,
     retire,
+    set_metadata_revision,
     share,
 )
 from callboard.group_wire import (
     MAX_POSITION,
     UNCONFIRMED_ERRORS,
     Change,
+    EditAction,
     GroupChange,
+    GroupEdit,
     GroupEvent,
     GroupExchange,
     GroupKey,
     GroupMembership,
+    GroupMetadata,
     GroupPost,
     GroupRead,
     GroupReport,
@@ -100,10 +118,11 @@ from callboard.models import (
     RosterEntry,
 )
 from callboard.receipts import attended, hold_away, insert_receipts, ring_level
-from callboard.refs import NAME_LIMIT, split_qualified_name
+from callboard.refs import NAME_LIMIT, split_qualified_name, validate_handle, validate_target
 from callboard.store import (
     add_peer_participant,
     away_of,
+    check_machine,
     durable_write,
     participant,
     pin_machine,
@@ -127,12 +146,17 @@ def _check_group_size(size: int, limit: int) -> None:
         raise CallboardError(f"a shared group can have at most {limit} members", code="group_limit")
 
 
-def _configuration(conn: sqlite3.Connection, federation: Federation | None) -> Federation:
+def _configuration(
+    conn: sqlite3.Connection, federation: Federation | None, *, write: bool = True
+) -> Federation:
     if federation is None:
         raise CallboardError(
             "configure federation before using a federated group", code="invalid_config"
         )
-    pin_machine(conn, federation.machine)
+    if write:
+        pin_machine(conn, federation.machine)
+    else:
+        check_machine(conn, federation.machine)
     return federation
 
 
@@ -148,6 +172,88 @@ def _require_group_target(federation: Federation, handle: str) -> None:
     target = split_qualified_name(handle)
     if target is not None:
         group_peer(federation, target[0])
+
+
+def _ensure_metadata_revision(
+    conn: sqlite3.Connection, group: GroupInstance, stored: Conversation
+) -> int:
+    current = group_by_id(conn, group.key.id)
+    revision = group.metadata_revision if current is None else current.metadata_revision
+    if revision > 0:
+        return revision
+    if stored.description is not None or group.conversation_id != group.key.reference(
+        group.key.home
+    ):
+        return bump_metadata_revision(conn, group)
+    return 0
+
+
+def _metadata_peers(conn: sqlite3.Connection, group: GroupInstance) -> list[str]:
+    if not group.shared:
+        return []
+    handles = active_members(conn, group, limit=MAX_SETTLEMENT_AUDIENCE)
+    return sorted({remote[0] for handle in handles if (remote := split_qualified_name(handle))})
+
+
+def _enqueue_metadata_for_peers(
+    conn: sqlite3.Connection,
+    metadata: GroupMetadata,
+    peers: Sequence[str],
+    *,
+    relay: bool = False,
+) -> None:
+    lane: Literal["normal", "relay"] = "relay" if relay else "normal"
+    for peer in peers:
+        enqueue_metadata(conn, metadata.group.home, peer, metadata, lane=lane)
+
+
+def _fan_out_metadata(
+    conn: sqlite3.Connection,
+    group: GroupInstance,
+    revision: int,
+    name: str,
+    description: str | None,
+    *,
+    relay: bool = False,
+) -> None:
+    peers = _metadata_peers(conn, group)
+    if not peers:
+        return
+    metadata = GroupMetadata(group.key, revision, name, description)
+    _enqueue_metadata_for_peers(conn, metadata, peers, relay=relay)
+
+
+def _enqueue_peer_metadata(
+    conn: sqlite3.Connection,
+    group: GroupInstance,
+    peers: Sequence[str],
+    *,
+    relay: bool = False,
+) -> None:
+    if not peers:
+        return
+    stored = conversation(conn, group.conversation_id)
+    if stored is None:
+        raise CallboardError("group metadata is unavailable", code="store_unavailable")
+    metadata_revision = _ensure_metadata_revision(conn, group, stored)
+    if metadata_revision == 0:
+        return
+    name = stored.name or group.conversation_id.removeprefix("group:")
+    metadata = GroupMetadata(group.key, metadata_revision, name, stored.description)
+    _enqueue_metadata_for_peers(conn, metadata, peers, relay=relay)
+
+
+def _enqueue_member_metadata(
+    conn: sqlite3.Connection,
+    group: GroupInstance,
+    handle: str,
+    *,
+    relay: bool = False,
+) -> None:
+    remote = split_qualified_name(handle)
+    if remote is None:
+        return
+    _enqueue_peer_metadata(conn, group, (remote[0],), relay=relay)
 
 
 def _remember_member(
@@ -191,7 +297,67 @@ def _start_instance(conn: sqlite3.Connection, group: GroupInstance, now: str) ->
     for handle in members(conn, group.conversation_id):
         _remember_member(conn, group, handle, now, active=True)
     if group.shared:
+        _enqueue_peer_metadata(conn, group, _metadata_peers(conn, group))
         import_legacy_posts(conn, group)
+
+
+@dataclass(frozen=True)
+class ScreeningTarget:
+    conversation_id: str
+    recipients: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class _PreparedGroup:
+    alias: str
+    targets: list[str]
+    everyone: list[str]
+    previous: GroupInstance | None
+    reuse: bool
+    shared: bool
+    home: str | None
+
+
+def _prepare_new_group(
+    conn: sqlite3.Connection,
+    wanted: NewGroup,
+    caller: str,
+    handles: Sequence[str],
+    federation: Federation | None,
+    *,
+    write: bool,
+) -> _PreparedGroup:
+    alias = f"group:{wanted.name}"
+    targets = [
+        local_name(handle, federation.machine) if federation is not None else handle
+        for handle in handles
+    ]
+    everyone = sorted({caller, *targets})
+    previous = current_group(conn, alias)
+    reuse = previous is not None and previous.retired
+    shared = wanted.remote_open or any("/" in handle for handle in targets)
+    home = None if previous is None else previous.key.home
+    if shared:
+        _check_group_size(len(everyone), MAX_GROUP_AUDIENCE)
+        config = _configuration(conn, federation, write=write)
+        home = config.machine
+        for handle in targets:
+            _require_group_target(config, handle)
+    return _PreparedGroup(alias, targets, everyone, previous, reuse, shared, home)
+
+
+def start_screening_target(
+    conn: sqlite3.Connection,
+    wanted: NewGroup,
+    caller: str,
+    handles: Sequence[str],
+    federation: Federation | None,
+) -> ScreeningTarget:
+    prepared = _prepare_new_group(conn, wanted, caller, handles, federation, write=False)
+    require_participants(conn, prepared.everyone)
+    if not prepared.reuse:
+        require_free_name(conn, wanted.name)
+    return ScreeningTarget(prepared.alias, tuple(prepared.everyone))
 
 
 def start_group(
@@ -202,30 +368,20 @@ def start_group(
     now: str,
     federation: Federation | None,
 ) -> tuple[Conversation, list[str]]:
-    alias = f"group:{wanted.name}"
     instance_id = uuid.uuid4().hex
-    targets = [
-        local_name(handle, federation.machine) if federation is not None else handle
-        for handle in handles
-    ]
     with durable_write(conn):
-        previous = current_group(conn, alias)
-        reuse = previous is not None and previous.retired
-        shared = wanted.remote_open or any("/" in handle for handle in targets)
-        home = None if previous is None else previous.key.home
-        if shared:
-            _check_group_size(len({caller.handle, *targets}), MAX_GROUP_AUDIENCE)
-            config = _configuration(conn, federation)
-            home = config.machine
-            for handle in targets:
-                _require_group_target(config, handle)
-        created = create_group(conn, wanted, caller.handle, targets, now, reuse=reuse)
-        if home is not None:
-            version = 1 if previous is None else previous.key.version + 1
-            key = GroupKey(home, wanted.name, instance_id, version)
-            group = GroupInstance(key, alias, wanted.remote_open, retired=False, shared=shared)
+        prepared = _prepare_new_group(conn, wanted, caller.handle, handles, federation, write=True)
+        created = create_group(
+            conn, wanted, caller.handle, prepared.targets, now, reuse=prepared.reuse
+        )
+        if prepared.home is not None:
+            version = 1 if prepared.previous is None else prepared.previous.key.version + 1
+            key = GroupKey(prepared.home, wanted.name, instance_id, version)
+            group = GroupInstance(
+                key, prepared.alias, wanted.remote_open, retired=False, shared=prepared.shared
+            )
             _start_instance(conn, group, now)
-    return created, sorted({caller.handle, *targets})
+    return created, prepared.everyone
 
 
 @dataclass(frozen=True)
@@ -254,6 +410,26 @@ class MembershipResult:
     retired: bool = False
 
 
+@dataclass(frozen=True)
+class RenameResult:
+    conversation_id: str
+    previous: str
+    aliases: tuple[str, ...] = ()
+    queued_id: str | None = None
+    new_name: str | None = None
+
+    def __post_init__(self) -> None:
+        if (self.queued_id is None) != (self.new_name is None):
+            raise ValueError("queued_id and new_name must either both be set or both be None")
+
+
+@dataclass(frozen=True)
+class DescribeResult:
+    conversation_id: str
+    description: str | None
+    queued_id: str | None = None
+
+
 def _membership_required(conn: sqlite3.Connection, group: GroupInstance, actor: str) -> Admission:
     status = admission(conn, group, actor)
     if status is None or not status.active:
@@ -272,10 +448,14 @@ def _edit_at_home(
     relay: bool = False,
 ) -> MembershipResult:
     target = request.target
+    name = group.conversation_id.removeprefix("group:")
     if request.action == "remove":
         _membership_required(conn, group, target)
         cancel_group_deliveries(conn, group.key, target)
         _remember_member(conn, group, target, request.now, active=False)
+        remote = split_qualified_name(target)
+        if remote is not None and remote[0] not in _metadata_peers(conn, group):
+            cancel_group_metadata(conn, group.key, remote[0])
         empty = not active_members(conn, group, limit=1)
         if empty:
             retire(conn, group)
@@ -283,7 +463,7 @@ def _edit_at_home(
                 drop_local_posts(conn, group)
         return MembershipResult(True, retired=empty)
     if request.action == "join":
-        if not join_group(conn, request.name, request.caller.handle, request.now):
+        if not join_group(conn, name, request.caller.handle, request.now):
             return MembershipResult(False)
     else:
         status = admission(conn, group, target)
@@ -291,9 +471,10 @@ def _edit_at_home(
             return MembershipResult(False)
         if "/" in target:
             _require_group_target(_configuration(conn, federation), target)
-        if not add_member(conn, request.name, request.caller.handle, target, request.now):
+        if not add_member(conn, name, request.caller.handle, target, request.now):
             return MembershipResult(False)
     _remember_member(conn, group, target, request.now, active=True, relay=relay)
+    _enqueue_member_metadata(conn, group, target, relay=relay)
     return MembershipResult(True)
 
 
@@ -305,18 +486,23 @@ def _queue_change(
     wire_id: str,
 ) -> MembershipResult:
     group_peer(federation, home)
-    group = current_group(conn, f"group:{request.name}")
+    shown = f"group:{request.name}"
+    alias = canonical_id(conn, shown)
+    group = current_group(conn, alias)
     revision = None
     if request.action == "join":
-        if group is not None and not group.retired:
-            status = admission(conn, group, request.caller.handle)
+        joined = group_by_id(conn, request.join_key.id) if request.join_key is not None else group
+        if joined is not None and not joined.retired:
+            status = admission(conn, joined, request.caller.handle)
             if status is not None and status.active:
                 return MembershipResult(False)
         key = request.join_key
         if key is None:
             raise CallboardError("could not resolve the open group", code="federation_failed")
     else:
-        require_member(conn, f"group:{request.name}", request.caller.handle)
+        alias = f"group:{visible_group_name(conn, request.name, request.caller.handle)}"
+        group = current_group(conn, alias)
+        require_member(conn, alias, request.caller.handle, shown)
         if group is None:
             raise CallboardError("group metadata is unavailable", code="store_unavailable")
         revision = _membership_required(conn, group, request.caller.handle).revision
@@ -346,18 +532,21 @@ def change_group(
             return _queue_change(
                 conn, request, _configuration(conn, federation), remote[0], wire_id
             )
-        alias = f"group:{request.name}"
+        shown = f"group:{request.name}"
+        current_name = visible_group_name(conn, request.name, request.caller.handle)
+        alias = f"group:{current_name}"
+        request = replace(request, name=current_name)
         group = current_group(conn, alias)
         if group is not None and group.retired:
-            raise CallboardError(f"no conversation {alias}", code="conversation_not_found")
+            raise CallboardError(f"no conversation {shown}", code="conversation_not_found")
         if request.action == "add" and "/" in target and (group is None or not group.shared):
-            require_member(conn, alias, request.caller.handle)
+            require_member(conn, alias, request.caller.handle, shown)
             config = _configuration(conn, federation)
             _require_group_target(config, target)
             require_participants(conn, [target])
             _check_group_size(len({*members(conn, alias), target}), MAX_GROUP_AUDIENCE)
             if group is None:
-                key = GroupKey(config.machine, request.name, wire_id, 1)
+                key = GroupKey(config.machine, current_name, wire_id, 1)
                 group = GroupInstance(key, alias, remote_open=False, retired=False)
                 _start_instance(conn, group, request.now)
             else:
@@ -377,6 +566,197 @@ def _edit_local(conn: sqlite3.Connection, request: MembershipRequest) -> Members
     if request.action == "add":
         return MembershipResult(add_member(conn, name, caller, request.target, request.now))
     return MembershipResult(True, retired=remove_member(conn, name, caller, request.target))
+
+
+def rename_target_name(shown: str, raw_new_name: str) -> str:
+    shown_name = shown.removeprefix("group:")
+    source_remote = split_qualified_name(shown_name)
+    if source_remote is None:
+        return validate_handle(raw_new_name, "group")
+    target_name = validate_target(raw_new_name, "group")
+    target_remote = split_qualified_name(target_name)
+    if target_remote is None:
+        return target_name
+    if target_remote[0] != source_remote[0]:
+        raise CallboardError(
+            f"cannot rename group:{shown_name} to another machine '{target_remote[0]}'",
+            code="usage",
+        )
+    return target_remote[1]
+
+
+@dataclass(frozen=True)
+class _RemoteTarget:
+    home: str
+    config: Federation
+    group: GroupInstance
+    admission: Admission
+
+
+@dataclass(frozen=True)
+class _MetadataTarget:
+    current: str
+    caller: str
+    stored: Conversation
+    group: GroupInstance | None
+    remote: _RemoteTarget | None = None
+
+
+def _resolve_metadata_target(
+    conn: sqlite3.Connection,
+    shown: str,
+    caller: str,
+    federation: Federation | None,
+    *,
+    write: bool,
+) -> _MetadataTarget:
+    current = canonical_id(conn, shown)
+    group = current_group(conn, current)
+    if group is not None and group.retired:
+        raise CallboardError(f"no conversation {shown}", code="conversation_not_found")
+    stored = require_group_member(conn, current, caller, shown)
+    remote = split_qualified_name(current.removeprefix("group:"))
+    if remote is not None:
+        config = _configuration(conn, federation, write=write)
+        group_peer(config, remote[0])
+        if group is None:
+            raise CallboardError("group metadata is unavailable", code="store_unavailable")
+        status = _membership_required(conn, group, caller)
+        return _MetadataTarget(
+            current, caller, stored, group, _RemoteTarget(remote[0], config, group, status)
+        )
+    if group is not None:
+        _membership_required(conn, group, caller)
+        if _metadata_peers(conn, group) or federation is not None:
+            _configuration(conn, federation, write=write)
+    return _MetadataTarget(current, caller, stored, group)
+
+
+def _enqueue_remote_edit(
+    conn: sqlite3.Connection,
+    remote: _RemoteTarget,
+    caller: str,
+    wire_id: str,
+    action: EditAction,
+    value: str | None,
+) -> None:
+    origin = Origin(remote.config.machine, wire_id)
+    actor = wire_name(caller, remote.config.machine)
+    if action == "rename":
+        if value is None:
+            raise CallboardError("group rename requires a new name", code="usage")
+        event = GroupEdit.rename(remote.group.key, origin, actor, value, remote.admission.revision)
+    elif action == "describe":
+        event = GroupEdit.describe(
+            remote.group.key, origin, actor, value, remote.admission.revision
+        )
+    else:
+        assert_never(action)
+    enqueue(conn, remote.config.machine, remote.home, event.request())
+
+
+def _apply_home_rename(
+    conn: sqlite3.Connection,
+    current: str,
+    stored: Conversation,
+    group: GroupInstance | None,
+    new_name: str,
+    *,
+    relay: bool = False,
+) -> str:
+    new_id = f"group:{new_name}"
+    if new_id == current:
+        if group is not None and group.metadata_revision == 0:
+            _enqueue_peer_metadata(conn, group, _metadata_peers(conn, group), relay=relay)
+        return current
+    require_rename_target(conn, current, new_name)
+    repoint_group(conn, current, new_name)
+    if group is not None:
+        revision = bump_metadata_revision(conn, group)
+        _fan_out_metadata(
+            conn,
+            replace(group, conversation_id=new_id),
+            revision,
+            new_name,
+            stored.description,
+            relay=relay,
+        )
+    return new_id
+
+
+def _apply_home_description(
+    conn: sqlite3.Connection,
+    current: str,
+    stored: Conversation,
+    group: GroupInstance | None,
+    description: str | None,
+    *,
+    relay: bool = False,
+) -> None:
+    if description == stored.description:
+        if group is not None and group.metadata_revision == 0:
+            _enqueue_peer_metadata(conn, group, _metadata_peers(conn, group), relay=relay)
+        return
+    update_description(conn, current, description)
+    if group is not None:
+        revision = bump_metadata_revision(conn, group)
+        name = stored.name or current.removeprefix("group:")
+        _fan_out_metadata(conn, group, revision, name, description, relay=relay)
+
+
+def describe_screening_target(
+    conn: sqlite3.Connection, shown: str, caller: str, federation: Federation | None
+) -> ScreeningTarget:
+    target = _resolve_metadata_target(conn, shown, caller, federation, write=False)
+    return ScreeningTarget(target.current, tuple(members(conn, target.current)))
+
+
+def rename_group(
+    conn: sqlite3.Connection,
+    shown: str,
+    caller: str,
+    new_name: str,
+    federation: Federation | None = None,
+) -> RenameResult:
+    target_name = rename_target_name(shown, new_name)
+    wire_id = uuid.uuid4().hex
+    with durable_write(conn):
+        target = _resolve_metadata_target(conn, shown, caller, federation, write=True)
+        if target.remote is not None:
+            _enqueue_remote_edit(conn, target.remote, target.caller, wire_id, "rename", target_name)
+            return RenameResult(
+                target.current,
+                previous=target.current,
+                queued_id=wire_id,
+                new_name=f"{target.remote.home}/{target_name}",
+            )
+        new_id = _apply_home_rename(conn, target.current, target.stored, target.group, target_name)
+        return RenameResult(
+            new_id, previous=target.current, aliases=aliases_of(conn, [new_id])[new_id]
+        )
+
+
+def describe_group(
+    conn: sqlite3.Connection,
+    shown: str,
+    caller: str,
+    description: str | None,
+    federation: Federation | None = None,
+) -> DescribeResult:
+    cleaned = clean_description(description)
+    if cleaned is not None:
+        try:
+            cleaned.encode("utf-8")
+        except UnicodeEncodeError as error:
+            raise CallboardError("description is not valid UTF-8 text", code="usage") from error
+    wire_id = uuid.uuid4().hex
+    with durable_write(conn):
+        target = _resolve_metadata_target(conn, shown, caller, federation, write=True)
+        if target.remote is not None:
+            _enqueue_remote_edit(conn, target.remote, target.caller, wire_id, "describe", cleaned)
+            return DescribeResult(target.current, cleaned, queued_id=wire_id)
+        _apply_home_description(conn, target.current, target.stored, target.group, cleaned)
+        return DescribeResult(target.current, cleaned)
 
 
 def _new_post(
@@ -427,13 +807,14 @@ def send_to_group(
     flag, running = context.flag, context.running_routes
     try:
         with durable_write(conn):
+            shown = draft.conversation_id
+            current_name = visible_group_name(conn, shown.removeprefix("group:"), draft.sender)
+            draft = replace(draft, conversation_id=f"group:{current_name}")
             group = current_group(conn, draft.conversation_id)
             if group is None:
                 return send_group(conn, draft, files, now=now, flag=flag, running=running)
             if group.retired:
-                raise CallboardError(
-                    f"no conversation {draft.conversation_id}", code="conversation_not_found"
-                )
+                raise CallboardError(f"no conversation {shown}", code="conversation_not_found")
             if not group.shared:
                 _outbound_parent(conn, group, draft)
                 result = send_group(conn, draft, files, now=now, flag=flag, running=running)
@@ -621,6 +1002,7 @@ class GroupReceiver:
     intake_space: bool = True
     flag: AuditOutcome | None = None
     intake_reserved: bool = False
+    description_refused: bool = False
 
     @property
     def machine(self) -> str:
@@ -632,17 +1014,16 @@ def _rejected(code: str) -> ExchangeError:
 
 
 def _known_group(conn: sqlite3.Connection, key: GroupKey) -> GroupInstance | None:
-    row = conn.execute("SELECT * FROM group_instances WHERE id = ?", (key.id,)).fetchone()
-    if row is None:
+    instance = group_by_id(conn, key.id)
+    if instance is None:
         return None
-    instance = instance_of(row)
     if instance.key != key:
         raise _rejected("group_conflict")
     return instance
 
 
 def _home_group(conn: sqlite3.Connection, key: GroupKey) -> GroupInstance:
-    current = current_group(conn, key.reference(key.home))
+    current = group_by_id(conn, key.id)
     if current is None or current.retired or current.key != key:
         raise _rejected("group_gone")
     return current
@@ -679,12 +1060,15 @@ def _remote_change(conn: sqlite3.Connection, event: GroupChange, receiver: Group
         status = admission(conn, group, event.actor)
         if status is None or not status.active:
             _remember_member(conn, group, target, receiver.now, active=True, relay=True)
+            _enqueue_member_metadata(conn, group, target, relay=True)
     else:
         _assert_active(conn, group, event.actor, event.admission)
         actor = participant(conn, event.actor)
         if actor is None:
             raise _rejected("unknown_handle")
-        request = MembershipRequest(group.key.name, actor, event.action, target, receiver.now)
+        request = MembershipRequest(
+            group.conversation_id.removeprefix("group:"), actor, event.action, target, receiver.now
+        )
         try:
             _edit_at_home(conn, group, request, receiver.federation, relay=True)
         except CallboardError as error:
@@ -694,28 +1078,152 @@ def _remote_change(conn: sqlite3.Connection, event: GroupChange, receiver: Group
     record_change(conn, event.origin, digest)
 
 
+def _edit_destination(
+    conn: sqlite3.Connection, event: GroupEdit
+) -> tuple[GroupInstance, Conversation]:
+    group = _home_group(conn, event.group)
+    _assert_active(conn, group, event.actor, event.admission)
+    stored = conversation(conn, group.conversation_id)
+    if stored is None:
+        raise _rejected("group_gone")
+    return group, stored
+
+
+def edit_screening_destination(
+    conn: sqlite3.Connection, event: GroupEdit
+) -> ScreeningTarget | None:
+    if event.action != "describe" or event.description is None:
+        return None
+    group, _ = _edit_destination(conn, event)
+    cleaned = clean_description(event.description)
+    if cleaned is None:
+        return None
+    handles = active_members(conn, group, limit=MAX_SETTLEMENT_AUDIENCE)
+    recipients = tuple(handle for handle in handles if handle != event.actor)
+    return ScreeningTarget(group.conversation_id, recipients)
+
+
+def _remote_edit(conn: sqlite3.Connection, event: GroupEdit, receiver: GroupReceiver) -> None:
+    request = event.request()
+    digest = fingerprint(request)
+    if event.action == "describe" and event.description is not None:
+        check_screening_refusal(conn, digest)
+    prior = prior_change(conn, event.origin)
+    if prior is not None:
+        if digest != prior:
+            raise _rejected("id_conflict")
+        return
+    group, stored = _edit_destination(conn, event)
+    if not receiver.intake_reserved:
+        reserve_intake(conn, request, receiver.peer, has_space=receiver.intake_space)
+    if event.action == "rename":
+        if event.name is None:
+            raise _rejected("invalid_request")
+        try:
+            _apply_home_rename(conn, group.conversation_id, stored, group, event.name, relay=True)
+        except CallboardError as error:
+            if error.code in RETRYABLE_LIMITS:
+                raise
+            raise _rejected(error.code) from error
+    elif event.action == "describe":
+        _apply_home_description(
+            conn,
+            group.conversation_id,
+            stored,
+            group,
+            clean_description(event.description),
+            relay=True,
+        )
+    else:
+        raise _rejected("unsupported_operation")
+    record_change(conn, event.origin, digest)
+
+
+@dataclass(frozen=True)
+class _MetadataDestination:
+    group: GroupInstance
+    current: str
+    new_name: str
+    new_id: str
+
+
+def _metadata_destination(
+    conn: sqlite3.Connection, event: GroupMetadata, machine: str
+) -> _MetadataDestination | None:
+    group = _event_group(conn, event.group, machine)
+    if group.retired or event.revision <= group.metadata_revision:
+        return None
+    current = group.conversation_id
+    new_name = f"{event.group.home}/{event.name}"
+    new_id = f"group:{new_name}"
+    if new_id != current and (
+        conversation(conn, new_id) is not None or reserved_for(conn, new_id) not in (None, current)
+    ):
+        raise _rejected("group_conflict")
+    return _MetadataDestination(group, current, new_name, new_id)
+
+
+def metadata_screening_destination(
+    conn: sqlite3.Connection, event: GroupMetadata, machine: str
+) -> ScreeningTarget | None:
+    if event.description is None:
+        return None
+    destination = _metadata_destination(conn, event, machine)
+    if destination is None:
+        return None
+    stored = conversation(conn, destination.current)
+    cleaned = clean_description(event.description)
+    if cleaned is None or (stored is not None and stored.description == cleaned):
+        return None
+    recipients = tuple(active_members(conn, destination.group, limit=MAX_SETTLEMENT_AUDIENCE))
+    return ScreeningTarget(destination.new_id, recipients)
+
+
+def _receive_metadata(
+    conn: sqlite3.Connection, event: GroupMetadata, receiver: GroupReceiver
+) -> None:
+    destination = _metadata_destination(conn, event, receiver.machine)
+    if destination is None:
+        return
+    if not receiver.intake_reserved:
+        reserve_intake(conn, event.request(), receiver.peer, has_space=receiver.intake_space)
+    if destination.new_id != destination.current:
+        repoint_group(conn, destination.current, destination.new_name)
+    if not receiver.description_refused:
+        update_description(conn, destination.new_id, clean_description(event.description))
+    set_metadata_revision(conn, destination.group, event.revision)
+
+
 def _replica(
     conn: sqlite3.Connection, event: GroupMembership, receiver: GroupReceiver
 ) -> GroupInstance | None:
     key = event.group
+    known = _known_group(conn, key)
+    if known is not None:
+        latest = current_group(conn, known.conversation_id)
+        if latest is not None and key.version < latest.key.version:
+            return None
+        if known.remote_open != event.remote_open:
+            raise _rejected("group_conflict")
+        stored = conversation(conn, known.conversation_id)
+        if (
+            stored is None
+            or stored.created_by != event.creator
+            or stored.created_at != event.created_at
+        ):
+            raise _rejected("group_conflict")
+        return known
     alias = key.reference(receiver.machine)
-    current = current_group(conn, alias)
+    resolved = canonical_id(conn, alias)
+    current = current_group(conn, resolved)
     if current is not None:
         if key.version < current.key.version:
             return None
         if key.version == current.key.version:
-            if current.key != key or current.remote_open != event.remote_open:
-                raise _rejected("group_conflict")
-            stored = conversation(conn, alias)
-            if (
-                stored is None
-                or stored.created_by != event.creator
-                or stored.created_at != event.created_at
-            ):
-                raise _rejected("group_conflict")
-            return current
+            raise _rejected("group_conflict")
         retire(conn, current)
-    _known_group(conn, key)
+        if resolved != alias:
+            repoint_group(conn, resolved, alias.removeprefix("group:"))
     creator = add_peer_participant(
         conn,
         receiver.peer,
@@ -847,7 +1355,7 @@ def _event_group(conn: sqlite3.Connection, key: GroupKey, machine: str) -> Group
     group = _known_group(conn, key)
     if group is not None:
         return group
-    current = current_group(conn, key.reference(machine))
+    current = current_group(conn, canonical_id(conn, key.reference(machine)))
     if current is not None and current.key.version >= key.version:
         raise _rejected("membership_ended")
     raise ExchangeError("temporary", "group admission has not arrived", code="missing_group_state")
@@ -1088,7 +1596,7 @@ def _receive_report(conn: sqlite3.Connection, event: GroupReport, machine: str) 
 
 
 def group_lookup(conn: sqlite3.Connection, name: str, machine: str) -> dict[str, object]:
-    group = current_group(conn, f"group:{name}")
+    group = current_group(conn, canonical_id(conn, f"group:{name}"))
     if group is None or group.key.home != machine or group.retired or not group.remote_open:
         raise _rejected("group_closed")
     return group.key.payload()
@@ -1100,6 +1608,10 @@ def receive_group(conn: sqlite3.Connection, event: GroupExchange, receiver: Grou
             pin_machine(conn, receiver.machine)
             if isinstance(event, GroupChange):
                 _remote_change(conn, event, receiver)
+            elif isinstance(event, GroupEdit):
+                _remote_edit(conn, event, receiver)
+            elif isinstance(event, GroupMetadata):
+                _receive_metadata(conn, event, receiver)
             elif isinstance(event, GroupMembership):
                 _receive_membership(conn, event, receiver)
             elif isinstance(event, GroupSubmission):
@@ -1108,8 +1620,10 @@ def receive_group(conn: sqlite3.Connection, event: GroupExchange, receiver: Grou
                 _receive_event(conn, event, receiver)
             elif isinstance(event, GroupRead):
                 _receive_read(conn, event, receiver.peer)
-            else:
+            elif isinstance(event, GroupReport):
                 _receive_report(conn, event, receiver.machine)
+            else:
+                raise _rejected("unsupported_operation")
     except CallboardError as error:
         if error.code in RETRYABLE_LIMITS:
             raise ExchangeError("temporary", str(error), code=error.code) from error

@@ -787,6 +787,19 @@ SCHEMA_V22: tuple[str, ...] = (
        )""",
 )
 
+SCHEMA_V23: tuple[str, ...] = (
+    (
+        "ALTER TABLE group_instances ADD COLUMN metadata_revision INTEGER NOT NULL DEFAULT 0"
+        " CHECK (metadata_revision >= 0)"
+    ),
+    """CREATE INDEX federation_pending_metadata ON federation_outbox (
+         peer, json_extract(payload, '$.group.id')
+       ) WHERE operation = 'group_metadata'""",
+    """CREATE INDEX federation_pending_edit ON federation_outbox (
+         peer, json_extract(payload, '$.group.id'), seq
+       ) WHERE operation = 'group_edit'""",
+)
+
 
 MIGRATIONS: tuple[tuple[str, ...], ...] = (
     SCHEMA_V1,
@@ -811,6 +824,7 @@ MIGRATIONS: tuple[tuple[str, ...], ...] = (
     SCHEMA_V20,
     SCHEMA_V21,
     SCHEMA_V22,
+    SCHEMA_V23,
 )
 
 

@@ -5,7 +5,7 @@ import re
 import sqlite3
 import subprocess
 import sys
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from dataclasses import dataclass, replace
@@ -19,15 +19,21 @@ from callboard.cli.admin import Seams, file_identity, json_formats, open_watched
 from callboard.cli.dispatch import run
 from callboard.cli.federation import _reply
 from callboard.config import Config, Peer, load_config
+from callboard.errors import CallboardError
 from callboard.federation_store import DeliveryKey, Work, next_work, report_group_delivery
-from callboard.federation_wire import READ_ACK
+from callboard.federation_wire import READ_ACK, Origin
 from callboard.group_wire import (
     GROUP_CHANGE,
+    GROUP_EDIT,
     GROUP_EVENT,
     GROUP_MEMBERSHIP,
+    GROUP_METADATA,
     GROUP_READ,
     GROUP_REPORT,
     GROUP_SUBMIT,
+    GroupEdit,
+    GroupKey,
+    GroupMetadata,
 )
 from callboard.models import RosterEntry, Runtime
 from callboard.observe import batch, status_changes
@@ -574,9 +580,14 @@ def test_removal_after_selection_prevents_dispatch_for_only_that_handle(
     cutoff = _send(home, "membership cutoff")
 
     def remove_after_selection(
-        conn: sqlite3.Connection, peer: str, attempted: Sequence[int], *, receipts: bool | None
+        conn: sqlite3.Connection,
+        peer: str,
+        attempted: Sequence[int],
+        *,
+        receipts: bool | None,
+        skip_operations: Collection[str] = (),
     ) -> Work | None:
-        work = next_work(conn, peer, attempted, receipts=receipts)
+        work = next_work(conn, peer, attempted, receipts=receipts, skip_operations=skip_operations)
         if (
             work is not None
             and work.request.operation == GROUP_EVENT
@@ -1867,49 +1878,43 @@ def _usage(machine: Machine, message: str, *argv: str) -> None:
     assert (refused.code, refused.json()["error"]) == (2, {"code": "usage", "message": message})
 
 
-def test_lifecycle_commands_work_only_on_groups_never_shared(
+def test_force_remove_works_only_on_groups_never_shared(
     nodes: tuple[Network, Machine, Machine, Machine],
 ) -> None:
     _, home, studio, _ = nodes
     _create(home, "studio/sam")
     home.ok("federation", "sync")
-    home.join("niels")
-    shared = "group:ops is shared with paired machines (home laptop); {} works only on groups never shared"
-    _usage(home, shared.format("group rename"), "--as", "sam", "group", "rename", "ops", "crew")
-    _usage(home, shared.format("group describe"), "--as", "sam", "group", "describe", "ops", "x")
+    home.join("pat")
+    studio.join("pat")
+    shared = (
+        "group:ops is shared with paired machines (home laptop);"
+        " group remove --force works only on groups never shared"
+    )
+    _usage(home, shared, "--as", "pat", "group", "remove", "ops", "--force")
+    _usage(
+        studio,
+        "group:laptop/ops is shared with paired machines (home laptop);"
+        " group remove --force works only on groups never shared",
+        "--as",
+        "pat",
+        "group",
+        "remove",
+        "laptop/ops",
+        "--force",
+    )
+    home.as_("sam", "group", "remove", "ops", "studio/sam")
+    home.as_("sam", "group", "remove", "ops", "sam")
+    home.as_("sam", "group", "create", "ops", "--members", "pat")
     _usage(
         home,
-        shared.format("group remove --force"),
+        "group:ops was shared with paired machines before;"
+        " group remove --force works only on groups never shared",
         "--as",
-        "niels",
+        "pat",
         "group",
         "remove",
         "ops",
         "--force",
-    )
-    _usage(
-        studio,
-        "group:laptop/ops is shared with paired machines (home laptop);"
-        " group rename works only on groups never shared",
-        "--as",
-        "sam",
-        "group",
-        "rename",
-        "laptop/ops",
-        "mine",
-    )
-    _usage(
-        home,
-        "--description works only on groups never shared with paired machines",
-        "--as",
-        "sam",
-        "group",
-        "create",
-        "crew",
-        "--members",
-        "studio/sam",
-        "--description",
-        "release crew",
     )
     assert home.as_("sam", "group", "info", "ops")["group"]["name"] == "ops"
 
@@ -2960,3 +2965,1409 @@ def test_a_relayed_post_queued_back_to_its_author_is_canceled_too(
     network.frames.clear()
     home.ok("federation", "sync")
     assert "synthetic canary" not in _bodies(network.frames)
+
+
+def _group_key(node: Machine, conversation_id: str) -> GroupKey:
+    ((home, name, instance_id, version),) = node.rows(
+        "SELECT home, name, id, version FROM group_instances"
+        " WHERE conversation_id = ? ORDER BY version DESC LIMIT 1",
+        conversation_id,
+    )
+    return GroupKey(home, name, instance_id, version)
+
+
+def _run_text(node: Machine, *argv: str) -> Result:
+    code = run(list(argv), node.runtime)
+    out, err = node.capture.readouterr()
+    return Result(code, out, err)
+
+
+def test_shared_group_rename_and_describe_at_home_and_from_replica(
+    nodes: tuple[Network, Machine, Machine, Machine],
+) -> None:
+    _, home, studio, shed = nodes
+    created = home.as_(
+        "sam",
+        "group",
+        "create",
+        "ops",
+        "--members",
+        "studio/sam,shed/sam",
+        "--description",
+        "initial ops",
+    )
+    assert created["description"] == "initial ops"
+    home.ok("federation", "sync")
+    for peer in (studio, shed):
+        info = peer.as_("sam", "group", "info", "laptop/ops")["group"]
+        assert (info["name"], info["description"]) == ("laptop/ops", "initial ops")
+
+    renamed = home.as_("sam", "group", "rename", "ops", "crew")
+    assert (renamed["conversation"], renamed["previous"], renamed["aliases"]) == (
+        "group:crew",
+        "group:ops",
+        ["group:ops"],
+    )
+    described = home.as_("sam", "group", "describe", "crew", "daily standup")
+    assert (described["conversation"], described["description"]) == ("group:crew", "daily standup")
+    home.ok("federation", "sync")
+    for peer in (studio, shed):
+        info = peer.as_("sam", "group", "info", "laptop/ops")["group"]
+        assert (info["name"], info["description"], info["aliases"]) == (
+            "laptop/crew",
+            "daily standup",
+            ["group:laptop/ops"],
+        )
+
+    queued_rename = studio.as_("sam", "group", "rename", "laptop/crew", "infra")
+    assert (
+        queued_rename["conversation"],
+        queued_rename["new_name"],
+        queued_rename["queued"],
+    ) == ("group:laptop/crew", "laptop/infra", True)
+    assert queued_rename["id"]
+    queued_desc = studio.as_("sam", "group", "describe", "laptop/crew", "platform team")
+    assert (
+        queued_desc["conversation"],
+        queued_desc["description"],
+        queued_desc["queued"],
+    ) == ("group:laptop/crew", "platform team", True)
+    assert queued_desc["id"]
+    studio.ok("federation", "sync")
+    home.ok("federation", "sync")
+    assert home.as_("sam", "group", "info", "infra")["group"]["description"] == "platform team"
+    for peer in (studio, shed):
+        info = peer.as_("sam", "group", "info", "laptop/infra")["group"]
+        assert (info["name"], info["description"]) == ("laptop/infra", "platform team")
+
+    text_rename = _run_text(studio, "--as", "sam", "group", "rename", "laptop/infra", "laptop/core")
+    assert text_rename == (
+        0,
+        "queued rename for group:laptop/infra to group:laptop/core\n",
+        "",
+    )
+    text_clear = _run_text(studio, "--as", "sam", "group", "describe", "laptop/infra", "")
+    assert text_clear == (0, "queued describe for group:laptop/infra\n", "")
+    studio.ok("federation", "sync")
+    home.ok("federation", "sync")
+    for node, ref in ((home, "core"), (studio, "laptop/core"), (shed, "laptop/core")):
+        info = node.as_("sam", "group", "info", ref)["group"]
+        assert (info["name"], info["description"]) == (ref, None)
+
+    bad_remote = studio.call("--as", "sam", "group", "rename", "laptop/core", "shed/other")
+    assert (bad_remote.code, bad_remote.json()["error"]) == (
+        2,
+        {
+            "code": "usage",
+            "message": "cannot rename group:laptop/core to another machine 'shed'",
+        },
+    )
+    bad_local = home.call("--as", "sam", "group", "rename", "core", "laptop/other")
+    assert (bad_local.code, bad_local.json()["error"]["code"]) == (2, "usage")
+    assert "not a valid handle" in bad_local.json()["error"]["message"]
+
+
+def test_local_group_with_description_sends_metadata_when_shared_both_ways(
+    nodes: tuple[Network, Machine, Machine, Machine],
+) -> None:
+    _, home, studio, _ = nodes
+    home.join("lee", "local-lee")
+    home.as_(
+        "sam",
+        "group",
+        "create",
+        "alpha",
+        "--members",
+        "lee",
+        "--description",
+        "local alpha note",
+    )
+    home.as_("sam", "group", "add", "alpha", "studio/sam")
+    home.ok("federation", "sync")
+    assert studio.as_("sam", "group", "info", "laptop/alpha")["group"]["description"] == (
+        "local alpha note"
+    )
+    assert home.rows("SELECT metadata_revision FROM group_instances WHERE name = 'alpha'") == [(1,)]
+
+    home.as_("sam", "group", "create", "beta", "--members", "studio/sam")
+    home.ok("federation", "sync")
+    home.as_("sam", "group", "remove", "beta", "studio/sam")
+    home.as_("sam", "group", "remove", "beta", "sam")
+    home.ok("federation", "sync")
+    home.as_(
+        "sam",
+        "group",
+        "create",
+        "beta",
+        "--members",
+        "lee",
+        "--description",
+        "reborn beta note",
+    )
+    home.as_("sam", "group", "add", "beta", "studio/sam")
+    home.ok("federation", "sync")
+    assert studio.as_("sam", "group", "info", "laptop/beta")["group"]["description"] == (
+        "reborn beta note"
+    )
+
+
+def test_shared_group_edit_while_home_is_offline_delivers_when_back(
+    nodes: tuple[Network, Machine, Machine, Machine],
+) -> None:
+    network, home, studio, _ = nodes
+    _create(home, "studio/sam")
+    home.ok("federation", "sync")
+    network.offline.add("laptop")
+    studio.as_("sam", "group", "rename", "laptop/ops", "crew")
+    studio.as_("sam", "group", "describe", "laptop/ops", "queued while offline")
+    assert studio.call("federation", "sync").code == 1
+    assert len(network.queued(studio, GROUP_EDIT)) == 2
+
+    network.offline.clear()
+    studio.ok("federation", "sync")
+    home.ok("federation", "sync")
+    assert (
+        home.as_("sam", "group", "info", "crew")["group"]["description"] == "queued while offline"
+    )
+    info = studio.as_("sam", "group", "info", "laptop/crew")["group"]
+    assert (info["name"], info["description"]) == ("laptop/crew", "queued while offline")
+
+
+def test_concurrent_renames_replays_out_of_order_and_noops(
+    nodes: tuple[Network, Machine, Machine, Machine],
+) -> None:
+    network, home, studio, shed = nodes
+    _create(home, "studio/sam", "shed/sam")
+    home.ok("federation", "sync")
+
+    studio.as_("sam", "group", "rename", "laptop/ops", "alpha")
+    shed.as_("sam", "group", "rename", "laptop/ops", "beta")
+    (studio_edit,) = network.queued(studio, GROUP_EDIT)
+    studio.ok("federation", "sync")
+    shed.ok("federation", "sync")
+    assert len(network.queued(home, GROUP_METADATA)) == 2
+    home.ok("federation", "sync")
+    for node, ref in ((home, "beta"), (studio, "laptop/beta"), (shed, "laptop/beta")):
+        assert node.as_("sam", "group", "info", ref)["group"]["name"] == ref
+
+    rev_before = home.rows("SELECT metadata_revision FROM group_instances")[0][0]
+    assert network.apply("studio", "laptop", studio_edit)["operation"] == GROUP_EDIT
+    assert home.rows("SELECT metadata_revision FROM group_instances")[0][0] == rev_before
+    assert network.queued(home, GROUP_METADATA) == []
+    conflicting = Request(GROUP_EDIT, {**studio_edit.payload, "name": "gamma"})
+    with pytest.raises(ExchangeError) as conflict:
+        network.apply("studio", "laptop", conflicting)
+    assert (conflict.value.kind, conflict.value.code) == ("rejected", "id_conflict")
+
+    key = _group_key(home, "group:beta")
+    older = GroupMetadata(key, rev_before - 1, "stale", "stale desc").request()
+    assert network.apply("laptop", "studio", older)["operation"] == GROUP_METADATA
+    info = studio.as_("sam", "group", "info", "laptop/beta")["group"]
+    assert (info["name"], info["description"]) == ("laptop/beta", None)
+
+    home.as_("sam", "group", "describe", "beta", "steady")
+    home.ok("federation", "sync")
+    rev_steady = home.rows("SELECT metadata_revision FROM group_instances")[0][0]
+    home.as_("sam", "group", "rename", "beta", "beta")
+    home.as_("sam", "group", "describe", "beta", "  steady  ")
+    assert home.rows("SELECT metadata_revision FROM group_instances")[0][0] == rev_steady
+    assert network.queued(home, GROUP_METADATA) == []
+
+    studio.as_("sam", "group", "rename", "laptop/beta", "beta")
+    studio.as_("sam", "group", "describe", "laptop/beta", "steady")
+    noop_edits = network.queued(studio, GROUP_EDIT)
+    studio.ok("federation", "sync")
+    assert home.rows("SELECT metadata_revision FROM group_instances")[0][0] == rev_steady
+    assert network.queued(home, GROUP_METADATA) == []
+    for edit in noop_edits:
+        assert network.apply("studio", "laptop", edit)["operation"] == GROUP_EDIT
+
+
+def test_post_and_membership_change_queued_before_rename_deliver_after_it(
+    nodes: tuple[Network, Machine, Machine, Machine],
+) -> None:
+    _, home, studio, shed = nodes
+    _create(home, "studio/sam")
+    home.ok("federation", "sync")
+
+    _send(studio, "sent before rename", group="laptop/ops")
+    studio.as_("sam", "group", "add", "laptop/ops", "shed/sam")
+    home.as_("sam", "group", "rename", "ops", "crew")
+
+    studio.ok("federation", "sync")
+    home.ok("federation", "sync")
+    for node, ref in (
+        (home, "group:crew"),
+        (studio, "group:laptop/crew"),
+        (shed, "group:laptop/crew"),
+    ):
+        info = node.as_("sam", "group", "info", ref.removeprefix("group:"))["group"]
+        assert info["name"] == ref.removeprefix("group:")
+    assert [m["body"] for m in home.history("sam", "group:crew")] == ["sent before rename"]
+    assert [m["body"] for m in studio.history("sam", "group:laptop/crew")] == ["sent before rename"]
+    assert "shed/sam" in home.as_("sam", "group", "info", "crew")["group"]["members"]
+
+
+def test_unsupported_operation_defers_metadata_and_edit_without_blocking(
+    nodes: tuple[Network, Machine, Machine, Machine],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    network, home, studio, _ = nodes
+    studio.join("lee", "studio-lee")
+    home.ok("federation", "sync")
+    _create(home, "studio/sam")
+    home.ok("federation", "sync")
+
+    blocked: set[tuple[str, str]] = {("studio", GROUP_METADATA)}
+
+    def gated(
+        peer: Peer,
+        source: str,
+        operation: str,
+        payload: Mapping[str, object],
+        **options: object,
+    ) -> dict[str, object]:
+        if (peer.name, operation) in blocked:
+            raise ExchangeError("rejected", "unsupported operation", code="unsupported_operation")
+        return network.exchange(peer, source, operation, payload, **options)
+
+    monkeypatch.setattr("callboard.cli.federation.exchange", gated)
+
+    home.as_("sam", "group", "rename", "ops", "mid")
+    home.as_("sam", "group", "rename", "mid", "crew")
+    _send(home, "message during deferral")
+    home.as_("sam", "group", "add", "crew", "studio/lee")
+    assert [req.payload["name"] for req in network.queued(home, GROUP_METADATA)] == ["crew"]
+
+    synced = home.ok("federation", "sync")
+    (studio_outbox,) = [p["outbox"] for p in synced["peers"] if p["peer"] == "studio"]
+    assert (studio_outbox["failed"], studio_outbox["queued"]) == (0, 1)
+    assert [m["body"] for m in studio.history("sam", REMOTE)] == ["message during deferral"]
+    assert "lee" in studio.as_("lee", "group", "info", "laptop/ops")["group"]["members"]
+    studio.as_("sam", "read", REMOTE)
+    studio.ok("federation", "sync")
+    assert home.as_("sam", "receipts", home.history("sam", "group:crew")[0]["id"])["receipts"][0][
+        "read_at"
+    ]
+
+    blocked.clear()
+    home.ok("federation", "sync")
+    assert studio.as_("sam", "group", "info", "laptop/crew")["group"]["name"] == "laptop/crew"
+    assert network.queued(home, GROUP_METADATA) == []
+
+    blocked.add(("laptop", GROUP_EDIT))
+    studio.as_("sam", "group", "rename", "laptop/crew", "infra")
+    _send(studio, "post while home is old", group="laptop/crew")
+    replica_sync = studio.ok("federation", "sync")
+    assert (
+        replica_sync["peers"][0]["outbox"]["failed"],
+        replica_sync["peers"][0]["outbox"]["queued"],
+    ) == (
+        0,
+        1,
+    )
+    assert "post while home is old" in [m["body"] for m in home.history("sam", "group:crew")]
+
+    home.as_("sam", "group", "remove", "crew", "studio/sam")
+    blocked.clear()
+    failed = studio.call("federation", "sync")
+    assert failed.code == 1
+    (rejection,) = failed.json()["peers"][0]["outbox"]["edit_rejections"]
+    assert (rejection["action"], rejection["group"], rejection["name"], rejection["error"]) == (
+        "rename",
+        "group:laptop/crew",
+        "laptop/infra",
+        "not_a_member",
+    )
+
+
+def test_join_after_rename_and_remote_open_by_old_and_new_name(
+    nodes: tuple[Network, Machine, Machine, Machine],
+) -> None:
+    network, home, _, shed = nodes
+    home.as_(
+        "sam",
+        "group",
+        "create",
+        "ops",
+        "--members",
+        "studio/sam",
+        "--remote-open",
+        "--description",
+        "release team",
+    )
+    home.ok("federation", "sync")
+    home.as_("sam", "group", "rename", "ops", "mid")
+    home.as_("sam", "group", "rename", "mid", "crew")
+    home.ok("federation", "sync")
+
+    shed.as_("sam", "group", "join", "laptop/ops")
+    shed.ok("federation", "sync")
+    home.ok("federation", "sync")
+    info = shed.as_("sam", "group", "info", "laptop/crew")["group"]
+    assert (info["name"], info["description"], info["aliases"]) == (
+        "laptop/crew",
+        "release team",
+        ["group:laptop/ops"],
+    )
+
+    home.as_(
+        "sam",
+        "group",
+        "create",
+        "alpha",
+        "--members",
+        "studio/sam",
+        "--remote-open",
+        "--description",
+        "alpha team",
+    )
+    home.ok("federation", "sync")
+    home.as_("sam", "group", "rename", "alpha", "omega")
+    home.ok("federation", "sync")
+    shed.as_("sam", "group", "join", "laptop/omega")
+    shed.ok("federation", "sync")
+    home.ok("federation", "sync")
+    omega = shed.as_("sam", "group", "info", "laptop/omega")["group"]
+    assert (omega["name"], omega["description"], omega["aliases"]) == (
+        "laptop/omega",
+        "alpha team",
+        ["group:laptop/alpha"],
+    )
+
+    with closing(open_store(shed.store)) as conn:
+        conn.execute("DELETE FROM group_memberships")
+        conn.execute("DELETE FROM group_instances")
+        conn.execute("DELETE FROM conversation_aliases")
+        conn.execute("DELETE FROM members")
+        conn.execute("DELETE FROM conversations")
+        conn.commit()
+    _send(home, "triggers repair", group="crew")
+    home.ok("federation", "sync")
+    repaired = shed.as_("sam", "group", "info", "laptop/crew")["group"]
+    assert (repaired["name"], repaired["description"]) == ("laptop/crew", "release team")
+    assert network.queued(home, GROUP_METADATA) == []
+
+
+def test_refused_edits_former_members_unshared_home_and_old_name_creation(
+    nodes: tuple[Network, Machine, Machine, Machine],
+) -> None:
+    network, home, studio, _ = nodes
+    _create(home, "studio/sam")
+    home.as_("sam", "group", "create", "other", "--open")
+    home.as_("sam", "group", "create", "legacy", "--open")
+    home.as_("sam", "group", "rename", "legacy", "modern")
+    home.ok("federation", "sync")
+
+    studio.as_("sam", "group", "rename", "laptop/ops", "other")
+    studio.as_("sam", "group", "rename", "laptop/ops", "legacy")
+    failed = _run_text(studio, "federation", "sync")
+    assert failed.code == 1
+    lines = failed.err.splitlines()
+    assert any(
+        "rename group:laptop/ops to group:laptop/other" in line and "group_exists" in line
+        for line in lines
+    )
+    assert any(
+        "rename group:laptop/ops to group:laptop/legacy" in line and "group_exists" in line
+        for line in lines
+    )
+    assert home.as_("sam", "group", "info", "ops")["group"]["name"] == "ops"
+
+    home.as_("sam", "group", "remove", "ops", "studio/sam")
+    home.ok("federation", "sync")
+    _error(studio, "conversation_not_found", "--as", "sam", "group", "rename", "laptop/ops", "nope")
+    _error(studio, "conversation_not_found", "--as", "sam", "group", "describe", "laptop/ops", "x")
+
+    home.as_("sam", "group", "rename", "ops", "solo")
+    home.as_("sam", "group", "describe", "solo", "local again")
+    assert network.queued(home, GROUP_METADATA) == []
+    assert home.as_("sam", "group", "info", "solo")["group"]["description"] == "local again"
+
+    _error(home, "group_exists", "--as", "sam", "group", "create", "ops", "--members", "studio/sam")
+
+    home.as_("sam", "group", "add", "solo", "studio/sam")
+    home.as_("sam", "group", "remove", "solo", "sam")
+    home.ok("federation", "sync")
+    _error(home, "conversation_not_found", "--as", "sam", "group", "rename", "solo", "nope")
+    _error(home, "conversation_not_found", "--as", "sam", "group", "describe", "solo", "x")
+
+    home.as_("sam", "group", "create", "temp", "--members", "studio/sam")
+    home.ok("federation", "sync")
+    home.as_("sam", "group", "rename", "temp", "temp2")
+    home.as_("sam", "group", "remove", "temp2", "studio/sam")
+    home.as_("sam", "group", "remove", "temp2", "sam")
+    _error(
+        home, "group_exists", "--as", "sam", "group", "create", "temp", "--members", "studio/sam"
+    )
+
+
+def test_non_home_metadata_refused_and_replica_collision_keeps_posts_working(
+    nodes: tuple[Network, Machine, Machine, Machine],
+) -> None:
+    network, home, studio, _ = nodes
+    _create(home, "studio/sam")
+    home.as_("sam", "group", "create", "crew", "--members", "studio/sam")
+    home.ok("federation", "sync")
+
+    ops_key = _group_key(home, LOCAL)
+    forged = GroupMetadata(ops_key, 1, "hijacked", "bad").request()
+    with pytest.raises(ExchangeError) as refused:
+        network.apply("studio", "laptop", forged)
+    assert (refused.value.kind, refused.value.code) == ("rejected", "invalid_request")
+
+    collision = GroupMetadata(ops_key, 1, "crew", "colliding desc").request()
+    with pytest.raises(ExchangeError) as conflict:
+        network.apply("laptop", "studio", collision)
+    assert (conflict.value.kind, conflict.value.code) == ("rejected", "group_conflict")
+
+    info = studio.as_("sam", "group", "info", "laptop/ops")["group"]
+    assert (info["name"], info["description"]) == ("laptop/ops", None)
+    assert studio.rows(
+        "SELECT metadata_revision FROM group_instances WHERE id = ?", ops_key.id
+    ) == [(0,)]
+    _send(home, "post from home after conflict")
+    home.ok("federation", "sync")
+    _send(studio, "post from replica after conflict", group="laptop/ops")
+    studio.ok("federation", "sync")
+    home.ok("federation", "sync")
+    assert [m["body"] for m in studio.history("sam", REMOTE)] == [
+        "post from home after conflict",
+        "post from replica after conflict",
+    ]
+
+
+def test_home_screening_refuses_flagged_description_and_hides_text(
+    nodes: tuple[Network, Machine, Machine, Machine],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    network, home, studio, _ = nodes
+    traced: list[dict[str, object]] = []
+
+    def record_trace(event: str, /, **fields: object) -> None:
+        traced.append({"event": event, **fields})
+
+    home_traced = replace(home, runtime=replace(home.runtime, trace=record_trace))
+    studio_traced = replace(studio, runtime=replace(studio.runtime, trace=record_trace))
+    network.nodes[home_traced.name] = home_traced
+    network.nodes[studio_traced.name] = studio_traced
+    _create(home_traced, "studio/sam")
+    home_traced.ok("federation", "sync")
+
+    canary = "flagged canary description"
+    _enable_receiver_screening(home_traced)
+    home_screened = _record_screenings(
+        monkeypatch, ScreenResult("flag", "test/receiver", 0.72, "instruction_subversion")
+    )
+    studio_traced.as_("sam", "group", "describe", "laptop/ops", canary)
+    (edit_req,) = network.queued(studio_traced, GROUP_EDIT)
+    failed = _run_text(studio_traced, "federation", "sync")
+    assert failed.code == 1
+    assert "describe group:laptop/ops" in failed.err
+    assert "screening_rejected" in failed.err
+    assert canary not in failed.err
+    assert canary not in failed.out
+    assert home_screened == [canary]
+    assert home_traced.as_("sam", "group", "info", "ops")["group"]["description"] is None
+    assert home_traced.rows("SELECT metadata_revision FROM group_instances") == [(0,)]
+    [home_audit] = home_traced.ok("admin", "audit")["events"]
+    assert (home_audit["sender"], home_audit["action"]) == ("studio/sam", "reject")
+    with pytest.raises(ExchangeError) as replay_refusal:
+        network.apply("studio", "laptop", edit_req)
+    assert (replay_refusal.value.kind, replay_refusal.value.code) == (
+        "rejected",
+        "screening_rejected",
+    )
+    assert home_screened == [canary]
+    assert canary not in json.dumps(traced)
+    for node in (home, studio):
+        bell = Path(node.runtime.env["FAKE_BELLHOP_LOG"])
+        if bell.exists():
+            assert canary not in bell.read_text(encoding="utf-8")
+
+
+def test_home_screening_returns_ok_when_concurrent_delivery_commits_edit(
+    nodes: tuple[Network, Machine, Machine, Machine],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    network, home, studio, _ = nodes
+    _create(home, "studio/sam")
+    home.ok("federation", "sync")
+    _enable_receiver_screening(home)
+
+    for text, fail_with_error in (
+        ("raced rejected description", False),
+        ("raced unavailable description", True),
+    ):
+        studio.as_("sam", "group", "describe", "laptop/ops", text)
+        (edit_req,) = network.queued(studio, GROUP_EDIT)
+        racing = True
+
+        def score(
+            _config: Config,
+            _subject: str | None,
+            _body: str,
+            _filenames: tuple[str, ...],
+            _env: Mapping[str, str],
+            *,
+            req: Request = edit_req,
+            raise_error: bool = fail_with_error,
+        ) -> ScreenResult:
+            nonlocal racing
+            if not racing:
+                return ScreenResult("allow", "test/receiver", 0.05, None)
+            racing = False
+            network.apply("studio", "laptop", req)
+            if raise_error:
+                raise CallboardError("provider down", code="screening_unavailable")
+            return ScreenResult("reject", "test/receiver", 0.95, "instruction_subversion")
+
+        monkeypatch.setattr("callboard.cli.federation.screen", score)
+        network.apply("studio", "laptop", edit_req)
+        assert home.as_("sam", "group", "info", "ops")["group"]["description"] == text
+        assert home.ok("admin", "audit")["events"] == []
+        studio.ok("federation", "sync")
+
+
+def test_home_screening_screens_description_equal_to_stored_text(
+    nodes: tuple[Network, Machine, Machine, Machine],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    network, home, studio, _ = nodes
+    _create(home, "studio/sam")
+    home.ok("federation", "sync")
+    text = "initially stored description"
+    studio.as_("sam", "group", "describe", "laptop/ops", text)
+    (edit_req,) = network.queued(studio, GROUP_EDIT)
+    home.as_("sam", "group", "describe", "ops", text)
+    _enable_receiver_screening(home)
+    screened: list[str] = []
+
+    def score(
+        _config: Config,
+        _subject: str | None,
+        body: str,
+        _filenames: tuple[str, ...],
+        _env: Mapping[str, str],
+    ) -> ScreenResult:
+        screened.append(body)
+        home.as_("sam", "group", "describe", "ops", "")
+        return ScreenResult("reject", "test/receiver", 0.95, "instruction_subversion")
+
+    monkeypatch.setattr("callboard.cli.federation.screen", score)
+    with pytest.raises(ExchangeError) as refusal:
+        network.apply("studio", "laptop", edit_req)
+    assert (refusal.value.kind, refusal.value.code) == ("rejected", "screening_rejected")
+    assert screened == [text]
+    assert home.as_("sam", "group", "info", "ops")["group"]["description"] is None
+
+
+def test_replica_screening_allows_skips_unchanged_and_checks_conflict_before_screening(
+    nodes: tuple[Network, Machine, Machine, Machine],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    network, home, studio, _ = nodes
+    _create(home, "studio/sam")
+    home.ok("federation", "sync")
+    _enable_receiver_screening(studio)
+
+    allowed_screened = _record_screenings(
+        monkeypatch, ScreenResult("allow", "test/receiver", 0.05, None)
+    )
+    home.as_("sam", "group", "describe", "ops", "initial safe description")
+    home.ok("federation", "sync")
+    assert allowed_screened == ["initial safe description"]
+    assert (
+        studio.as_("sam", "group", "info", "laptop/ops")["group"]["description"]
+        == "initial safe description"
+    )
+    assert studio.rows("SELECT metadata_revision FROM group_instances") == [(1,)]
+
+    allowed_screened.clear()
+    home.as_("sam", "group", "rename", "ops", "renamed")
+    home.ok("federation", "sync")
+    assert allowed_screened == []
+    unchanged_info = studio.as_("sam", "group", "info", "laptop/renamed")["group"]
+    assert (unchanged_info["name"], unchanged_info["description"]) == (
+        "laptop/renamed",
+        "initial safe description",
+    )
+    assert studio.rows("SELECT metadata_revision FROM group_instances") == [(2,)]
+
+    home.as_("sam", "group", "create", "taken", "--members", "studio/sam")
+    home.ok("federation", "sync")
+    conflict_screened = _record_screenings(
+        monkeypatch, ScreenResult("allow", "test/receiver", 0.05, None)
+    )
+    renamed_key = _group_key(home, "group:renamed")
+    with pytest.raises(ExchangeError) as conflict:
+        network.apply(
+            "laptop",
+            "studio",
+            GroupMetadata(renamed_key, 3, "taken", "should not screen").request(),
+        )
+    assert (conflict.value.kind, conflict.value.code) == ("rejected", "group_conflict")
+    assert conflict_screened == []
+    assert studio.ok("admin", "audit")["events"] == []
+
+
+def test_replica_screening_applies_rename_without_storing_flagged_description(
+    nodes: tuple[Network, Machine, Machine, Machine],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    network, home, studio, _ = nodes
+    traced: list[dict[str, object]] = []
+
+    def record_trace(event: str, /, **fields: object) -> None:
+        traced.append({"event": event, **fields})
+
+    home_traced = replace(home, runtime=replace(home.runtime, trace=record_trace))
+    studio_traced = replace(studio, runtime=replace(studio.runtime, trace=record_trace))
+    network.nodes[home_traced.name] = home_traced
+    network.nodes[studio_traced.name] = studio_traced
+    home_traced.as_(
+        "sam",
+        "group",
+        "create",
+        "ops",
+        "--members",
+        "studio/sam",
+        "--description",
+        "initial safe description",
+    )
+    home_traced.ok("federation", "sync")
+    _enable_receiver_screening(studio_traced)
+
+    canary = "flagged canary description"
+
+    def unavailable(*_args: object) -> ScreenResult:
+        raise CallboardError("provider down", code="screening_unavailable")
+
+    monkeypatch.setattr("callboard.cli.federation.screen", unavailable)
+    home_traced.as_("sam", "group", "rename", "ops", "crew")
+    home_traced.as_("sam", "group", "describe", "crew", canary)
+    assert home_traced.call("federation", "sync").code == 1
+    assert studio_traced.as_("sam", "group", "info", "laptop/ops")["group"]["name"] == "laptop/ops"
+    assert studio_traced.rows("SELECT metadata_revision FROM group_instances") == [(1,)]
+
+    replica_screened = _record_screenings(
+        monkeypatch, ScreenResult("flag", "test/receiver", 0.75, "instruction_subversion")
+    )
+    home_traced.ok("federation", "sync")
+    assert replica_screened == [canary]
+    replica_info = studio_traced.as_("sam", "group", "info", "laptop/crew")["group"]
+    assert (replica_info["name"], replica_info["description"], replica_info["aliases"]) == (
+        "laptop/crew",
+        "initial safe description",
+        ["group:laptop/ops"],
+    )
+    assert studio_traced.rows("SELECT metadata_revision FROM group_instances") == [(3,)]
+    audits = studio_traced.ok("admin", "audit")["events"]
+    assert [event["action"] for event in audits] == ["error", "reject"]
+
+    def too_large(*_args: object) -> ScreenResult:
+        raise CallboardError("too large", code="screening_input_too_large")
+
+    monkeypatch.setattr("callboard.cli.federation.screen", too_large)
+    home_traced.as_("sam", "group", "rename", "crew", "infra")
+    home_traced.as_("sam", "group", "describe", "infra", "oversized canary description")
+    home_traced.ok("federation", "sync")
+    infra_info = studio_traced.as_("sam", "group", "info", "laptop/infra")["group"]
+    assert (infra_info["name"], infra_info["description"]) == (
+        "laptop/infra",
+        "initial safe description",
+    )
+    assert studio_traced.rows("SELECT metadata_revision FROM group_instances") == [(5,)]
+    audits = studio_traced.ok("admin", "audit")["events"]
+    assert (audits[-1]["action"], audits[-1]["error_code"]) == (
+        "error",
+        "screening_input_too_large",
+    )
+
+    monkeypatch.setattr(
+        "callboard.cli.context.screen",
+        lambda *_: ScreenResult("flag", "test/local", 0.72, "instruction_subversion"),
+    )
+    _error(
+        studio_traced,
+        "screening_rejected",
+        "--as",
+        "sam",
+        "group",
+        "describe",
+        "laptop/infra",
+        canary,
+    )
+    assert network.queued(studio_traced, GROUP_EDIT) == []
+    assert canary not in json.dumps(traced)
+    for node in (home, studio):
+        bell = Path(node.runtime.env["FAKE_BELLHOP_LOG"])
+        if bell.exists():
+            assert canary not in bell.read_text(encoding="utf-8")
+
+
+def test_replica_receiving_newer_version_after_rename(
+    nodes: tuple[Network, Machine, Machine, Machine],
+) -> None:
+    network, home, studio, _ = nodes
+    _create(home, "studio/sam")
+    home.ok("federation", "sync")
+    home.as_("sam", "group", "rename", "ops", "crew")
+    home.ok("federation", "sync")
+    assert studio.as_("sam", "group", "info", "laptop/crew")["group"]["name"] == "laptop/crew"
+
+    home.as_("sam", "group", "remove", "crew", "studio/sam")
+    home.as_("sam", "group", "remove", "crew", "sam")
+    home.ok("federation", "sync")
+    home.as_(
+        "sam",
+        "group",
+        "create",
+        "crew",
+        "--members",
+        "studio/sam",
+        "--description",
+        "version two",
+    )
+    home.ok("federation", "sync")
+    info = studio.as_("sam", "group", "info", "laptop/crew")["group"]
+    assert (info["name"], info["description"]) == ("laptop/crew", "version two")
+    assert studio.rows(
+        "SELECT version, retired FROM group_instances WHERE conversation_id = 'group:laptop/crew'"
+        " ORDER BY version"
+    ) == [(1, 1), (2, 0)]
+
+    v2_key = _group_key(home, "group:crew")
+    home.as_("sam", "group", "rename", "crew", "infra")
+    home.ok("federation", "sync")
+    home.as_("sam", "group", "rename", "infra", "crew")
+    home.as_("sam", "group", "remove", "crew", "studio/sam")
+    home.as_("sam", "group", "remove", "crew", "sam")
+    home.as_("sam", "group", "create", "crew", "--members", "studio/sam")
+    assert [
+        req
+        for req in network.queued(home, GROUP_METADATA)
+        if isinstance(req.payload["group"], dict) and req.payload["group"]["id"] == v2_key.id
+    ] == []
+    assert studio.as_("sam", "group", "info", "laptop/infra")["group"]["name"] == "laptop/infra"
+    home.ok("federation", "sync")
+    assert studio.as_("sam", "group", "info", "laptop/crew")["group"]["name"] == "laptop/crew"
+    assert network.queued(home, GROUP_MEMBERSHIP) == []
+
+
+def test_threads_receipts_attention_archive_and_former_member_history_survive_rename(
+    nodes: tuple[Network, Machine, Machine, Machine],
+) -> None:
+    _, home, studio, _ = nodes
+    home.join("lee", "home-lee")
+    home.join("pat")
+    home.join("outsider", "home-out")
+    studio.join("lee", "studio-lee")
+    studio.join("pat")
+    studio.join("outsider", "studio-out")
+    home.ok("federation", "sync")
+
+    _create(home, "lee", "studio/sam", "studio/lee")
+    home.ok("federation", "sync")
+    root_home = _send(home, "thread root")
+    home.ok("federation", "sync")
+    root_studio = studio.history("sam", REMOTE)[0]["id"]
+    reply_studio = _send(studio, "thread reply", "--reply-to", root_studio, group="laptop/ops")
+    studio.ok("federation", "sync")
+    home.ok("federation", "sync")
+    reply_home = home.thread("sam", root_home)[1]["id"]
+
+    home.as_("sam", "attention", LOCAL, "all")
+    studio.as_("sam", "attention", REMOTE, "mute")
+    home.as_("sam", "group", "remove", "ops", "lee")
+    home.as_("sam", "group", "remove", "ops", "studio/lee")
+    home.ok("federation", "sync")
+
+    home.as_("sam", "group", "rename", "ops", "crew")
+    home.ok("federation", "sync")
+
+    assert [m["id"] for m in home.thread("sam", root_home)] == [root_home, reply_home]
+    assert [m["id"] for m in studio.thread("sam", root_studio)] == [root_studio, reply_studio]
+
+    home.as_("sam", "thread", root_home)
+    home.ok("federation", "sync")
+    reply_receipts = studio.as_("sam", "receipts", reply_studio)["receipts"]
+    assert any(r["recipient"] == "laptop/sam" and r["read_at"] is not None for r in reply_receipts)
+    studio.as_("sam", "read", "group:laptop/crew")
+    studio.ok("federation", "sync")
+    root_receipts = home.as_("sam", "receipts", root_home)["receipts"]
+    assert any(r["recipient"] == "studio/sam" and r["read_at"] is not None for r in root_receipts)
+
+    assert home.as_("sam", "attention", "group:ops")["level"] == "all"
+    assert home.as_("sam", "attention", "group:crew")["level"] == "all"
+    assert studio.as_("sam", "attention", "group:laptop/ops")["level"] == "mute"
+    assert studio.as_("sam", "attention", "group:laptop/crew")["level"] == "mute"
+
+    home.as_("pat", "archive", "group:ops")
+    assert home.as_("sam", "group", "list")["groups"] == []
+    home.as_("pat", "restore", "group:crew")
+    assert [g["name"] for g in home.as_("sam", "group", "list")["groups"]] == ["crew"]
+    studio.as_("pat", "archive", "group:laptop/ops")
+    assert studio.as_("sam", "group", "list")["groups"] == []
+    studio.as_("pat", "restore", "group:laptop/crew")
+    assert [g["name"] for g in studio.as_("sam", "group", "list")["groups"]] == ["laptop/crew"]
+
+    assert [m["id"] for m in home.history("lee", "group:ops")] == [root_home]
+    assert [m["id"] for m in home.history("lee", "group:crew")] == [root_home]
+    assert [m["id"] for m in studio.history("lee", "group:laptop/ops")] == [root_studio]
+    assert [m["id"] for m in studio.history("lee", "group:laptop/crew")] == [root_studio]
+    for node, refs in (
+        (home, ("group:ops", "group:crew")),
+        (studio, ("group:laptop/ops", "group:laptop/crew")),
+    ):
+        for ref in refs:
+            refused = node.call("--as", "outsider", "history", ref)
+            assert refused.code != 0
+            error = refused.json()["error"]
+            assert error["code"] == "not_a_member"
+            assert error["message"] == f"'outsider' is not a member of {ref}"
+
+    home_status = home.ok("admin", "message-status", "group:ops", root_home)["updates"]
+    assert [(u["id"], u["conversation_id"]) for u in home_status] == [(root_home, "group:crew")]
+    studio_status = studio.ok("admin", "message-status", "group:laptop/ops", root_studio)["updates"]
+    assert [(u["id"], u["conversation_id"]) for u in studio_status] == [
+        (root_studio, "group:laptop/crew")
+    ]
+
+
+def test_deferred_grant_does_not_starve_metadata_for_admitted_peer_member(
+    nodes: tuple[Network, Machine, Machine, Machine],
+) -> None:
+    _, home, studio, _ = nodes
+    studio.join("ghost", "studio-ghost")
+    home.ok("federation", "sync")
+    _create(home, "studio/sam")
+    home.ok("federation", "sync")
+    with closing(open_store(studio.store)) as conn:
+        conn.execute("DELETE FROM participants WHERE handle = 'ghost'")
+        conn.commit()
+    home.as_("sam", "group", "add", "ops", "studio/ghost")
+    home.as_("sam", "group", "rename", "ops", "crew")
+    home.as_("sam", "group", "describe", "crew", "unblocked metadata")
+    home.ok("federation", "sync")
+    assert home.rows("SELECT operation, deferrals FROM federation_outbox") == [
+        (GROUP_MEMBERSHIP, 1)
+    ]
+    info = studio.as_("sam", "group", "info", "laptop/crew")["group"]
+    assert (info["name"], info["description"]) == ("laptop/crew", "unblocked metadata")
+
+
+def test_deferred_group_edit_delivers_before_newer_edit_in_fifo_order(
+    nodes: tuple[Network, Machine, Machine, Machine],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    network, home, studio, _ = nodes
+    _create(home, "studio/sam")
+    home.ok("federation", "sync")
+
+    upgraded = False
+
+    def gated(
+        peer: Peer,
+        source: str,
+        operation: str,
+        payload: Mapping[str, object],
+        **options: object,
+    ) -> dict[str, object]:
+        if not upgraded and peer.name == "laptop" and operation == GROUP_EDIT:
+            raise ExchangeError("rejected", "unsupported operation", code="unsupported_operation")
+        return network.exchange(peer, source, operation, payload, **options)
+
+    monkeypatch.setattr("callboard.cli.federation.exchange", gated)
+    studio.as_("sam", "group", "rename", "laptop/ops", "first")
+    studio.ok("federation", "sync")
+    assert studio.rows("SELECT operation, deferrals FROM federation_outbox") == [(GROUP_EDIT, 1)]
+    assert home.as_("sam", "group", "info", "ops")["group"]["name"] == "ops"
+    studio.as_("sam", "group", "rename", "laptop/ops", "second")
+    upgraded = True
+    studio.ok("federation", "sync")
+    home.ok("federation", "sync")
+    assert home.as_("sam", "group", "info", "second")["group"]["name"] == "second"
+    assert studio.as_("sam", "group", "info", "laptop/second")["group"]["name"] == "laptop/second"
+
+
+def test_removing_last_peer_member_cancels_queued_metadata(
+    nodes: tuple[Network, Machine, Machine, Machine],
+) -> None:
+    network, home, studio, _ = nodes
+    studio.join("lee", "studio-lee")
+    home.ok("federation", "sync")
+
+    home.as_("sam", "group", "create", "secret", "--members", "studio/sam", "--description", "top")
+    home.as_("sam", "group", "remove", "secret", "studio/sam")
+    assert network.queued(home, GROUP_METADATA) == []
+    home.ok("federation", "sync")
+    _error(studio, "conversation_not_found", "--as", "sam", "group", "info", "laptop/secret")
+
+    home.as_("sam", "group", "create", "team", "--members", "studio/sam,studio/lee")
+    home.ok("federation", "sync")
+    network.offline.add("studio")
+    home.as_("sam", "group", "rename", "team", "private")
+    home.as_("sam", "group", "describe", "private", "eyes only")
+    home.as_("sam", "group", "remove", "private", "studio/lee")
+    assert len(network.queued(home, GROUP_METADATA)) == 1
+    home.as_("sam", "group", "remove", "private", "studio/sam")
+    assert network.queued(home, GROUP_METADATA) == []
+    network.offline.clear()
+    home.ok("federation", "sync")
+    assert studio.rows(
+        "SELECT id, description FROM conversations WHERE id LIKE 'group:laptop/%' ORDER BY id"
+    ) == [("group:laptop/secret", None), ("group:laptop/team", None)]
+
+
+def test_renamed_group_membership_rejection_reports_current_name(
+    nodes: tuple[Network, Machine, Machine, Machine],
+) -> None:
+    _, home, studio, _ = nodes
+    _create(home, "studio/sam")
+    home.ok("federation", "sync")
+    home.as_("sam", "group", "rename", "ops", "crew")
+    home.ok("federation", "sync")
+    queued = studio.as_("sam", "group", "add", "laptop/crew", "shed/missing")
+    rejected = studio.call("federation", "sync")
+    assert rejected.code == 1
+    assert rejected.json()["peers"][0]["outbox"]["membership_rejections"] == [
+        {
+            "id": queued["id"],
+            "action": "add",
+            "group": "group:laptop/crew",
+            "target": "shed/missing",
+            "error": "unknown_handle",
+        }
+    ]
+
+
+def test_home_screening_errors_retry_unavailable_and_cache_too_large(
+    nodes: tuple[Network, Machine, Machine, Machine],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    network, home, studio, _ = nodes
+    _create(home, "studio/sam")
+    home.ok("federation", "sync")
+    _enable_receiver_screening(home)
+
+    def unavailable(*_args: object) -> ScreenResult:
+        raise CallboardError("provider down", code="screening_unavailable")
+
+    monkeypatch.setattr("callboard.cli.federation.screen", unavailable)
+    studio.as_("sam", "group", "describe", "laptop/ops", "retried note")
+    assert studio.call("federation", "sync").code == 1
+    assert home.as_("sam", "group", "info", "ops")["group"]["description"] is None
+    assert len(network.queued(studio, GROUP_EDIT)) == 1
+    audits = home.ok("admin", "audit")["events"]
+    assert (audits[-1]["action"], audits[-1]["error_code"]) == ("error", "screening_unavailable")
+
+    allowed = _record_screenings(monkeypatch, ScreenResult("allow", "test/receiver", 0.05, None))
+    studio.ok("federation", "sync")
+    assert allowed == ["retried note"]
+    assert home.as_("sam", "group", "info", "ops")["group"]["description"] == "retried note"
+
+    too_large_calls: list[str] = []
+
+    def too_large(
+        _config: Config,
+        _subject: str | None,
+        body: str,
+        _filenames: tuple[str, ...],
+        _env: Mapping[str, str],
+    ) -> ScreenResult:
+        too_large_calls.append(body)
+        raise CallboardError("too large", code="screening_input_too_large")
+
+    monkeypatch.setattr("callboard.cli.federation.screen", too_large)
+    studio.as_("sam", "group", "describe", "laptop/ops", "oversized edit")
+    (edit_req,) = network.queued(studio, GROUP_EDIT)
+    failed = studio.call("federation", "sync")
+    assert failed.code == 1
+    (rejection,) = failed.json()["peers"][0]["outbox"]["edit_rejections"]
+    assert (rejection["action"], rejection["group"], rejection["error"]) == (
+        "describe",
+        "group:laptop/ops",
+        "screening_input_too_large",
+    )
+    assert home.as_("sam", "group", "info", "ops")["group"]["description"] == "retried note"
+    audits = home.ok("admin", "audit")["events"]
+    assert (audits[-1]["action"], audits[-1]["error_code"]) == (
+        "error",
+        "screening_input_too_large",
+    )
+    with pytest.raises(ExchangeError) as replay:
+        network.apply("studio", "laptop", edit_req)
+    assert (replay.value.kind, replay.value.code) == ("rejected", "screening_input_too_large")
+    assert too_large_calls == ["oversized edit"]
+
+
+def test_replica_former_name_supports_all_group_commands_and_cached_join(
+    nodes: tuple[Network, Machine, Machine, Machine],
+) -> None:
+    network, home, studio, _ = nodes
+    studio.join("lee", "studio-lee")
+    studio.join("kai", "studio-kai")
+    home.ok("federation", "sync")
+
+    home.as_("sam", "group", "create", "ops", "--members", "studio/sam", "--remote-open")
+    home.ok("federation", "sync")
+    home.as_("sam", "group", "rename", "ops", "crew")
+    home.ok("federation", "sync")
+
+    sent = _send(studio, "via old name", group="laptop/ops")
+    assert studio.as_("sam", "group", "add", "laptop/ops", "studio/lee")["conversation"] == (
+        "group:laptop/crew"
+    )
+    studio.ok("federation", "sync")
+    home.ok("federation", "sync")
+    assert [m["body"] for m in home.history("sam", "group:crew")] == ["via old name"]
+    assert sent
+    assert home.as_("sam", "group", "info", "crew")["group"]["members"] == [
+        "sam",
+        "studio/lee",
+        "studio/sam",
+    ]
+    assert studio.as_("sam", "group", "info", "laptop/crew")["group"]["members"] == ["lee", "sam"]
+
+    assert studio.as_("sam", "group", "describe", "laptop/ops", "alias desc")["conversation"] == (
+        "group:laptop/crew"
+    )
+    assert studio.as_("sam", "group", "rename", "laptop/ops", "core")["conversation"] == (
+        "group:laptop/crew"
+    )
+    studio.ok("federation", "sync")
+    home.ok("federation", "sync")
+    info = studio.as_("sam", "group", "info", "laptop/core")["group"]
+    assert (info["name"], info["description"]) == ("laptop/core", "alias desc")
+
+    assert studio.as_("sam", "group", "remove", "laptop/ops", "studio/lee")["conversation"] == (
+        "group:laptop/core"
+    )
+    assert studio.as_("sam", "group", "leave", "laptop/ops")["conversation"] == "group:laptop/core"
+    studio.ok("federation", "sync")
+    home.ok("federation", "sync")
+
+    network.offline.add("laptop")
+    joined = studio.as_("kai", "group", "join", "laptop/ops")
+    assert joined["queued"] is True
+    network.offline.clear()
+    studio.ok("federation", "sync")
+    home.ok("federation", "sync")
+    assert home.as_("sam", "group", "info", "core")["group"]["members"] == ["sam", "studio/kai"]
+    assert studio.as_("kai", "group", "info", "laptop/core")["group"]["members"] == ["kai"]
+
+    network.offline.add("laptop")
+    repeat = studio.as_("kai", "group", "join", "laptop/ops")
+    assert (repeat["joined"], repeat["conversation"]) == (False, "group:laptop/core")
+    assert network.queued(studio, GROUP_CHANGE) == []
+    network.offline.clear()
+
+
+def test_repair_missing_admission_bumps_v22_zero_metadata_revision(
+    nodes: tuple[Network, Machine, Machine, Machine],
+) -> None:
+    _, home, studio, _ = nodes
+    home.as_(
+        "sam", "group", "create", "ops", "--members", "studio/sam", "--description", "v22 legacy"
+    )
+    home.ok("federation", "sync")
+    with closing(open_store(home.store)) as conn:
+        conn.execute("UPDATE group_instances SET metadata_revision = 0")
+        conn.commit()
+    with closing(open_store(studio.store)) as conn:
+        conn.execute("DELETE FROM group_memberships")
+        conn.execute("DELETE FROM group_instances")
+        conn.execute("DELETE FROM members")
+        conn.execute("DELETE FROM conversations")
+        conn.commit()
+    _send(home, "repair trigger")
+    home.ok("federation", "sync")
+    assert home.rows("SELECT metadata_revision FROM group_instances") == [(1,)]
+    info = studio.as_("sam", "group", "info", "laptop/ops")["group"]
+    assert info["description"] == "v22 legacy"
+
+
+def test_group_edit_and_metadata_protocol_edge_cases(
+    nodes: tuple[Network, Machine, Machine, Machine],
+) -> None:
+    network, home, studio, _ = nodes
+    _create(home, "studio/sam")
+    home.as_("sam", "group", "create", "other", "--members", "studio/sam")
+    home.as_("sam", "group", "rename", "other", "renamed_other")
+    home.ok("federation", "sync")
+
+    ops_key = _group_key(home, LOCAL)
+    home.as_("sam", "group", "rename", "ops", "crew")
+    home.ok("federation", "sync")
+    home.as_("sam", "group", "rename", "crew", "ops")
+    home.ok("federation", "sync")
+    back = studio.as_("sam", "group", "info", "laptop/ops")["group"]
+    assert (back["name"], back["aliases"]) == ("laptop/ops", ["group:laptop/crew"])
+
+    current_rev = studio.rows(
+        "SELECT metadata_revision FROM group_instances WHERE id = ?", ops_key.id
+    )[0][0]
+    assert (
+        network.apply(
+            "laptop",
+            "studio",
+            GroupMetadata(ops_key, current_rev, "ignored", "ignored desc").request(),
+        )["operation"]
+        == GROUP_METADATA
+    )
+    assert studio.as_("sam", "group", "info", "laptop/ops")["group"]["description"] is None
+
+    with pytest.raises(ExchangeError) as alias_conflict:
+        network.apply(
+            "laptop",
+            "studio",
+            GroupMetadata(ops_key, current_rev + 1, "other", "collides alias").request(),
+        )
+    assert (alias_conflict.value.kind, alias_conflict.value.code) == ("rejected", "group_conflict")
+
+    old_admission = studio.rows(
+        "SELECT revision FROM group_memberships WHERE instance_id = ? AND handle = 'sam'",
+        ops_key.id,
+    )[0][0]
+    home.as_("sam", "group", "remove", "ops", "studio/sam")
+    home.as_("sam", "group", "add", "ops", "studio/sam")
+    home.ok("federation", "sync")
+    stale_edit = GroupEdit.rename(
+        ops_key,
+        Origin("studio", "11111111111111111111111111111111"),
+        "studio/sam",
+        "stale",
+        old_admission,
+    ).request()
+    with pytest.raises(ExchangeError) as stale:
+        network.apply("studio", "laptop", stale_edit)
+    assert (stale.value.kind, stale.value.code) == ("rejected", "not_a_member")
+
+    new_admission = studio.rows(
+        "SELECT revision FROM group_memberships WHERE instance_id = ? AND handle = 'sam'",
+        ops_key.id,
+    )[0][0]
+    home.as_("sam", "group", "remove", "ops", "studio/sam")
+    home.as_("sam", "group", "remove", "ops", "sam")
+    home.ok("federation", "sync")
+    gone_edit = GroupEdit.rename(
+        ops_key,
+        Origin("studio", "22222222222222222222222222222222"),
+        "studio/sam",
+        "ghost",
+        new_admission,
+    ).request()
+    with pytest.raises(ExchangeError) as gone:
+        network.apply("studio", "laptop", gone_edit)
+    assert (gone.value.kind, gone.value.code) == ("rejected", "group_gone")
+
+    with closing(open_store(studio.store)) as conn:
+        conn.execute("UPDATE group_instances SET retired = 1 WHERE id = ?", (ops_key.id,))
+        conn.commit()
+    assert (
+        network.apply(
+            "laptop",
+            "studio",
+            GroupMetadata(ops_key, current_rev + 2, "retired_rename", "retired desc").request(),
+        )["operation"]
+        == GROUP_METADATA
+    )
+    assert studio.rows(
+        "SELECT conversation_id, metadata_revision FROM group_instances WHERE id = ?", ops_key.id
+    ) == [("group:laptop/ops", current_rev)]
+
+
+def test_screening_unavailable_defers_metadata_and_edit_without_blocking_other_work(
+    nodes: tuple[Network, Machine, Machine, Machine], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    network, home, studio, _ = nodes
+    studio.join("lee", "studio-lee")
+    studio.join("kai", "studio-kai")
+    home.ok("federation", "sync")
+    _create(home, "studio/sam", "studio/lee", "studio/kai")
+    home.as_("sam", "group", "create", "ops2", "--members", "studio/sam")
+    home.ok("federation", "sync")
+
+    _enable_receiver_screening(studio)
+    studio_calls: list[str] = []
+
+    def studio_down(_config: object, _subject: object, body: str, *_rest: object) -> ScreenResult:
+        studio_calls.append(body)
+        raise CallboardError("provider down", code="screening_unavailable")
+
+    monkeypatch.setattr("callboard.cli.federation.screen", studio_down)
+    home.as_("sam", "group", "describe", "ops", "first metadata desc")
+    home.as_("sam", "group", "describe", "ops2", "second metadata desc")
+    home.as_("sam", "group", "remove", "ops", "studio/lee")
+
+    first_sync = home.call("federation", "sync", "studio")
+    assert first_sync.code == 1
+    assert first_sync.json()["peers"][0]["outbox"]["error"]["code"] == "screening_unavailable"
+    assert len(studio_calls) == 1
+    assert studio.rows("SELECT handle, active FROM group_memberships WHERE handle = 'lee'") == [
+        ("lee", 0)
+    ]
+    assert len(network.queued(home, GROUP_METADATA)) == 2
+
+    text_code = run(["federation", "sync", "studio"], home.runtime)
+    text_out, text_err = home.capture.readouterr()
+    assert text_code == 1
+    assert "outbox:" in text_out
+    assert "screening" in text_err
+
+    allowed = _record_screenings(monkeypatch, ScreenResult("allow", "test/receiver", 0.05, None))
+    home.ok("federation", "sync", "studio")
+    assert sorted(allowed) == ["first metadata desc", "second metadata desc"]
+    assert studio.as_("sam", "group", "info", "laptop/ops")["group"]["description"] == (
+        "first metadata desc"
+    )
+    assert studio.as_("sam", "group", "info", "laptop/ops2")["group"]["description"] == (
+        "second metadata desc"
+    )
+    assert network.queued(home, GROUP_METADATA) == []
+
+    _enable_receiver_screening(home)
+    home_calls: list[str] = []
+
+    def home_down(_config: object, _subject: object, body: str, *_rest: object) -> ScreenResult:
+        home_calls.append(body)
+        raise CallboardError("provider down", code="screening_unavailable")
+
+    monkeypatch.setattr("callboard.cli.federation.screen", home_down)
+    monkeypatch.setattr(
+        "callboard.cli.context.screen",
+        lambda *_args: ScreenResult("allow", "test/local", 0.05, None),
+    )
+    studio.as_("sam", "group", "describe", "laptop/ops", "remote edit one")
+    studio.as_("sam", "group", "describe", "laptop/ops2", "remote edit two")
+    studio.as_("sam", "group", "remove", "laptop/ops", "kai")
+
+    edit_sync = studio.call("federation", "sync", "laptop")
+    assert edit_sync.code == 1
+    assert edit_sync.json()["peers"][0]["outbox"]["error"]["code"] == "screening_unavailable"
+    assert len(home_calls) == 1
+    assert home.rows(
+        "SELECT handle, active FROM group_memberships WHERE handle = 'studio/kai'"
+    ) == [("studio/kai", 0)]
+    assert len(network.queued(studio, GROUP_EDIT)) == 2
+
+    edit_allowed = _record_screenings(
+        monkeypatch, ScreenResult("allow", "test/receiver", 0.05, None)
+    )
+    studio.ok("federation", "sync")
+    home.ok("federation", "sync")
+    assert sorted(edit_allowed) == [
+        "remote edit one",
+        "remote edit one",
+        "remote edit two",
+        "remote edit two",
+    ]
+    assert home.as_("sam", "group", "info", "ops")["group"]["description"] == "remote edit one"
+    assert studio.as_("sam", "group", "info", "laptop/ops")["group"]["description"] == (
+        "remote edit one"
+    )
+    assert home.as_("sam", "group", "info", "ops2")["group"]["description"] == "remote edit two"
+    assert network.queued(studio, GROUP_EDIT) == []
+
+
+def test_unchanged_edit_at_revision_zero_flushes_upgraded_metadata(
+    nodes: tuple[Network, Machine, Machine, Machine],
+) -> None:
+    network, home, studio, _ = nodes
+    home.as_("sam", "group", "create", "ops", "--members", "sam", "--description", "legacy text")
+    home.as_("sam", "group", "add", "ops", "studio/sam")
+    with closing(open_store(home.store)) as conn:
+        conn.execute("DELETE FROM federation_outbox WHERE operation = 'group_metadata'")
+        conn.execute("UPDATE group_instances SET metadata_revision = 0")
+        conn.commit()
+    home.ok("federation", "sync")
+    assert studio.as_("sam", "group", "info", "laptop/ops")["group"]["description"] is None
+
+    home.as_("sam", "group", "describe", "ops", "legacy text")
+    assert home.rows(
+        "SELECT metadata_revision FROM group_instances WHERE conversation_id = 'group:ops'"
+    ) == [(1,)]
+    assert len(network.queued(home, GROUP_METADATA)) == 1
+    home.ok("federation", "sync")
+    assert studio.as_("sam", "group", "info", "laptop/ops")["group"]["description"] == "legacy text"
+
+    home.as_("sam", "group", "describe", "ops", "legacy text")
+    assert home.rows(
+        "SELECT metadata_revision FROM group_instances WHERE conversation_id = 'group:ops'"
+    ) == [(1,)]
+    assert network.queued(home, GROUP_METADATA) == []
+
+    home.as_("sam", "group", "create", "ops2", "--members", "sam,studio/sam")
+    home.ok("federation", "sync")
+    home.as_("sam", "group", "rename", "ops2", "ops2")
+    home.as_("sam", "group", "describe", "ops2", "")
+    assert home.rows(
+        "SELECT metadata_revision FROM group_instances WHERE conversation_id = 'group:ops2'"
+    ) == [(0,)]
+    assert network.queued(home, GROUP_METADATA) == []
+
+    home.as_("sam", "group", "rename", "ops2", "crew2")
+    with closing(open_store(home.store)) as conn:
+        conn.execute("DELETE FROM federation_outbox WHERE operation = 'group_metadata'")
+        conn.execute(
+            "UPDATE group_instances SET metadata_revision = 0 WHERE conversation_id = 'group:crew2'"
+        )
+        conn.commit()
+    assert studio.as_("sam", "group", "info", "laptop/ops2")["group"]["name"] == "laptop/ops2"
+
+    home.as_("sam", "group", "rename", "crew2", "crew2")
+    assert home.rows(
+        "SELECT metadata_revision FROM group_instances WHERE conversation_id = 'group:crew2'"
+    ) == [(1,)]
+    assert len(network.queued(home, GROUP_METADATA)) == 1
+    home.ok("federation", "sync")
+    assert studio.as_("sam", "group", "info", "laptop/crew2")["group"]["name"] == "laptop/crew2"
+
+    home.as_("sam", "group", "rename", "crew2", "crew2")
+    assert home.rows(
+        "SELECT metadata_revision FROM group_instances WHERE conversation_id = 'group:crew2'"
+    ) == [(1,)]
+    assert network.queued(home, GROUP_METADATA) == []
+
+
+def test_replica_group_conflict_reports_metadata_rejection_without_description_text(
+    nodes: tuple[Network, Machine, Machine, Machine],
+) -> None:
+    _network, home, studio, _ = nodes
+    _create(home, "studio/sam")
+    home.ok("federation", "sync")
+    home.as_("sam", "group", "remove", "ops", "studio/sam")
+    home.ok("federation", "sync")
+    home.as_("sam", "group", "rename", "ops", "crew")
+    home.as_("sam", "group", "remove", "crew", "sam")
+
+    home.as_("sam", "group", "create", "crew", "--members", "studio/sam")
+    home.ok("federation", "sync")
+    canary = "conflict-canary-description"
+    home.as_("sam", "group", "rename", "crew", "ops")
+    home.as_("sam", "group", "describe", "ops", canary)
+
+    sync_json = home.call("federation", "sync", "studio")
+    assert sync_json.code == 1
+    assert canary not in sync_json.out
+    assert canary not in sync_json.err
+    outbox = sync_json.json()["peers"][0]["outbox"]
+    assert outbox["failed"] == 1
+    assert outbox["metadata_rejections"] == [
+        {"group": "group:ops", "name": "ops", "error": "group_conflict"}
+    ]
+
+    canary_two = "conflict-canary-description-two"
+    home.as_("sam", "group", "describe", "ops", canary_two)
+    text_code = run(["federation", "sync", "studio"], home.runtime)
+    text_out, text_err = home.capture.readouterr()
+    assert text_code == 1
+    assert "studio outbox: metadata group:ops (name ops): group_conflict" in text_err
+    assert canary_two not in text_out
+    assert canary_two not in text_err
+
+    home.as_("sam", "group", "rename", "ops", "ops-free")
+    home.ok("federation", "sync")
+    info = studio.as_("sam", "group", "info", "laptop/ops-free")["group"]
+    assert (info["name"], info["description"]) == ("laptop/ops-free", canary_two)

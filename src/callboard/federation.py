@@ -1,6 +1,6 @@
 import sqlite3
 import uuid
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Collection, Mapping
 from dataclasses import dataclass, replace
 
 from callboard.config import Peer
@@ -13,15 +13,20 @@ from callboard.conversations import (
 from callboard.errors import CallboardError
 from callboard.federation_store import (
     DeliveryKey,
+    EditRejection,
     MembershipRejection,
+    MetadataRejection,
     Work,
     check_screening_refusal,
     claim_work,
     defer_work,
+    edit_rejection,
     enqueue,
     find_origin,
+    has_queued_work,
     membership_rejection,
     message_origin,
+    metadata_rejection,
     next_work,
     queued_count,
     record_origin,
@@ -33,8 +38,10 @@ from callboard.federation_store import (
 from callboard.federation_wire import Direct, Origin, ReadAck, accepted, fingerprint
 from callboard.group_store import awaits_deleted, reaches_thread
 from callboard.group_wire import (
+    GROUP_EDIT,
     GROUP_EVENT,
     GROUP_MEMBERSHIP,
+    GROUP_METADATA,
     GROUP_OPERATIONS,
     PARENT_DELIVERY_FAILED,
     group_accepted,
@@ -201,25 +208,40 @@ class DrainResult:
     error: ExchangeError | None
     receipts_next: bool
     membership_rejections: tuple[MembershipRejection, ...]
+    edit_rejections: tuple[EditRejection, ...] = ()
+    metadata_rejections: tuple[MetadataRejection, ...] = ()
+    cooldown_operations: tuple[str, ...] = ()
+    actionable_remaining: bool = False
+    deferred_error: ExchangeError | None = None
 
 
 @dataclass(frozen=True)
 class DrainBudget:
     limit: int = MAX_WORK_PER_PEER
     can_start: Callable[[], bool] | None = None
+    skip_operations: frozenset[str] = frozenset()
 
 
 def _next_turn(
-    conn: sqlite3.Connection, peer: str, attempted: list[int], receipts: bool
+    conn: sqlite3.Connection,
+    peer: str,
+    attempted: list[int],
+    receipts: bool,
+    skip_operations: Collection[str] = (),
 ) -> tuple[Work | None, bool]:
-    work = next_work(conn, peer, attempted, receipts=receipts)
+    work = next_work(conn, peer, attempted, receipts=receipts, skip_operations=skip_operations)
     if work is not None:
         return work, not receipts
-    return next_work(conn, peer, attempted, receipts=not receipts), receipts
+    return (
+        next_work(conn, peer, attempted, receipts=not receipts, skip_operations=skip_operations),
+        receipts,
+    )
 
 
 def _can_defer(error: ExchangeError, request: Request) -> bool:
     if error.kind == "temporary":
+        if error.code == "screening_unavailable":
+            return request.operation in (GROUP_EDIT, GROUP_METADATA)
         return error.code in (
             "missing_parent",
             "missing_group_state",
@@ -227,12 +249,63 @@ def _can_defer(error: ExchangeError, request: Request) -> bool:
             "outbox_capacity",
             "group_limit",
         )
+    if error.kind != "rejected":
+        return False
+    if error.code == "unsupported_operation":
+        return request.operation in (GROUP_EDIT, GROUP_METADATA)
     return (
-        error.kind == "rejected"
-        and error.code == "unknown_recipient"
+        error.code == "unknown_recipient"
         and request.operation == GROUP_MEMBERSHIP
         and request.payload.get("active") is True
     )
+
+
+def _parent_failed(conn: sqlite3.Connection, work: Work) -> bool:
+    if work.request.operation != GROUP_EVENT:
+        return work.parent_state == "failed"
+    return work.delivery is not None and awaits_deleted(
+        conn, work.delivery.message_id, work.delivery.recipient
+    )
+
+
+def _outbound_request(conn: sqlite3.Connection, work: Work) -> tuple[Request, dict[str, object]]:
+    unreachable = (
+        work.request.operation == GROUP_EVENT
+        and work.delivery is not None
+        and not reaches_thread(conn, work.delivery.message_id, work.delivery.recipient)
+    )
+    stripped = work.parent_state == "failed" or unreachable
+    request = without_parent(work.request) if stripped else work.request
+    ack = group_accepted(request) if request.operation in GROUP_OPERATIONS else accepted(request)
+    return request, ack
+
+
+def _send_work(
+    peer: Peer, machine: str, request: Request, ack: dict[str, object], send: Send
+) -> ExchangeError | None:
+    try:
+        reply = send(peer, machine, request.operation, request.payload)
+        if reply != ack:
+            return ExchangeError("protocol", "invalid federation acknowledgement")
+    except ExchangeError as error:
+        return error
+    return None
+
+
+def _record_rejection(
+    conn: sqlite3.Connection,
+    work: Work,
+    code: str,
+    memberships: list[MembershipRejection],
+    edits: list[EditRejection],
+    metadatas: list[MetadataRejection],
+) -> None:
+    if (rejection := membership_rejection(conn, work, code)) is not None:
+        memberships.append(rejection)
+    if (edit := edit_rejection(conn, work, code)) is not None:
+        edits.append(edit)
+    if (metadata := metadata_rejection(conn, work, code)) is not None:
+        metadatas.append(metadata)
 
 
 def drain_peer(
@@ -246,57 +319,62 @@ def drain_peer(
 ) -> DrainResult:
     completed = failed = 0
     attempted: list[int] = []
+    skipped: set[str] = set(budget.skip_operations)
+    cooldown_ops: list[str] = []
     rejections: list[MembershipRejection] = []
+    edits: list[EditRejection] = []
+    metadata_rejections: list[MetadataRejection] = []
     stopped = None
+    deferred_error: ExchangeError | None = None
     for _ in range(budget.limit):
         if budget.can_start is not None and not budget.can_start():
             break
-        work, receipts_next = _next_turn(conn, peer.name, attempted, receipts_next)
+        work, receipts_next = _next_turn(conn, peer.name, attempted, receipts_next, skipped)
         if work is None:
             break
         attempted.append(work.seq)
-        grouped = work.request.operation == GROUP_EVENT
-        if (work.parent_state == "failed" and not grouped) or (
-            grouped
-            and work.delivery is not None
-            and awaits_deleted(conn, work.delivery.message_id, work.delivery.recipient)
-        ):
+        if _parent_failed(conn, work):
             failed += settle_work(conn, work, PARENT_DELIVERY_FAILED)
             continue
         if work.parent_state == "queued":
             defer_work(conn, work)
             continue
-        unreachable = (
-            grouped
-            and work.delivery is not None
-            and not reaches_thread(conn, work.delivery.message_id, work.delivery.recipient)
-        )
-        stripped = work.parent_state == "failed" or unreachable
-        request = without_parent(work.request) if stripped else work.request
-        ack = (
-            group_accepted(request) if request.operation in GROUP_OPERATIONS else accepted(request)
-        )
+        request, ack = _outbound_request(conn, work)
         if not claim_work(conn, work):
             continue
-        try:
-            reply = send(peer, machine, request.operation, request.payload)
-            if reply != ack:
-                raise ExchangeError("protocol", "invalid federation acknowledgement")
-        except ExchangeError as error:
-            if _can_defer(error, request):
-                defer_work(conn, work)
-                if error.code == "missing_group_state":
-                    repair_missing_admission(conn, work)
-            elif error.kind == "rejected":
-                if settle_work(conn, work, error.code):
-                    failed += 1
-                    if (rejection := membership_rejection(work, error.code)) is not None:
-                        rejections.append(rejection)
-            else:
-                stopped = error
-                break
-        else:
+        error = _send_work(peer, machine, request, ack, send)
+        if error is None:
             completed += settle_work(conn, work)
+        elif _can_defer(error, request):
+            defer_work(conn, work)
+            if error.code == "missing_group_state":
+                repair_missing_admission(conn, work)
+            elif error.code in ("unsupported_operation", "screening_unavailable"):
+                skipped.add(request.operation)
+                cooldown_ops.append(request.operation)
+                if error.code == "screening_unavailable" and deferred_error is None:
+                    deferred_error = error
+        elif error.kind == "rejected":
+            if settle_work(conn, work, error.code):
+                failed += 1
+                _record_rejection(conn, work, error.code, rejections, edits, metadata_rejections)
+        else:
+            stopped = error
+            break
+    remaining = queued_count(conn, peer.name)
+    actionable_remaining = remaining > 0 and (
+        not skipped or has_queued_work(conn, peer.name, skip_operations=skipped)
+    )
     return DrainResult(
-        completed, failed, queued_count(conn, peer.name), stopped, receipts_next, tuple(rejections)
+        completed,
+        failed,
+        remaining,
+        stopped,
+        receipts_next,
+        tuple(rejections),
+        tuple(edits),
+        tuple(metadata_rejections),
+        tuple(dict.fromkeys(cooldown_ops)),
+        actionable_remaining,
+        deferred_error,
     )

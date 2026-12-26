@@ -11,6 +11,8 @@ import pytest
 from callboard import store
 from callboard.conversations import aliases_of, canonical_id, conversation, ensure_dm
 from callboard.errors import CallboardError
+from callboard.federation_store import next_work
+from callboard.group_store import bump_metadata_revision, group_by_id, set_metadata_revision
 from callboard.messages import message, read_message
 from callboard.models import Message, Participant, RosterEntry
 from callboard.receipts import receipts
@@ -1165,6 +1167,98 @@ def test_a_version_18_store_keeps_its_replies_in_the_main_stream(tmp_path: Path)
             ("cb_000000000001", None),
             ("cb_000000000002", None),
         ]
+
+
+def test_a_version_22_store_gains_metadata_revision_without_queueing_anything(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "callboard.sqlite"
+    instance_id = "0123456789abcdef0123456789abcdef"
+    with closing(connect(path)) as conn:
+        migrate(conn, MIGRATIONS[:22])
+        conn.execute(
+            "INSERT INTO participants (handle, kind, created_at) VALUES ('enki', 'agent', ?)",
+            (CLOCK,),
+        )
+        conn.execute(
+            "INSERT INTO conversations (id, kind, name, created_by, created_at, description)"
+            " VALUES ('group:ops', 'group', 'ops', 'enki', ?, 'operations')",
+            (CLOCK,),
+        )
+        conn.execute(
+            "INSERT INTO group_instances"
+            " (id, conversation_id, home, name, version, shared, remote_open)"
+            " VALUES (?, 'group:ops', 'laptop', 'ops', 1, 1, 1)",
+            (instance_id,),
+        )
+    with closing(open_store(path)) as conn:
+        assert schema_version(conn) == len(MIGRATIONS)
+        group = group_by_id(conn, instance_id)
+        assert group is not None
+        assert (
+            group.conversation_id,
+            group.shared,
+            group.remote_open,
+            group.metadata_revision,
+        ) == (
+            "group:ops",
+            True,
+            True,
+            0,
+        )
+        assert (
+            conn.execute("SELECT description FROM conversations WHERE id = 'group:ops'").fetchone()[
+                0
+            ]
+            == "operations"
+        )
+        assert conn.execute("SELECT count(*) FROM federation_outbox").fetchone()[0] == 0
+        indexes = {
+            row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'index'")
+        }
+        assert {"federation_pending_metadata", "federation_pending_edit"} <= indexes
+        metadata_plan = " ".join(
+            str(row[3])
+            for row in conn.execute(
+                "EXPLAIN QUERY PLAN DELETE FROM federation_outbox"
+                " WHERE peer = 'studio' AND operation = 'group_metadata'"
+                " AND json_extract(payload, '$.group.id') = ?",
+                (instance_id,),
+            )
+        )
+        assert "federation_pending_metadata" in metadata_plan
+        edit_plan = " ".join(
+            str(row[3])
+            for row in conn.execute(
+                "EXPLAIN QUERY PLAN SELECT 1 FROM federation_outbox AS earlier"
+                " WHERE earlier.peer = 'studio' AND earlier.operation = 'group_edit'"
+                " AND json_extract(earlier.payload, '$.group.id') = ?"
+                " AND earlier.seq < 10",
+                (instance_id,),
+            )
+        )
+        assert "federation_pending_edit" in edit_plan
+        traced: list[str] = []
+        conn.set_trace_callback(traced.append)
+        try:
+            next_work(conn, "studio", ())
+        finally:
+            conn.set_trace_callback(None)
+        (next_work_sql,) = [sql for sql in traced if "FROM federation_outbox AS q" in sql]
+        next_work_plan = "\n".join(
+            str(row[3]) for row in conn.execute(f"EXPLAIN QUERY PLAN {next_work_sql}")
+        )
+        assert next_work_plan.count("federation_pending_membership") == 2
+        assert "federation_pending_edit" in next_work_plan
+        assert bump_metadata_revision(conn, group) == 1
+        set_metadata_revision(conn, group, 4)
+        updated = group_by_id(conn, instance_id)
+        assert updated is not None and updated.metadata_revision == 4
+        with pytest.raises(sqlite3.IntegrityError, match="CHECK"):
+            set_metadata_revision(conn, group, -1)
+        with pytest.raises(CallboardError) as caught:
+            migrate(conn, MIGRATIONS[:22])
+        assert caught.value.code == "schema_too_new"
 
 
 def test_a_version_16_store_read_only_resolves_ids_to_themselves(tmp_path: Path) -> None:

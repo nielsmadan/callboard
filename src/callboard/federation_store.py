@@ -1,23 +1,27 @@
 import json
 import sqlite3
-from collections.abc import Sequence
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
 from time import time
-from typing import cast
+from typing import Literal, assert_never, cast
 
 from callboard.errors import CallboardError
 from callboard.federation_wire import DELIVER_DM, READ_ACK, Origin, ReadAck, decode_origin
 from callboard.group_wire import (
     GROUP_CHANGE,
+    GROUP_EDIT,
     GROUP_EVENT,
+    GROUP_METADATA,
     GROUP_READ,
     GROUP_REPORT,
     GROUP_SUBMIT,
     MEMBERSHIP_ENDED_UNCONFIRMED,
     MESSAGE_DELETED,
     MESSAGE_DELETED_UNCONFIRMED,
+    EditAction,
     GroupKey,
     GroupMembership,
+    GroupMetadata,
     GroupRead,
     GroupReport,
     wire_name,
@@ -65,7 +69,18 @@ class MembershipRejection:
     error: str
 
 
-def membership_rejection(work: Work, error: str) -> MembershipRejection | None:
+def _rejection_group_name(conn: sqlite3.Connection, group: Mapping[str, str]) -> str:
+    row = conn.execute(
+        "SELECT conversation_id FROM group_instances WHERE id = ?", (group["id"],)
+    ).fetchone()
+    return (
+        str(row["conversation_id"]) if row is not None else f"group:{group['home']}/{group['name']}"
+    )
+
+
+def membership_rejection(
+    conn: sqlite3.Connection, work: Work, error: str
+) -> MembershipRejection | None:
     if work.request.operation != GROUP_CHANGE:
         return None
     payload = work.request.payload
@@ -74,8 +89,60 @@ def membership_rejection(work: Work, error: str) -> MembershipRejection | None:
     return MembershipRejection(
         origin.id,
         cast(str, payload["action"]),
-        f"group:{group['home']}/{group['name']}",
+        _rejection_group_name(conn, group),
         cast(str, payload["target"]),
+        error,
+    )
+
+
+@dataclass(frozen=True)
+class EditRejection:
+    id: str
+    action: EditAction
+    group: str
+    error: str
+    name: str | None = None
+
+
+def edit_rejection(conn: sqlite3.Connection, work: Work, error: str) -> EditRejection | None:
+    if work.request.operation != GROUP_EDIT:
+        return None
+    payload = work.request.payload
+    origin = decode_origin(payload["origin"])
+    group = cast(dict[str, str], payload["group"])
+    conversation_id = _rejection_group_name(conn, group)
+    raw_action = payload["action"]
+    action: EditAction
+    if raw_action == "rename":
+        action = "rename"
+    elif raw_action == "describe":
+        action = "describe"
+    else:
+        raise CallboardError(f"unexpected group edit action '{raw_action}'", code="internal_error")
+    raw_name = payload.get("name")
+    name = (
+        f"{group['home']}/{raw_name}" if action == "rename" and isinstance(raw_name, str) else None
+    )
+    return EditRejection(origin.id, action, conversation_id, error, name)
+
+
+@dataclass(frozen=True)
+class MetadataRejection:
+    group: str
+    name: str
+    error: str
+
+
+def metadata_rejection(
+    conn: sqlite3.Connection, work: Work, error: str
+) -> MetadataRejection | None:
+    if work.request.operation != GROUP_METADATA:
+        return None
+    payload = work.request.payload
+    group = cast(dict[str, str], payload["group"])
+    return MetadataRejection(
+        _rejection_group_name(conn, group),
+        cast(str, payload["name"]),
         error,
     )
 
@@ -225,6 +292,36 @@ def enqueue_relay(
     _enqueue(conn, machine, _QueuedRequest(peer, request, delivery, relay=True))
 
 
+def cancel_group_metadata(conn: sqlite3.Connection, group: GroupKey, peer: str) -> None:
+    conn.execute(
+        """DELETE FROM federation_outbox
+           WHERE peer = ? AND operation = 'group_metadata'
+             AND json_extract(payload, '$.group.id') = ?""",
+        (peer, group.id),
+    )
+
+
+def enqueue_metadata(
+    conn: sqlite3.Connection,
+    machine: str,
+    peer: str,
+    metadata: GroupMetadata,
+    *,
+    lane: Literal["normal", "relay", "progress"] = "normal",
+) -> None:
+    request = metadata.request()
+    encode_request(machine, request.operation, request.payload)
+    cancel_group_metadata(conn, metadata.group, peer)
+    if lane == "progress":
+        enqueue_progress(conn, machine, peer, request)
+    elif lane == "relay":
+        enqueue_relay(conn, machine, peer, request)
+    elif lane == "normal":
+        enqueue(conn, machine, peer, request)
+    else:
+        assert_never(lane)
+
+
 def enqueue_progress(conn: sqlite3.Connection, machine: str, peer: str, request: Request) -> None:
     encode_request(machine, request.operation, request.payload)
     _insert_work(conn, _QueuedRequest(peer, request), _payload_json(request))
@@ -264,12 +361,23 @@ def enqueue_reads(
 
 
 def next_work(
-    conn: sqlite3.Connection, peer: str, attempted: Sequence[int], *, receipts: bool | None = None
+    conn: sqlite3.Connection,
+    peer: str,
+    attempted: Sequence[int],
+    *,
+    receipts: bool | None = None,
+    skip_operations: Collection[str] = (),
 ) -> Work | None:
     lane = ""
     if receipts is not None:
         operator = "IN" if receipts else "NOT IN"
         lane = f"AND q.operation {operator} ('{READ_ACK}', '{GROUP_READ}', '{GROUP_REPORT}')"
+    skipped = (
+        "AND q.operation NOT IN (SELECT value FROM json_each(:skip))" if skip_operations else ""
+    )
+    params: dict[str, object] = {"peer": peer, "attempted": json.dumps(list(attempted))}
+    if skip_operations:
+        params["skip"] = json.dumps(sorted(skip_operations))
     row = conn.execute(
         f"""SELECT q.*, coalesce(parent.state, pending.submission) AS parent_state
            FROM federation_outbox AS q
@@ -278,7 +386,8 @@ def next_work(
              ON parent.message_id = m.parent_id AND parent.recipient = q.recipient
            LEFT JOIN group_posts AS pending
              ON q.submission IS NOT NULL AND pending.message_id = m.parent_id
-           WHERE q.peer = ? {lane} AND q.seq NOT IN (SELECT value FROM json_each(?))
+           WHERE q.peer = :peer {lane} {skipped}
+             AND q.seq NOT IN (SELECT value FROM json_each(:attempted))
              AND (q.operation != 'group_event' OR q.message_id IS NULL OR NOT EXISTS (
                SELECT 1 FROM group_posts AS post
                JOIN group_audience AS a ON a.message_id = post.message_id AND a.handle = q.recipient
@@ -290,8 +399,23 @@ def next_work(
                  AND json_extract(grant.payload, '$.revision') = +a.revision
                WHERE post.message_id = q.message_id
              ))
+             AND (q.operation != 'group_metadata' OR NOT EXISTS (
+               SELECT 1 FROM federation_outbox AS grant
+               WHERE grant.peer = q.peer
+                 AND grant.operation = 'group_membership'
+                 AND json_extract(grant.payload, '$.active') = 1
+                 AND json_extract(grant.payload, '$.group.id') = json_extract(q.payload, '$.group.id')
+                 AND +grant.deferrals <= q.deferrals
+             ))
+             AND (q.operation != 'group_edit' OR NOT EXISTS (
+               SELECT 1 FROM federation_outbox AS earlier
+               WHERE earlier.peer = q.peer
+                 AND earlier.operation = 'group_edit'
+                 AND json_extract(earlier.payload, '$.group.id') = json_extract(q.payload, '$.group.id')
+                 AND earlier.seq < q.seq
+             ))
            ORDER BY q.deferrals, q.seq LIMIT 1""",  # noqa: S608
-        (peer, json.dumps(attempted)),
+        params,
     ).fetchone()
     if row is None:
         return None
@@ -333,7 +457,8 @@ def repair_missing_admission(conn: sqlite3.Connection, work: Work) -> None:
     with durable_write(conn):
         row = conn.execute(
             """SELECT q.peer, q.recipient, g.id, g.home, g.name, g.version, g.remote_open,
-                      c.created_by, c.created_at, m.revision
+                      g.conversation_id, g.metadata_revision,
+                      c.name AS current_name, c.description, c.created_by, c.created_at, m.revision
                FROM federation_outbox AS q
                JOIN group_posts AS p USING (message_id)
                JOIN group_instances AS g ON g.id = p.instance_id
@@ -365,11 +490,46 @@ def repair_missing_admission(conn: sqlite3.Connection, work: Work) -> None:
             row["created_at"],
         )
         enqueue_progress(conn, group.home, row["peer"], grant.request())
+        revision = int(row["metadata_revision"])
+        if revision == 0 and (
+            row["description"] is not None or row["conversation_id"] != group.reference(group.home)
+        ):
+            revision = int(
+                conn.execute(
+                    "UPDATE group_instances SET metadata_revision = metadata_revision + 1"
+                    " WHERE id = ? RETURNING metadata_revision",
+                    (group.id,),
+                ).fetchone()[0]
+            )
+        if revision > 0:
+            current_name = row["current_name"] or row["conversation_id"].removeprefix("group:")
+            metadata = GroupMetadata(group, revision, current_name, row["description"])
+            enqueue_metadata(conn, group.home, row["peer"], metadata, lane="progress")
 
 
 def queued_count(conn: sqlite3.Connection, peer: str) -> int:
     return int(
         conn.execute("SELECT count(*) FROM federation_outbox WHERE peer = ?", (peer,)).fetchone()[0]
+    )
+
+
+def has_queued_work(
+    conn: sqlite3.Connection, peer: str, *, skip_operations: Collection[str] = ()
+) -> bool:
+    if not skip_operations:
+        return (
+            conn.execute(
+                "SELECT 1 FROM federation_outbox WHERE peer = ? LIMIT 1", (peer,)
+            ).fetchone()
+            is not None
+        )
+    return (
+        conn.execute(
+            "SELECT 1 FROM federation_outbox"
+            " WHERE peer = ? AND operation NOT IN (SELECT value FROM json_each(?)) LIMIT 1",
+            (peer, json.dumps(sorted(skip_operations))),
+        ).fetchone()
+        is not None
     )
 
 

@@ -54,7 +54,7 @@ sent cb_e89d41083252 to group:release (mentions @utu)
 
 `group add` and `group remove` change members; `group join <name>` works for members and for
 newcomers to an `--open` group; `group leave <name>` removes you. `group info`, `group describe`
-and `group rename` (the old name keeps working) need membership; the last two, a local group.
+and `group rename` (the old name keeps working) need membership; on remote groups, the last two queue at home.
 
 ## Mail
 
