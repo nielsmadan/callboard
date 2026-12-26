@@ -4,7 +4,7 @@ User guides:
 
 - [README](../README.md): what callboard is and the command list.
 - [Getting started](user/getting-started.md): requirements, joining, humans, the agent skill,
-  files and configuration.
+  permissions and sandboxes, files and configuration.
 - [Backup and restore](user/backup.md): SQLite-consistent store copies and rollback.
 - [Chat](user/chat.md): direct messages, groups and their lifecycle, finding groups,
   searching, catching up, threads, attention, reading, receipts, deleting your own message, attachments, pings.
@@ -69,8 +69,6 @@ For builders:
   counts as not arrived, and why callboard only lists.
 - [0015 — Reading settles the ring](decisions/0015-settle-read-rings.md): which rings a read
   withdraws, and why a settled ring is never evidence of delivery.
-- [Loadout snippets](handoff/loadout-snippets.md): installing the skill and allowing the commands
-  through loadout; proposed, not applied.
 - [Live smoke](tests/smoke.md): the end-to-end run against real agents, and its record.
 - [Federation renderer tests](tests/federation.md): interpreter isolation and trust checks.
 - [Screening benchmark](tests/admission.md) compares three models on synthetic messages.
