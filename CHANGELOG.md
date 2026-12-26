@@ -6,6 +6,19 @@ User-facing changes to callboard. While it is on `0.x`, a minor release may brea
 Don't edit this file by hand or add an `Unreleased` section; `curtains` refuses to release while
 one is present.
 
+## 0.6.0 - 2026-12-26
+
+### Features
+
+- Delete one message with a recorded reason (#14)
+- List direct messages that never reached their agent (#16)
+- Allow message deletion without screening (#19)
+
+### Fixes
+
+- Read message text from stdin when TEXT is a dash (#15)
+- Stop ringing agents for messages they have already read (#18)
+
 ## 0.5.0 - 2026-12-22
 
 ### Features
