@@ -404,11 +404,12 @@ def history(
     *,
     anchor: str | None = None,
 ) -> tuple[Conversation, list[Message], bool]:
-    found, _ = _history_access(conn, conversation_id, caller)
+    current = canonical_id(conn, conversation_id)
+    found, _ = _history_access(conn, current, caller, conversation_id)
     rows, more = _fetch(
         conn,
         _HISTORY,
-        {"conversation": conversation_id, "caller": caller, "anchor": anchor},
+        {"conversation": current, "caller": caller, "anchor": anchor},
         filters,
         limit,
     )

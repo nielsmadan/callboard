@@ -207,12 +207,21 @@ A `failed` result has an `error` with `kind`, `code` and `message`.
 
 When there is outbox activity or work remains, the peer result also has `outbox` counts.
 `completed` is the number of acknowledgements settled, `failed` counts work that settled
-with a failure, and `queued` is the number of remaining work items. A batch that stops on
-an exchange error can also have `outbox.error`, with `kind`, `code` and `message`.
+with a failure, and `queued` is the number of remaining work items. A batch that hits an
+exchange error — stopping the batch, or deferring `group_edit` or `group_metadata` while
+receiver screening is unavailable — can also have `outbox.error`, with `kind`, `code` and
+`message`.
 When the home permanently refuses queued membership changes, `outbox.membership_rejections`
 lists the refused requests from this batch. Each entry has the request `id`, the `action`
 (`join`, `add` or `remove`), the qualified `group` and `target`, and the refusal code in
-`error`. Check worker logs for rejections handled by the worker.
+`error`. When the home permanently refuses queued group renames or descriptions,
+`outbox.edit_rejections` lists them with `id`, `action` (`rename` or `describe`), `group`,
+`error`, and `name` (the qualified target name for `rename`, or `null` for `describe`).
+When a replica permanently refuses a `group_metadata` update (for example with `group_conflict`
+because the replica still holds that name under another conversation or alias),
+`outbox.metadata_rejections` lists it with `group`, `name` (the refused target name) and
+`error`; rename the group to another name to clear the conflict. Description text is never
+included in any rejection list. Check worker logs for rejections handled by the worker.
 
 `notifications` counts pending remote notices that Bellhop accepted or refused, and is
 present if that count is positive or notice attempts produced warnings. A queued item can
@@ -258,6 +267,23 @@ Here the directory refresh succeeded and the home refused a queued edit.
       "membership_rejections": [
         {"id": "9c026dc0f2d3464eb6c0c4288fb63846", "action": "add", "group": "group:laptop/ops",
          "target": "laptop/ghost", "error": "unknown_handle"}
+      ]
+    }}
+ ], "warnings": []}
+```
+
+A refused queued rename appears in `outbox.edit_rejections`:
+
+```json
+{"schema_version": 1, "status": "error", "exit_code": 1,
+ "error": {"code": "federation_failed", "message": "could not complete federation sync"},
+ "peers": [
+   {"peer": "laptop", "status": "refreshed", "last_refresh": "2026-12-26T19:05:33Z",
+    "participants": 1, "outbox": {
+      "completed": 0, "failed": 1, "queued": 0,
+      "edit_rejections": [
+        {"id": "41d8f20e0783479ab32c808bdb1908d3", "action": "rename",
+         "group": "group:laptop/ship2", "error": "group_exists", "name": "laptop/taken"}
       ]
     }}
  ], "warnings": []}
@@ -365,6 +391,16 @@ description over 1,000 characters is `usage` (exit 2); one that screening flags 
 `screening_rejected` (exit 1) and is not stored. `rename` returns the new id as `conversation`,
 the id the caller named as `previous` and every former id of the group, sorted, as `aliases`. A
 name that is taken or reserved by another group's former name is `group_exists` (exit 1).
+
+On a remote group, both commands queue the change at its home and return `queued: true` and the
+request `id` (`new_name` is the qualified target name for `rename`, and `description` is the
+cleaned text or `null` for `describe`). Match any later refusal by `id` in
+`outbox.edit_rejections` or worker logs.
+
+```json
+{"schema_version": 1, "status": "ok", "warnings": [], "conversation": "group:laptop/release", "description": "cut and tag 0.2", "queued": true, "id": "60a7e2c38bbf42b48f86307306e6cd3c"}
+{"schema_version": 1, "status": "ok", "warnings": [], "conversation": "group:laptop/release", "new_name": "laptop/ship2", "queued": true, "id": "17e18e55262344c88a7b94acf173c989"}
+```
 
 ## `callboard group info <name> --json`
 

@@ -35,20 +35,16 @@ from callboard.cli.rendering import (
 from callboard.config import Federation
 from callboard.conversations import (
     active_members,
-    aliases_of,
     attention_settings,
+    canonical_id,
     clean_description,
     delete_group,
     group_id,
     group_info,
     list_groups,
     members,
-    rename_group,
-    require_free_name,
-    require_group_member,
     require_member,
     require_participants,
-    set_description,
     visible_group_name,
 )
 from callboard.errors import CallboardError
@@ -61,9 +57,14 @@ from callboard.groups import (
     MembershipResult,
     PostContext,
     change_group,
+    describe_group,
+    describe_screening_target,
     group_peer,
+    rename_group,
+    rename_target_name,
     send_to_group,
     start_group,
+    start_screening_target,
 )
 from callboard.identity import require_human, running_routes, validate_handle, validate_target
 from callboard.jsonout import ok_payload
@@ -300,10 +301,6 @@ def _group_recipients(conn: sqlite3.Connection, draft: Message, *, attached: boo
         ]
 
 
-def _current_name(conn: sqlite3.Connection, name: str, caller: str) -> str:
-    return name if "/" in name else visible_group_name(conn, name, caller)
-
-
 def _here_routes(reach: Broadcast | None, bell: Caller) -> tuple[frozenset[str], list[str]]:
     if reach != "here":
         return frozenset(), []
@@ -331,7 +328,7 @@ def _group_send(args: argparse.Namespace, runtime: Runtime) -> int:
     config = settings(runtime)
     bell = bellhop(runtime, config)
     with as_caller(args, runtime, bell) as (conn, caller):
-        name = _current_name(conn, name, caller.handle)
+        name = visible_group_name(conn, name, caller.handle)
         reach = broadcast(body)
         running, lookup = _here_routes(None if "/" in name else reach, bell)
         paused = time.monotonic()
@@ -379,23 +376,19 @@ def _group_create(args: argparse.Namespace, runtime: Runtime) -> int:
     if not handles and not (args.open or args.remote_open):
         raise CallboardError("group create needs --members or --open", code="usage")
     description = clean_description(args.description)
-    if description is not None and (args.remote_open or any("/" in item for item in handles)):
-        raise CallboardError(
-            "--description works only on groups never shared with paired machines", code="usage"
-        )
+    wanted = NewGroup(name, args.project, args.open, args.remote_open, description)
     config = settings(runtime)
     with (
         as_caller(args, runtime, bellhop(runtime, config)) as (conn, caller),
         group_attachment_guard(runtime),
     ):
         if description is not None:
-            everyone = sorted({caller.handle, *handles})
             with read_transaction(conn):
-                require_participants(conn, everyone)
-                require_free_name(conn, name)
-            attempt = draft_of(f"group:{name}", caller.handle, description, None, runtime)
-            screen_text(conn, attempt, everyone, config, runtime, "description")
-        wanted = NewGroup(name, args.project, args.open, args.remote_open, description)
+                target = start_screening_target(
+                    conn, wanted, caller.handle, handles, config.federation
+                )
+            attempt = draft_of(target.conversation_id, caller.handle, description, None, runtime)
+            screen_text(conn, attempt, target.recipients, config, runtime, "description")
         created, everyone = start_group(
             conn, wanted, caller, handles, runtime.clock(), config.federation
         )
@@ -427,10 +420,7 @@ def _join_key(name: str, federation: Federation | None, cached: GroupKey | None)
         )
     peer = group_peer(federation, host)
     try:
-        key = wire_group(exchange(peer, federation.machine, GROUP_LOOKUP, {"name": group}), host)
-        if key.name != group:
-            raise ExchangeError("protocol", "group lookup returned a different group")
-        return key
+        return wire_group(exchange(peer, federation.machine, GROUP_LOOKUP, {"name": group}), host)
     except ExchangeError as error:
         if cached is not None and error.kind in ("dial", "timeout"):
             return cached
@@ -448,14 +438,14 @@ def _group_change(args: argparse.Namespace, runtime: Runtime) -> int:
     action: Change = args.action
     config = settings(runtime)
     with as_caller(args, runtime, bellhop(runtime, config)) as (conn, caller):
-        name = _current_name(conn, name, caller.handle)
+        name = visible_group_name(conn, name, caller.handle)
         alias = f"group:{name}"
         target = caller.handle if action == "join" else validate_target(args.handle)
         join = None
         if action == "join" and "/" in name and caller.handle not in members(conn, alias):
             if config.federation is not None:
                 check_machine(conn, config.federation.machine)
-            current = current_group(conn, alias)
+            current = current_group(conn, canonical_id(conn, alias))
             cached = (
                 current.key
                 if current is not None and current.remote_open and not current.retired
@@ -518,12 +508,12 @@ def _group_list(args: argparse.Namespace, runtime: Runtime) -> int:
     return 0
 
 
-def _local_group(name: str) -> str:
+def _group_target(name: str) -> str:
     return f"group:{validate_target(name, 'group')}"
 
 
 def _group_info(args: argparse.Namespace, runtime: Runtime) -> int:
-    shown = _local_group(args.name)
+    shown = _group_target(args.name)
     with as_caller(args, runtime, bellhop(runtime, settings(runtime))) as (conn, caller):
         info = group_info(conn, shown, caller.handle)
     emit(ok_payload({"group": group_info_json(info)}), group_info_lines(info), json_mode=args.json)
@@ -532,7 +522,7 @@ def _group_info(args: argparse.Namespace, runtime: Runtime) -> int:
 
 def _group_remove(args: argparse.Namespace, runtime: Runtime) -> int:
     if args.force:
-        return _group_delete(args, runtime, _local_group(args.name))
+        return _group_delete(args, runtime, _group_target(args.name))
     if args.handle is None:
         raise CallboardError(
             "group remove needs HANDLE, or --force to delete the group", code="usage"
@@ -559,7 +549,7 @@ def _group_leave(args: argparse.Namespace, runtime: Runtime) -> int:
     name = validate_target(args.name, "group")
     config = settings(runtime)
     with as_caller(args, runtime, bellhop(runtime, config)) as (conn, caller):
-        name = _current_name(conn, name, caller.handle)
+        name = visible_group_name(conn, name, caller.handle)
         requested = MembershipRequest(name, caller, "remove", caller.handle, runtime.clock(), None)
         with nullcontext() if "/" in name else group_attachment_guard(runtime):
             result = change_group(conn, requested, config.federation)
@@ -577,40 +567,70 @@ def _group_leave(args: argparse.Namespace, runtime: Runtime) -> int:
 
 
 def _group_rename(args: argparse.Namespace, runtime: Runtime) -> int:
-    shown = _local_group(args.name)
-    new_name = validate_handle(args.new_name, "group")
-    with as_caller(args, runtime, bellhop(runtime, settings(runtime))) as (conn, caller):
-        previous = group_id(conn, shown.removeprefix("group:"))
-        renamed = rename_group(conn, shown, new_name, caller.handle)
-        aliases = aliases_of(conn, [renamed])[renamed]
-    payload = ok_payload({"conversation": renamed, "previous": previous, "aliases": list(aliases)})
+    shown = _group_target(args.name)
+    new_name = rename_target_name(shown, args.new_name)
+    config = settings(runtime)
+    with as_caller(args, runtime, bellhop(runtime, config)) as (conn, caller):
+        result = rename_group(conn, shown, caller.handle, new_name, config.federation)
+    if result.queued_id is not None:
+        payload = ok_payload(
+            {
+                "conversation": result.conversation_id,
+                "new_name": result.new_name,
+                "queued": True,
+                "id": result.queued_id,
+            }
+        )
+        line = f"queued rename for {result.conversation_id} to group:{result.new_name}"
+        emit(payload, [line], json_mode=args.json)
+        return 0
+    payload = ok_payload(
+        {
+            "conversation": result.conversation_id,
+            "previous": result.previous,
+            "aliases": list(result.aliases),
+        }
+    )
     line = (
-        f"{renamed} already has that name"
-        if renamed == previous
-        else f"renamed {previous} to {renamed}; {previous} still resolves"
+        f"{result.conversation_id} already has that name"
+        if result.conversation_id == result.previous
+        else f"renamed {result.previous} to {result.conversation_id};"
+        f" {result.previous} still resolves"
     )
     emit(payload, [line], json_mode=args.json)
     return 0
 
 
 def _group_describe(args: argparse.Namespace, runtime: Runtime) -> int:
-    shown = _local_group(args.name)
+    shown = _group_target(args.name)
     description = clean_description(args.text)
     config = settings(runtime)
     with as_caller(args, runtime, bellhop(runtime, config)) as (conn, caller):
-        with read_transaction(conn):
-            current = group_id(conn, shown.removeprefix("group:"))
-            require_group_member(conn, current, caller.handle, shown)
-            recipients = members(conn, current)
         if description is not None:
-            attempt = draft_of(current, caller.handle, description, None, runtime)
-            screen_text(conn, attempt, recipients, config, runtime, "description")
-        current = set_description(conn, shown, caller.handle, description)
-    payload = ok_payload({"conversation": current, "description": description})
+            with read_transaction(conn):
+                target = describe_screening_target(conn, shown, caller.handle, config.federation)
+            attempt = draft_of(target.conversation_id, caller.handle, description, None, runtime)
+            screen_text(conn, attempt, target.recipients, config, runtime, "description")
+        result = describe_group(conn, shown, caller.handle, description, config.federation)
+    if result.queued_id is not None:
+        payload = ok_payload(
+            {
+                "conversation": result.conversation_id,
+                "description": result.description,
+                "queued": True,
+                "id": result.queued_id,
+            }
+        )
+        line = f"queued describe for {result.conversation_id}"
+        emit(payload, [line], json_mode=args.json)
+        return 0
+    payload = ok_payload(
+        {"conversation": result.conversation_id, "description": result.description}
+    )
     line = (
-        f"cleared the description of {current}"
-        if description is None
-        else f"described {current}: {one_line(description)}"
+        f"cleared the description of {result.conversation_id}"
+        if result.description is None
+        else f"described {result.conversation_id}: {one_line(result.description)}"
     )
     emit(payload, [line], json_mode=args.json)
     return 0

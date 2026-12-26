@@ -6,6 +6,7 @@ from typing import Literal, Protocol
 ADMIN_BODY_LIMIT = 65_536
 ADMIN_STATUS_LIMIT = 200
 AWAY_NOTE_LIMIT = 1_000
+DESCRIPTION_LIMIT = 1_000
 MAX_AWAY = timedelta(days=365)
 STAMP = "%Y-%m-%dT%H:%M:%SZ"
 MAX_SEQ = 2**63 - 1

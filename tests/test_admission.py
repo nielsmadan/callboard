@@ -10,12 +10,20 @@ import pytest
 
 from callboard.cli.admin import json_formats, text_formats
 from callboard.config import Config
-from callboard.conversations import add_member, remove_member, rename_group
+from callboard.conversations import add_member, remove_member
+from callboard.groups import rename_group
 from callboard.models import SCREENING_SUBJECT_WARNING, SCREENING_WARNING
 from callboard.observe import batch
-from callboard.paths import attachments_dir, store_path
+from callboard.paths import attachments_dir, config_path, store_path
 from callboard.security import ScreenResult
-from callboard.store import MIGRATIONS, connect, migrate, open_readonly, schema_version
+from callboard.store import (
+    MIGRATIONS,
+    connect,
+    migrate,
+    open_readonly,
+    pin_machine,
+    schema_version,
+)
 from helpers import CLOCK, Callboard, FakeBellhop, audit, enable, rows, seed
 
 pytestmark = pytest.mark.usefixtures("ringing")
@@ -682,6 +690,7 @@ def test_descriptions_are_checked_before_screening(cb: Callboard, scorer: Path) 
         cb("--as", "enki", "group", "create", "ops", "--open", "--description", "standup"),
         cb("--as", "enki", "group", "create", "new", "--members", "ghost", "--description", "x"),
         cb("--as", "enki", "group", "create", "new", "--open", "--description", long),
+        cb("--as", "enki", "group", "create", "fed", "--remote-open", "--description", "shared"),
     ]
     assert [(result.code, result.err) for result in outcomes] == [
         (3, "callboard: no conversation group:ops\n"),
@@ -689,9 +698,86 @@ def test_descriptions_are_checked_before_screening(cb: Callboard, scorer: Path) 
         (1, "callboard: group:ops already exists\n"),
         (3, "callboard: no participant 'ghost'\n"),
         (2, "callboard: description is 1001 characters; the limit is 1000\n"),
+        (2, "callboard: configure federation before using a federated group\n"),
     ]
+    too_many = ",".join(f"m{i}" for i in range(64))
+    oversized = cb(
+        "--as",
+        "enki",
+        "group",
+        "create",
+        "big",
+        "--remote-open",
+        "--members",
+        too_many,
+        "--description",
+        "too many",
+    )
+    assert (oversized.code, oversized.err) == (
+        1,
+        "callboard: a shared group can have at most 64 members\n",
+    )
     assert not scorer.with_name("scored.json").exists()
     assert audit(cb) == []
+
+
+def test_federated_group_create_checks_peer_and_machine_before_screening(
+    cb: Callboard, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seed(("enki", "enki"))
+    screen_calls: list[tuple[object, ...]] = []
+
+    def fail_if_called(*args: object) -> ScreenResult:
+        screen_calls.append(args)
+        raise AssertionError("screen should not be called")
+
+    monkeypatch.setattr("callboard.cli.context.screen", fail_if_called)
+    enable(Path("unused"))
+    key = tmp_path / "studio.key"
+    pins = tmp_path / "studio.pins"
+    key.touch(mode=0o600)
+    pins.touch(mode=0o600)
+    config = config_path(os.environ)
+    config.write_text(
+        config.read_text(encoding="utf-8")
+        + '\n[federation]\nmachine = "laptop"\n'
+        + '[federation.peers.studio]\nuser = "tester"\naddresses = ["127.0.0.1"]\nport = 22\n'
+        + f"identity_file = {json.dumps(str(key))}\nknown_hosts_file = {json.dumps(str(pins))}\n",
+        encoding="utf-8",
+    )
+    unknown_peer = cb(
+        "--as",
+        "enki",
+        "group",
+        "create",
+        "fed",
+        "--members",
+        "unknown/alice",
+        "--description",
+        "shared",
+    )
+    assert (unknown_peer.code, unknown_peer.err) == (
+        3,
+        "callboard: unknown federation peer 'unknown'\n",
+    )
+    with closing(connect(store_path(os.environ))) as conn:
+        pin_machine(conn, "other")
+    mismatch = cb(
+        "--as",
+        "enki",
+        "group",
+        "create",
+        "fed",
+        "--remote-open",
+        "--description",
+        "shared",
+    )
+    assert (mismatch.code, mismatch.err) == (
+        2,
+        "callboard: federation machine is pinned to 'other'; configured 'laptop'\n",
+    )
+    assert screen_calls == []
+    assert rows("SELECT * FROM screening_audit") == []
 
 
 def test_a_rename_during_description_screening_is_followed(
@@ -703,7 +789,9 @@ def test_a_rename_during_description_screening_is_followed(
     def score(_config: Config, *_args: object) -> ScreenResult:
         with closing(connect(store_path(os.environ))) as conn:
             conn.execute("PRAGMA busy_timeout = 0")
-            assert rename_group(conn, "group:ops", "standup", "nanna") == "group:standup"
+            assert rename_group(conn, "group:ops", "nanna", "standup").conversation_id == (
+                "group:standup"
+            )
         return ScreenResult("allow", "test/actual-model", 0.1, None)
 
     monkeypatch.setattr("callboard.cli.context.screen", score)

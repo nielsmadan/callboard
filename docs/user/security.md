@@ -6,8 +6,9 @@ and the provider serving the selected model. This includes messages sent with `-
 A group description set with `group create --description` or `group describe` is submitted the
 same way, and one that is flagged or rejected is not stored. So is an away note set with
 `callboard away`: a flagged or rejected note is refused, and its audit event names the
-conversation `away:<handle>` with no recipients. Notes and descriptions are screened when they
-are set, so one set while screening was off is not screened later.
+conversation `away:<handle>` with no recipients. Local away notes and local group descriptions are
+screened when set, so one set while screening was off is not screened locally later; federated group
+descriptions are still screened by each receiving machine that has screening enabled.
 A written reason given to `callboard delete <id>` or `callboard admin delete <id>` is submitted too,
 without the message it is about. Anything but an allow refuses the deletion, and so does disabled
 screening. Its audit event names the conversation `deletion:<message-id>` with no recipients. Pass
@@ -15,7 +16,10 @@ screening. Its audit event names the conversation `deletion:<message-id>` with n
 is off as well as when it is on.
 Attachment contents stay on the machine. Text or secrets pasted into a body are submitted.
 Check the routing and retention settings on the OpenRouter account before enabling it.
-Each receiving machine applies its own screening configuration to incoming federated messages.
+Each receiving machine applies its own screening configuration to incoming federated messages and
+group descriptions: a flagged or rejected remote `group describe` (`group_edit`) is refused at the
+home without storing it, and on a replica receiving `group_metadata` a refused description is
+audited as a rejection and not stored while any rename still applies.
 Invitation bodies stay in the local Callboard store and Bellhop delivers a pointer.
 
 ## Set up Camlock

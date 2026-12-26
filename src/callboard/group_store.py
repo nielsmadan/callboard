@@ -70,6 +70,7 @@ class GroupInstance:
     remote_open: bool
     retired: bool
     shared: bool = True
+    metadata_revision: int = 0
 
 
 @dataclass(frozen=True)
@@ -86,13 +87,20 @@ class GroupPlacement:
 
 
 def instance_of(row: sqlite3.Row) -> GroupInstance:
+    columns = row.keys()
     return GroupInstance(
         GroupKey(row["home"], row["name"], row["id"], row["version"]),
         row["conversation_id"],
         bool(row["remote_open"]),
         bool(row["retired"]),
         bool(row["shared"]),
+        int(row["metadata_revision"]) if "metadata_revision" in columns else 0,
     )
+
+
+def group_by_id(conn: sqlite3.Connection, instance_id: str) -> GroupInstance | None:
+    row = conn.execute("SELECT * FROM group_instances WHERE id = ?", (instance_id,)).fetchone()
+    return None if row is None else instance_of(row)
 
 
 def current_group(conn: sqlite3.Connection, conversation_id: str) -> GroupInstance | None:
@@ -106,8 +114,9 @@ def current_group(conn: sqlite3.Connection, conversation_id: str) -> GroupInstan
 def add_instance(conn: sqlite3.Connection, group: GroupInstance) -> None:
     key = group.key
     conn.execute(
-        "INSERT INTO group_instances (id, conversation_id, home, name, version, remote_open, shared)"
-        " VALUES (?, ?, ?, ?, ?, ?, ?)",
+        "INSERT INTO group_instances"
+        " (id, conversation_id, home, name, version, remote_open, shared, metadata_revision)"
+        " VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
         (
             key.id,
             group.conversation_id,
@@ -116,7 +125,25 @@ def add_instance(conn: sqlite3.Connection, group: GroupInstance) -> None:
             key.version,
             int(group.remote_open),
             int(group.shared),
+            group.metadata_revision,
         ),
+    )
+
+
+def bump_metadata_revision(conn: sqlite3.Connection, group: GroupInstance) -> int:
+    return int(
+        conn.execute(
+            "UPDATE group_instances SET metadata_revision = metadata_revision + 1"
+            " WHERE id = ? RETURNING metadata_revision",
+            (group.key.id,),
+        ).fetchone()[0]
+    )
+
+
+def set_metadata_revision(conn: sqlite3.Connection, group: GroupInstance, revision: int) -> None:
+    conn.execute(
+        "UPDATE group_instances SET metadata_revision = ? WHERE id = ?",
+        (revision, group.key.id),
     )
 
 

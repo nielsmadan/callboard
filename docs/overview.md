@@ -69,6 +69,13 @@ For builders:
   counts as not arrived, and why callboard only lists.
 - [0015 — Reading settles the ring](decisions/0015-settle-read-rings.md): which rings a read
   withdraws, and why a settled ring is never evidence of delivery.
+- [0016 — Renaming and describing shared groups](decisions/0016-shared-group-rename-describe.md):
+  immutable `GroupKey` identity, `group_edit` and `group_metadata` wire operations, outbox
+  replacement, deferral for older peers, receiver description screening, and the schema v23
+  upgrade. In the code, `groups.rename_group` and `groups.describe_group` handle
+  local, home and remote edits; `federation_store.enqueue_metadata` keeps only the newest
+  pending update per peer and group; `conversations.repoint_group` moves the conversation and
+  `group_instances.conversation_id` together.
 - [Live smoke](tests/smoke.md): the end-to-end run against real agents, and its record.
 - [Federation renderer tests](tests/federation.md): interpreter isolation and trust checks.
 - [Screening benchmark](tests/admission.md) compares three models on synthetic messages.

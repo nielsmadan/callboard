@@ -388,6 +388,18 @@ def test_history_caps_delivery_details_across_a_full_page_of_existing_reports(
 
 
 @pytest.mark.usefixtures("scenario")
+def test_message_status_follows_a_renamed_group_alias(cb: Callboard) -> None:
+    msg_id = page(cb, "group:ops")["messages"][0]["id"]
+    assert cb("admin", "delete", msg_id, "--no-reason", "--acknowledge-operator").code == 0
+    assert cb("--as", "enki", "group", "rename", "ops", "crew").code == 0
+    via_alias = cb("admin", "message-status", "group:ops", msg_id, "--json")
+    assert (via_alias.code, via_alias.err) == (0, "")
+    assert [(item["id"], item["conversation_id"]) for item in via_alias.json()["updates"]] == [
+        (msg_id, "group:crew")
+    ]
+
+
+@pytest.mark.usefixtures("scenario")
 def test_history_text_points_at_older_messages(cb: Callboard) -> None:
     lines = (
         "#3  cb_000000000003  2026-11-14T09:00:00Z  niels (reply to cb_000000000002): on it\n"

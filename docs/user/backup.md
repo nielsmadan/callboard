@@ -65,7 +65,7 @@ and retain any data-directory trace logs separately if needed.
 
 ## Restore for rollback
 
-Schema 22 cannot be read by any Callboard released before it, including 0.3.0, 0.4.0 and 0.5.0, and
+Schema 23 cannot be read by any Callboard released before it, including 0.3.0, 0.4.0, 0.5.0 and 0.6.0, and
 the upgrade is one-way. Upgrade every executable that opens the store together. Restoring the pre-upgrade copy
 loses database and attachment changes made after that copy. A backup from before redaction can
 restore the original message body. So can one from before `callboard delete <id>`, and it drops the record of

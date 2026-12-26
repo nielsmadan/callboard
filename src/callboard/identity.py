@@ -26,30 +26,34 @@ from callboard.bellhop_client import (
 from callboard.codes import USAGE_EXIT
 from callboard.errors import CallboardError
 from callboard.models import BellhopSession, LiveSession, Participant
-from callboard.refs import NAME, NAME_LIMIT, is_target_name
+from callboard.refs import validate_handle, validate_target
 from callboard.store import participant, participants_with_route
 
+__all__ = [
+    "JOIN_HINT",
+    "caller_session",
+    "contact_inventory",
+    "identity_source",
+    "join_whoami",
+    "live_routes",
+    "live_sessions",
+    "native_route",
+    "participant_for_session",
+    "reclaimable",
+    "require_human",
+    "resolve_caller",
+    "route_inventory",
+    "route_of",
+    "running_routes",
+    "session_handles",
+    "session_routes",
+    "validate_handle",
+    "validate_target",
+    "verified_routes",
+    "whoami",
+]
+
 JOIN_HINT = "run: callboard join <handle>"
-
-
-def validate_handle(handle: str, source: str = "handle") -> str:
-    if NAME.fullmatch(handle) is None:
-        raise CallboardError(
-            f"{source} '{handle}' is not a valid handle; use up to {NAME_LIMIT} lowercase"
-            " letters, digits, '_' and '-', starting with a letter or digit",
-            code="usage",
-        )
-    return handle
-
-
-def validate_target(handle: str, source: str = "handle") -> str:
-    if is_target_name(handle):
-        return handle
-    if "/" not in handle:
-        return validate_handle(handle, source)
-    raise CallboardError(
-        f"{source} '{handle}' is not a valid target; use handle or machine/handle", code="usage"
-    )
 
 
 def _bellhop(name: str, caller: Caller) -> dict[str, object]:

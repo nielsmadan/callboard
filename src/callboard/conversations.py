@@ -14,10 +14,11 @@ from callboard.models import (
     Participant,
     attention_level,
 )
+from callboard.models import DESCRIPTION_LIMIT as _DESCRIPTION_LIMIT
 from callboard.refs import dm_id, ref_of
 from callboard.store import addressable_participant, has_aliases, read_transaction, write
 
-DESCRIPTION_LIMIT = 1_000
+DESCRIPTION_LIMIT = _DESCRIPTION_LIMIT
 
 
 def conversation_of(row: sqlite3.Row) -> Conversation:
@@ -44,7 +45,7 @@ def conversation(conn: sqlite3.Connection, conversation_id: str) -> Conversation
 def canonical_id(conn: sqlite3.Connection, conversation_id: str) -> str:
     if conversation(conn, conversation_id) is not None or not has_aliases(conn):
         return conversation_id
-    return _reserved(conn, conversation_id) or conversation_id
+    return reserved_for(conn, conversation_id) or conversation_id
 
 
 def group_id(conn: sqlite3.Connection, name: str) -> str:
@@ -180,7 +181,7 @@ def clean_description(description: str | None) -> str | None:
     return clean_text(description, "description", DESCRIPTION_LIMIT)
 
 
-def _reserved(conn: sqlite3.Connection, conversation_id: str) -> str | None:
+def reserved_for(conn: sqlite3.Connection, conversation_id: str) -> str | None:
     row = conn.execute(
         "SELECT conversation_id FROM conversation_aliases WHERE alias = ?", (conversation_id,)
     ).fetchone()
@@ -201,8 +202,16 @@ def require_free_name(conn: sqlite3.Connection, name: str) -> None:
     conversation_id = f"group:{name}"
     if conversation(conn, conversation_id) is not None:
         raise _name_taken(conversation_id)
-    if _reserved(conn, conversation_id) is not None:
+    if reserved_for(conn, conversation_id) is not None:
         raise _name_reserved(name)
+
+
+def require_rename_target(conn: sqlite3.Connection, current: str, new_name: str) -> None:
+    new_id = f"group:{new_name}"
+    if conversation(conn, new_id) is not None:
+        raise _name_taken(new_id)
+    if reserved_for(conn, new_id) not in (None, current):
+        raise _name_reserved(new_name)
 
 
 def create_group(
@@ -376,28 +385,20 @@ REPOINT_CONVERSATION = (
     "UPDATE members SET conversation_id = ? WHERE conversation_id = ?",
     "UPDATE messages SET conversation_id = ? WHERE conversation_id = ?",
     "UPDATE conversation_aliases SET conversation_id = ? WHERE conversation_id = ?",
+    "UPDATE group_instances SET conversation_id = ? WHERE conversation_id = ?",
 )
 
 
-def rename_group(conn: sqlite3.Connection, conversation_id: str, new_name: str, caller: str) -> str:
+def repoint_group(conn: sqlite3.Connection, current: str, new_name: str) -> str:
     new_id = f"group:{new_name}"
-    with write(conn):
-        current = canonical_id(conn, conversation_id)
-        require_group_member(conn, current, caller, conversation_id)
-        _require_local_group(conn, current, "group rename")
-        if new_id == current:
-            return current
-        if conversation(conn, new_id) is not None:
-            raise _name_taken(new_id)
-        if _reserved(conn, new_id) not in (None, current):
-            raise _name_reserved(new_name)
-        conn.execute("PRAGMA defer_foreign_keys = ON")
-        conn.execute(
-            "UPDATE conversations SET id = ?, name = ? WHERE id = ?", (new_id, new_name, current)
-        )
-        for statement in REPOINT_CONVERSATION:
-            conn.execute(statement, (new_id, current))
-        conn.execute("DELETE FROM conversation_aliases WHERE alias = ?", (new_id,))
+    conn.execute("PRAGMA defer_foreign_keys = ON")
+    conn.execute(
+        "UPDATE conversations SET id = ?, name = ? WHERE id = ?", (new_id, new_name, current)
+    )
+    for statement in REPOINT_CONVERSATION:
+        conn.execute(statement, (new_id, current))
+    conn.execute("DELETE FROM conversation_aliases WHERE alias = ?", (new_id,))
+    if current != new_id:
         conn.execute(
             "INSERT INTO conversation_aliases (alias, conversation_id) VALUES (?, ?)",
             (current, new_id),
@@ -405,16 +406,12 @@ def rename_group(conn: sqlite3.Connection, conversation_id: str, new_name: str, 
     return new_id
 
 
-def set_description(
-    conn: sqlite3.Connection, conversation_id: str, caller: str, description: str | None
-) -> str:
-    text = clean_description(description)
-    with write(conn):
-        current = canonical_id(conn, conversation_id)
-        require_group_member(conn, current, caller, conversation_id)
-        _require_local_group(conn, current, "group describe")
-        conn.execute("UPDATE conversations SET description = ? WHERE id = ?", (text, current))
-    return current
+def update_description(
+    conn: sqlite3.Connection, conversation_id: str, description: str | None
+) -> None:
+    conn.execute(
+        "UPDATE conversations SET description = ? WHERE id = ?", (description, conversation_id)
+    )
 
 
 def delete_group(conn: sqlite3.Connection, conversation_id: str) -> int:

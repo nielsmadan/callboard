@@ -9,7 +9,7 @@ from collections.abc import Callable, Mapping
 from contextlib import closing, nullcontext
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
-from typing import Protocol
+from typing import Protocol, assert_never
 
 from callboard.bellhop_client import Caller, caller_for
 from callboard.cli.context import bellhop, settings
@@ -27,6 +27,7 @@ from callboard.federation import (
     receive_read_ack,
 )
 from callboard.federation_store import (
+    EditRejection,
     check_screening_refusal,
     find_origin,
     reserve_intake,
@@ -43,15 +44,25 @@ from callboard.federation_wire import (
     decode_read_ack,
     fingerprint,
 )
+from callboard.group_store import prior_change
 from callboard.group_wire import (
     GROUP_OPERATIONS,
+    GroupEdit,
     GroupEvent,
     GroupExchange,
+    GroupMetadata,
     GroupSubmission,
     decode_group,
     group_accepted,
 )
-from callboard.groups import GroupReceiver, group_lookup, group_screening_destination, receive_group
+from callboard.groups import (
+    GroupReceiver,
+    edit_screening_destination,
+    group_lookup,
+    group_screening_destination,
+    metadata_screening_destination,
+    receive_group,
+)
 from callboard.jsonout import ok_payload
 from callboard.models import AuditOutcome, Message, RosterEntry, Runtime
 from callboard.paths import (
@@ -81,6 +92,7 @@ from callboard.store import (
     pin_machine,
     read_transaction,
     replace_peer_snapshot,
+    screening_refusal,
     worker_lock,
 )
 from callboard.transport import (
@@ -214,17 +226,37 @@ def _outbox_fields(drained: DrainResult) -> dict[str, object]:
         "failed": drained.failed,
         "queued": drained.remaining,
     }
-    if drained.error is not None:
-        fields["error"] = _error_details(drained.error)
+    outbox_error = drained.error or drained.deferred_error
+    if outbox_error is not None:
+        fields["error"] = _error_details(outbox_error)
     if drained.membership_rejections:
         fields["membership_rejections"] = [asdict(item) for item in drained.membership_rejections]
+    if drained.edit_rejections:
+        fields["edit_rejections"] = [asdict(item) for item in drained.edit_rejections]
+    if drained.metadata_rejections:
+        fields["metadata_rejections"] = [asdict(item) for item in drained.metadata_rejections]
     return fields
+
+
+def _format_edit_rejection(peer: str, item: EditRejection) -> str:
+    if item.action == "rename":
+        return f"{peer} outbox: rename {item.group} to group:{item.name} ({item.id}): {item.error}"
+    if item.action == "describe":
+        return f"{peer} outbox: describe {item.group} ({item.id}): {item.error}"
+    assert_never(item.action)
 
 
 def _rejection_lines(peer: str, drained: DrainResult) -> list[str]:
     return [
-        f"{peer} outbox: {item.action} {item.target} in {item.group} ({item.id}): {item.error}"
-        for item in drained.membership_rejections
+        *(
+            f"{peer} outbox: {item.action} {item.target} in {item.group} ({item.id}): {item.error}"
+            for item in drained.membership_rejections
+        ),
+        *(_format_edit_rejection(peer, item) for item in drained.edit_rejections),
+        *(
+            f"{peer} outbox: metadata {item.group} (name {item.name}): {item.error}"
+            for item in drained.metadata_rejections
+        ),
     ]
 
 
@@ -303,17 +335,22 @@ def _sync_peer(
         drained = drain_peer(
             conn, machine, peer, send, budget=DrainBudget(limit if acquired else 0)
         )
-    if drained.completed or drained.failed or drained.remaining or drained.error is not None:
+    outbox_error = drained.error or drained.deferred_error
+    if drained.completed or drained.failed or drained.remaining or outbox_error is not None:
         result["outbox"] = _outbox_fields(drained)
         lines.append(
             f"{peer.name} outbox: {drained.completed} completed, {drained.failed} failed,"
             f" {drained.remaining} queued"
         )
     diagnostics.extend(_rejection_lines(peer.name, drained))
+    if drained.deferred_error is not None and (
+        drained.error is None or drained.error.code != drained.deferred_error.code
+    ):
+        diagnostics.append(f"{peer.name} outbox: {drained.deferred_error}")
     if drained.error is not None:
         diagnostics.append(f"{peer.name} outbox: {drained.error}")
     return SyncResult(
-        result, lines, diagnostics, failed or drained.failed > 0 or drained.error is not None
+        result, lines, diagnostics, failed or drained.failed > 0 or outbox_error is not None
     )
 
 
@@ -395,6 +432,7 @@ class PeerSchedule:
     backoff: float = 0
     roster_backoff: float = 0
     receipts_next: bool = False
+    cooldown_until: tuple[tuple[str, float], ...] = ()
 
     @property
     def next_due(self) -> float:
@@ -448,10 +486,18 @@ def _worker_peer(
     receipts_next = scheduled.receipts_next
     backoff = 0.0
     again = False
+    now_t = now()
+    active_cooldown = {
+        operation: until for operation, until in scheduled.cooldown_until if until > now_t
+    }
     try:
         with outbox_lock(paths.store, peer.name, checked=True) as acquired:
             start_by = now() + (OUTBOX_SECONDS - EXCHANGE_SECONDS)
-            budget = DrainBudget(WORKER_BATCH if acquired else 0, lambda: now() <= start_by)
+            budget = DrainBudget(
+                WORKER_BATCH if acquired else 0,
+                lambda: now() <= start_by,
+                frozenset(active_cooldown),
+            )
             drained = drain_peer(
                 conn,
                 machine,
@@ -461,13 +507,21 @@ def _worker_peer(
                 receipts_next=receipts_next,
             )
         receipts_next = drained.receipts_next
+        if drained.cooldown_operations:
+            until = now() + MAX_BACKOFF_SECONDS
+            for operation in drained.cooldown_operations:
+                active_cooldown[operation] = until
         for line in _rejection_lines(peer.name, drained):
             report(line)
+        if drained.deferred_error is not None and (
+            drained.error is None or drained.error.code != drained.deferred_error.code
+        ):
+            report(f"{peer.name} outbox: {drained.deferred_error}")
         if drained.error is not None:
             raise drained.error
         if drained.failed:
             report(f"{peer.name}: {drained.failed} exchanges permanently rejected")
-        if acquired and drained.remaining:
+        if acquired and drained.actionable_remaining:
             again = bool(drained.completed or drained.failed)
             if not again:
                 backoff = _backoff(scheduled.backoff)
@@ -479,6 +533,7 @@ def _worker_peer(
         due=now() + (0.0 if again else backoff or POLL_SECONDS),
         backoff=backoff,
         receipts_next=receipts_next,
+        cooldown_until=tuple(sorted(active_cooldown.items())),
     )
 
 
@@ -787,6 +842,158 @@ def _receive_message(conn: sqlite3.Connection, event: IncomingMessage, inbound: 
         )
 
 
+@dataclass(frozen=True)
+class _DescriptionRefusal:
+    kind: Refusal
+    code: str
+    outcome: AuditOutcome
+    attempt_id: str
+
+
+def _screen_description(
+    text: str, attempt_key: str, inbound: Inbound
+) -> _DescriptionRefusal | None:
+    try:
+        result = screen(_screen_config(inbound), None, text, (), inbound.runtime.env)
+    except CallboardError as error:
+        if error.code == "screening_input_too_large":
+            return _DescriptionRefusal(
+                "rejected",
+                "screening_input_too_large",
+                AuditOutcome("error", error_code=error.code),
+                attempt_key,
+            )
+        return _DescriptionRefusal(
+            "temporary",
+            "screening_unavailable",
+            AuditOutcome("error", error_code=error.code),
+            f"cb_{inbound.runtime.token()}",
+        )
+    if result.action in ("flag", "reject"):
+        return _DescriptionRefusal(
+            "rejected",
+            "screening_rejected",
+            AuditOutcome("reject", result.model, result.score, result.category),
+            attempt_key,
+        )
+    return None
+
+
+def _description_draft(
+    refusal: _DescriptionRefusal,
+    conversation_id: str,
+    sender: str,
+    text: str,
+    inbound: Inbound,
+) -> Message:
+    return Message(refusal.attempt_id, conversation_id, sender, text, None, inbound.runtime.clock())
+
+
+def _screen_group_edit(
+    conn: sqlite3.Connection, event: GroupEdit, inbound: Inbound, *, has_space: bool
+) -> bool:
+    if (
+        not inbound.config.security.enabled
+        or event.action != "describe"
+        or event.description is None
+    ):
+        return False
+    request = event.request()
+    digest = fingerprint(request)
+    with durable_write(conn):
+        check_screening_refusal(conn, digest)
+        target = (
+            None
+            if prior_change(conn, event.origin) is not None
+            else edit_screening_destination(conn, event)
+        )
+        if target is None:
+            return False
+        reserve_intake(conn, request, inbound.peer, has_space=has_space)
+    refusal = _screen_description(event.description, screening_attempt_id(digest), inbound)
+    if refusal is not None:
+        draft = _description_draft(
+            refusal, target.conversation_id, event.actor, event.description, inbound
+        )
+        with durable_write(conn):
+            check_screening_refusal(conn, digest)
+            applied = prior_change(conn, event.origin) is not None
+            if not applied:
+                insert_audit(conn, draft, target.recipients, refusal.outcome)
+        if not applied:
+            raise ExchangeError(
+                refusal.kind, "receiver screening refused the description", code=refusal.code
+            )
+    return True
+
+
+def _receive_group_edit(conn: sqlite3.Connection, event: GroupEdit, inbound: Inbound) -> None:
+    has_space = _intake_space(inbound.store)
+    intake_reserved = _screen_group_edit(conn, event, inbound, has_space=has_space)
+    receive_group(
+        conn,
+        event,
+        GroupReceiver(
+            inbound.federation,
+            inbound.peer,
+            f"cb_{inbound.runtime.token()}",
+            inbound.runtime.clock(),
+            intake_space=has_space,
+            intake_reserved=intake_reserved,
+        ),
+    )
+
+
+def _screen_group_metadata(
+    conn: sqlite3.Connection, event: GroupMetadata, inbound: Inbound, *, has_space: bool
+) -> tuple[bool, bool]:
+    if not inbound.config.security.enabled or event.description is None:
+        return False, False
+    request = event.request()
+    attempt_key = screening_attempt_id(fingerprint(request))
+    with durable_write(conn):
+        target = metadata_screening_destination(conn, event, inbound.federation.machine)
+        if target is None:
+            return False, False
+        reserve_intake(conn, request, inbound.peer, has_space=has_space)
+        if screening_refusal(conn, attempt_key) is not None:
+            return True, True
+    refusal = _screen_description(event.description, attempt_key, inbound)
+    if refusal is None:
+        return True, False
+    draft = _description_draft(
+        refusal, target.conversation_id, event.group.home, event.description, inbound
+    )
+    with durable_write(conn):
+        if refusal.kind == "temporary" or screening_refusal(conn, attempt_key) is None:
+            insert_audit(conn, draft, target.recipients, refusal.outcome)
+    if refusal.kind == "temporary":
+        raise ExchangeError("temporary", "receiver screening unavailable", code=refusal.code)
+    return True, True
+
+
+def _receive_group_metadata(
+    conn: sqlite3.Connection, event: GroupMetadata, inbound: Inbound
+) -> None:
+    has_space = _intake_space(inbound.store)
+    intake_reserved, description_refused = _screen_group_metadata(
+        conn, event, inbound, has_space=has_space
+    )
+    receive_group(
+        conn,
+        event,
+        GroupReceiver(
+            inbound.federation,
+            inbound.peer,
+            f"cb_{inbound.runtime.token()}",
+            inbound.runtime.clock(),
+            intake_space=has_space,
+            intake_reserved=intake_reserved,
+            description_refused=description_refused,
+        ),
+    )
+
+
 def _handle_request(inbound: Inbound, request: Request) -> dict[str, object]:
     machine = inbound.federation.machine
     peer = inbound.peer
@@ -812,6 +1019,10 @@ def _handle_request(inbound: Inbound, request: Request) -> dict[str, object]:
             check_machine(conn, machine)
             if isinstance(event, (Direct, GroupSubmission, GroupEvent)):
                 _receive_message(conn, event, inbound)
+            elif isinstance(event, GroupEdit):
+                _receive_group_edit(conn, event, inbound)
+            elif isinstance(event, GroupMetadata):
+                _receive_group_metadata(conn, event, inbound)
             elif isinstance(event, ReadAck):
                 receive_read_ack(conn, peer, event)
             elif event is None:

@@ -334,7 +334,8 @@ def message_statuses(
 ) -> tuple[MessageUpdate, ...] | None:
     with read_transaction(conn):
         scope = _Scope(conn)
-        if _visible_conversation(conn, scope, conversation_id) is None:
+        current = canonical_id(conn, conversation_id)
+        if _visible_conversation(conn, scope, current) is None:
             return None
         if not scope.revisioned:
             return ()
@@ -346,7 +347,7 @@ def message_statuses(
                 {scope.group_placement}
                 WHERE m.conversation_id = :conversation AND {scope.visible_message}
                 ORDER BY m.seq""",
-            {"ids": json.dumps(list(dict.fromkeys(message_ids))), "conversation": conversation_id},
+            {"ids": json.dumps(list(dict.fromkeys(message_ids))), "conversation": current},
         ).fetchall()
         return _updates(conn, scope, selected)
 

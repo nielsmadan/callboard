@@ -345,14 +345,12 @@ def history(args: argparse.Namespace, runtime: Runtime) -> int:
         if isinstance(ref, ConversationRef):
             shown = ref.conversation_id
             conversation_id, anchor = canonical_id(conn, shown), None
-            if conversation_id != shown:
-                require_member(conn, conversation_id, caller.handle, shown)
         else:
             where, found = require_message(conn, ref.message_id, caller.handle)
-            conversation_id, anchor = where.id, found.id
+            shown, conversation_id, anchor = where.id, where.id, found.id
         filters = _filters(conn, args, caller.handle, conversation_id)
         conversation, items, more = history_of(
-            conn, conversation_id, args.limit, caller.handle, filters, anchor=anchor
+            conn, shown, args.limit, caller.handle, filters, anchor=anchor
         )
         files = attachments_of(conn, [item.id for item in items])
         threads = thread_summaries(conn, [item.id for item in items], caller.handle)

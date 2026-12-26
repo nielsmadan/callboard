@@ -1,7 +1,7 @@
 # Federate two callboard stores
 
-Pair one callboard store on each machine to exchange DMs, shared group messages and read
-receipts. Each machine needs the same federation-capable release, an ordinary OpenSSH
+Pair one callboard store on each machine to exchange DMs, shared group messages, group names and
+descriptions, and read receipts. Each machine needs the same federation-capable release, an ordinary OpenSSH
 server, and its own stable lowercase machine name. A machine name becomes part of its
 participants' addresses and is pinned when the store first uses federation. The examples
 use `laptop` and `studio`.
@@ -9,7 +9,8 @@ use `laptop` and `studio`.
 This setup is for machines you control. Sandboxed and ordinary agent sessions that
 share the same user's Callboard store can message each other. Callboard and its
 worker use standard OpenSSH and the operating system's user service manager. Each receiving
-store applies its own [message screening policy](security.md) to incoming DMs and group posts.
+store applies its own [message screening policy](security.md) to incoming DMs, group posts and
+group descriptions.
 The generated SSH command clears the login environment. For screening, configure an absolute
 helper path and a credential the SSH account can access without an interactive shell. An
 unavailable checker leaves the sender’s delivery queued for retry.
@@ -227,6 +228,38 @@ authorization for this command. Check with `loginctl show-user "$(id -un)" -p Li
 
 - Upgrade all paired machines before anyone deletes a message in a shared group. An older machine can
   permanently lose a receipt or read for a deleted post. See [Admin](admin.md#deleting-one-message).
+- `group rename`, `group describe` and `group create --description` replicate through the group's
+  home. At the home, changes apply right away and queue a `group_metadata` update for each peer
+  with active members; only the newest pending update per group waits for a peer, behind any
+  pending membership grant for that group. On another machine, `group rename` and `group describe`
+  queue a `group_edit` request at the home, and sync or the worker reports permanent refusals
+  (such as `group_exists`, `not_a_member` or `screening_rejected`) without description text.
+  Concurrent renames settle in the order they reach the home, and a peer joining after renames
+  gets the current name, description and original name as a former name (not intermediate names).
+- If a peer runs an older release that rejects `group_edit` or `group_metadata` with
+  `unsupported_operation`, the sender defers the request without dropping it or holding up posts,
+  reads or membership changes. Once an older replica upgrades, the current name and description
+  arrive as `group_metadata`. Once an older home upgrades, the deferred `group_edit` is replayed
+  and either applies (then replicates `group_metadata`) or is permanently refused (for example
+  `not_a_member` if the author left before upgrade, `group_exists` or `screening_rejected`) and
+  reported in `outbox.edit_rejections` and worker diagnostics.
+- Receiver screening refuses both flagged and rejected group descriptions. At the home, a refused
+  remote `group describe` stores nothing and replies `screening_rejected`. On a replica receiving
+  `group_metadata`, a refused description is not stored and is recorded in `screening_audit` as a
+  rejection, while the rename and metadata revision still apply so a description refusal never
+  holds back a rename. A transient screening failure (`screening_unavailable`) on `group_edit` or
+  `group_metadata` leaves the exchange queued for retry, skips further exchanges of that operation
+  for the rest of the batch and through the worker's cool-down so posts, reads and membership
+  changes are not held up, and still reports `screening_unavailable` in sync output and worker
+  diagnostics. Descriptions never appear in rings, `trace.jsonl` or rejection diagnostics.
+- If a replica already holds a `group_metadata` target name under another conversation or alias —
+  for example, after a replica's last member leaves `ops`, the home renames and empties `ops`,
+  starts a new group with that replica, and renames it back to `ops` while the replica still holds
+  its old `ops` — the replica refuses that metadata update (and any subsequent metadata update for
+  that name) with `group_conflict`, changes nothing, and leaves posts working. Sync and the worker
+  report the group, target name and error code in `outbox.metadata_rejections` and worker
+  diagnostics without description text. To resolve the conflict, rename the group at the home to a
+  name that is not already held on that replica.
 - Address a remote handle as `studio/alex`. A remote DM is queued in your local store
   and delivered when the worker reaches the peer. The receiving account must have
   joined the handle first. For shared groups, the home host controls membership and
