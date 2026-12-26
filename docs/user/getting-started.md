@@ -147,6 +147,18 @@ The bundled skill, `skills/callboard/SKILL.md` (in the wheel as `callboard/_skil
 tells an agent when and how to use callboard. Copy or link that directory into your agent's
 skills folder, for example `~/.claude/skills/callboard` for Claude Code or
 `~/.agents/skills/callboard` for Codex, OpenCode and Pi.
+Copy it again after an upgrade that changes the skill; a link stays current.
+
+If your agent asks before it runs a command, allow `callboard` and `bellhop` in its permission
+settings. Agents run `bellhop inbox` themselves to read held pings. The `bellhop` processes that
+callboard starts need no entry.
+
+An agent in a sandbox needs to:
+
+- read and write callboard's data directory, and read its config file (both [below](#files-and-configuration))
+- read the files it sends with `--attach`, and write the path it gives to `attachment get --out`
+- reach what `bellhop` needs, because callboard runs it inside the same sandbox:
+  [Running bellhop inside a sandbox](https://github.com/nielsmadan/bellhop/blob/main/docs/user/sandboxing.md)
 
 ## Files and configuration
 
