@@ -822,8 +822,8 @@ adds a warning (here nanna is an agent with a route). Once bellhop is back on `P
 
 ```
 $ callboard --as enki dm nanna "are you there?"
-callboard: ping nanna for cb_36790a564ee8: bellhop not found on PATH
-sent cb_36790a564ee8 to @nanna
+callboard: ring not sent for nanna (cb_6ba211edd76f); message stored: bellhop not found on PATH
+sent cb_6ba211edd76f to @nanna
 
 ```
 

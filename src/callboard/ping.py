@@ -14,6 +14,7 @@ from callboard.bellhop_client import (
     COMMAND_SECONDS,
     TEXT_LIMIT,
     BellhopDeadlineExpired,
+    BellhopNotStarted,
     BellhopTimeout,
     Caller,
     Reply,
@@ -354,38 +355,143 @@ def _same_session(message: object, identifier: str) -> bool:
     )
 
 
+def _ring_subject(ring: Ring) -> str:
+    return f"{one_line(ring.recipient)} ({ring.message_id})"
+
+
+def _stored_note(ring: Ring) -> str:
+    if ring.message_id.startswith("delete:"):
+        return ""
+    return "; invitation stored" if ring.session_only else "; message stored"
+
+
+def _ring_line(status: str, ring: Ring, detail: str, *, note_stored: bool = False) -> str:
+    note = _stored_note(ring) if note_stored else ""
+    return f"{status} for {_ring_subject(ring)}{note}: {detail}"
+
+
+def _ring_warnings(status: str, ring: Ring, items: Sequence[str]) -> tuple[str, ...]:
+    target = _ring_subject(ring)
+    return tuple(f"{status} for {target}; warning: {item}" for item in items)
+
+
+def _from_error_reply(
+    ring: Ring,
+    reply: Reply,
+    stored: BellhopMessage | None,
+    raw_warnings: tuple[str, ...],
+) -> Rung:
+    detail = f"bellhop send: {error_message(reply.payload)}"
+    if stored is not None:
+        if stored.state == "failed":
+            return Rung(
+                ring,
+                stored,
+                True,
+                (
+                    _ring_line("ring failed", ring, detail, note_stored=True),
+                    *_ring_warnings("ring failed", ring, raw_warnings),
+                ),
+            )
+        return Rung(
+            ring,
+            stored,
+            False,
+            (
+                _ring_line(
+                    f"ring outcome unclear (bellhop state {stored.state})",
+                    ring,
+                    detail,
+                    note_stored=True,
+                ),
+                *_ring_warnings("ring outcome unclear", ring, raw_warnings),
+            ),
+        )
+    code = error_code(reply.payload)
+    if code == "usage":
+        return Rung(
+            ring,
+            None,
+            False,
+            (
+                _ring_line("ring not sent", ring, f"{detail}; {MISMATCH}", note_stored=True),
+                *_ring_warnings("ring not sent", ring, raw_warnings),
+            ),
+        )
+    if code in REFUSED_CODES:
+        return Rung(
+            ring,
+            None,
+            True,
+            (
+                _ring_line("ring failed", ring, detail, note_stored=True),
+                *_ring_warnings("ring failed", ring, raw_warnings),
+            ),
+        )
+    return Rung(
+        ring,
+        None,
+        False,
+        (
+            _ring_line("ring outcome unclear", ring, detail, note_stored=True),
+            *_ring_warnings("ring outcome unclear", ring, raw_warnings),
+        ),
+    )
+
+
 def _from_reply(ring: Ring, reply: Reply) -> Rung:
     message = reply.payload.get("message")
     stored = parse_message(message)
-    who = f"ping {one_line(ring.recipient)} for {ring.message_id}"
-    passed_on = tuple(
-        f"{who}: bellhop send: {item}"
-        for item in warnings_of(reply.payload)
-        if not item.startswith(ROUTINE_WARNINGS)
+    raw_warnings = tuple(
+        item for item in warnings_of(reply.payload) if not item.startswith(ROUTINE_WARNINGS)
     )
     if ring.session_only and stored is not None and not _same_session(message, ring.route):
-        return Rung(ring, None, True, (f"{who}: bellhop resolved a different target", *passed_on))
-    if reply.payload.get("status") == "ok":
-        if stored is None:
-            return Rung(ring, None, False, (f"{who}: bellhop send returned no message",))
-        held = (
-            (f"{who}: held by bellhop; no usable route for {ring.level}",)
-            if _held(ring, stored)
-            else ()
+        return Rung(
+            ring,
+            None,
+            True,
+            (
+                _ring_line(
+                    "ring failed", ring, "bellhop resolved a different target", note_stored=True
+                ),
+                *_ring_warnings("ring failed", ring, raw_warnings),
+            ),
         )
-        failed = (
-            (f"{who}: bellhop send: {shortened(stored.detail or 'failed', TEXT_LIMIT)}",)
-            if stored.state == "failed"
-            else ()
+    if reply.payload.get("status") != "ok":
+        return _from_error_reply(ring, reply, stored, raw_warnings)
+    if stored is None:
+        return Rung(
+            ring,
+            None,
+            False,
+            (
+                _ring_line(
+                    "ring outcome unclear",
+                    ring,
+                    "bellhop send returned no message",
+                    note_stored=True,
+                ),
+            ),
         )
-        return Rung(ring, stored, stored.state == "failed", (*held, *failed, *passed_on))
-    reason = (f"{who}: bellhop send: {error_message(reply.payload)}", *passed_on)
-    if stored is not None:
-        return Rung(ring, stored, stored.state == "failed", reason)
-    if error_code(reply.payload) == "usage":
-        mismatch = f"{who}: bellhop send: {error_message(reply.payload)}; {MISMATCH}"
-        return Rung(ring, None, False, (mismatch, *passed_on))
-    return Rung(ring, None, error_code(reply.payload) in REFUSED_CODES, reason)
+    held = (
+        (_ring_line("ring held by bellhop", ring, f"no usable route for {ring.level}"),)
+        if _held(ring, stored)
+        else ()
+    )
+    if stored.state == "failed":
+        detail = f"bellhop send: {shortened(stored.detail or 'failed', TEXT_LIMIT)}"
+        return Rung(
+            ring,
+            stored,
+            True,
+            (
+                *held,
+                _ring_line("ring failed", ring, detail, note_stored=True),
+                *_ring_warnings("ring failed", ring, raw_warnings),
+            ),
+        )
+    handed = f"ring handed to bellhop ({stored.state})"
+    return Rung(ring, stored, False, (*held, *_ring_warnings(handed, ring, raw_warnings)))
 
 
 def ring_one(
@@ -394,7 +500,6 @@ def ring_one(
     cancel: threading.Event | None = None,
     now: Callable[[], float] = time.monotonic,
 ) -> Rung:
-    who = f"ping {one_line(ring.recipient)} for {ring.message_id}"
     confirm = confirm_seconds(caller.deadline - now())
     try:
         reply = call(
@@ -406,11 +511,38 @@ def ring_one(
             worst=send_worst(ring, confirm),
         )
     except BellhopTimeout as error:
-        return Rung(ring, None, False, (f"{who}: {error}; {OUTCOME_UNKNOWN}",))
+        return Rung(
+            ring,
+            None,
+            False,
+            (
+                _ring_line(
+                    "ring outcome unclear", ring, f"{error}; {OUTCOME_UNKNOWN}", note_stored=True
+                ),
+            ),
+        )
     except BellhopDeadlineExpired as error:
-        return Rung(ring, None, False, (f"{who}: {error}",), attempted=False)
+        return Rung(
+            ring,
+            None,
+            False,
+            (_ring_line("ring not sent", ring, str(error), note_stored=True),),
+            attempted=False,
+        )
+    except BellhopNotStarted as error:
+        return Rung(
+            ring,
+            None,
+            False,
+            (_ring_line("ring not sent", ring, str(error), note_stored=True),),
+        )
     except CallboardError as error:
-        return Rung(ring, None, False, (f"{who}: {error}",))
+        return Rung(
+            ring,
+            None,
+            False,
+            (_ring_line("ring outcome unclear", ring, str(error), note_stored=True),),
+        )
     return _from_reply(ring, reply)
 
 
