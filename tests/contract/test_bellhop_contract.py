@@ -110,6 +110,12 @@ def test_whoami_results_parse_or_map_to_their_error() -> None:
     with pytest.raises(CallboardError) as caught:
         require_ok(Reply(3, _load("whoami-caller-unknown.json")), "whoami")
     assert caught.value.code == "not_in_session"
+    with pytest.raises(CallboardError) as ambiguous:
+        require_ok(Reply(3, _load("whoami-caller-ambiguous.json")), "whoami")
+    assert (ambiguous.value.code, str(ambiguous.value)) == (
+        "identity_ambiguous",
+        "bellhop whoami: the caller runs inside more than one live session",
+    )
 
 
 def test_status_results_parse() -> None:
@@ -121,6 +127,12 @@ def test_status_results_parse() -> None:
     assert warnings_of(real) == ["unknown message id bh_000000000001"]
     assert parse_status(_load("status-confirmed.json"))["bh_000000000001"].state == "confirmed"
     assert parse_status(_load("status-pending.json"))["bh_000000000001"].state == "pending"
+    woken = parse_status(_load("status-woken.json"))["bh_000000000001"]
+    assert (woken.state, woken.detail, arrival(woken)) == (
+        "sent",
+        "started with this prompt",
+        "unproven",
+    )
 
 
 def test_settle_results_parse_and_never_show_that_a_text_arrived() -> None:
