@@ -1,7 +1,14 @@
+import os
+import sqlite3
+from contextlib import closing
+
 import pytest
 
+from callboard.messages import read_conversation, read_message
+from callboard.paths import store_path
+from callboard.store import busy_at_most, open_store
 from callboard.text import visible
-from helpers import Callboard, FakeBellhop, chat_scenario, load_golden, rows
+from helpers import CLOCK, Callboard, FakeBellhop, chat_scenario, load_golden, rows
 
 pytestmark = pytest.mark.usefixtures("ringing")
 
@@ -140,3 +147,79 @@ def test_bodies_show_control_and_direction_characters_escaped_but_keep_lines_and
 )
 def test_line_separators_isolates_and_c1_controls_are_shown_escaped(code: int, escape: str) -> None:
     assert visible(f"a{chr(code)}b\tc\nd") == f"a{escape}b\tc\nd"
+
+
+def test_read_message_peek_reads_committed_snapshot_while_writer_holds_lock() -> None:
+    path = store_path(os.environ)
+    with closing(open_store(path)) as writer, closing(open_store(path)) as reader:
+        assert writer.execute("PRAGMA journal_mode").fetchone()[0].lower() == "wal"
+        writer.execute("BEGIN IMMEDIATE")
+        try:
+            writer.execute(
+                "INSERT INTO messages"
+                " (id, conversation_id, sender, body, parent_id, created_at)"
+                " VALUES (?, ?, ?, ?, ?, ?)",
+                ("cb_000000000099", "dm:enki:nanna", "enki", "uncommitted dm", None, CLOCK),
+            )
+            with busy_at_most(reader, 0.05):
+                where, found, waiting_rings = read_message(
+                    reader, "cb_000000000001", "nanna", CLOCK, peek=True
+                )
+                with pytest.raises(sqlite3.OperationalError, match="locked"):
+                    read_message(reader, "cb_000000000001", "nanna", CLOCK, peek=False)
+            writer.execute("COMMIT")
+        except BaseException:
+            if writer.in_transaction:
+                writer.execute("ROLLBACK")
+            raise
+    assert where.id == "dm:enki:nanna"
+    assert (found.id, found.body) == ("cb_000000000001", "first line\nsecond line")
+    assert waiting_rings == []
+    assert _unread("nanna") == ["cb_000000000001", "cb_000000000002", "cb_000000000003"]
+    assert rows("SELECT id, body FROM messages WHERE id = ?", "cb_000000000099") == [
+        ("cb_000000000099", "uncommitted dm")
+    ]
+
+
+def test_read_conversation_peek_reads_committed_snapshot_while_writer_holds_lock() -> None:
+    path = store_path(os.environ)
+    with closing(open_store(path)) as writer, closing(open_store(path)) as reader:
+        assert writer.execute("PRAGMA journal_mode").fetchone()[0].lower() == "wal"
+        writer.execute("BEGIN IMMEDIATE")
+        try:
+            writer.execute(
+                "INSERT INTO messages"
+                " (id, conversation_id, sender, body, parent_id, created_at)"
+                " VALUES (?, ?, ?, ?, ?, ?)",
+                ("cb_000000000098", "group:ops", "enki", "uncommitted group", None, CLOCK),
+            )
+            writer.execute(
+                "INSERT INTO receipts (message_id, recipient, ping, ping_state, inline, read_at)"
+                " VALUES (?, ?, ?, ?, ?, ?)",
+                ("cb_000000000098", "nanna", "none", None, 0, None),
+            )
+            with busy_at_most(reader, 0.05):
+                found, unread, waiting_rings = read_conversation(
+                    reader, "group:ops", "nanna", CLOCK, peek=True
+                )
+                with pytest.raises(sqlite3.OperationalError, match="locked"):
+                    read_conversation(reader, "group:ops", "nanna", CLOCK, peek=False)
+            writer.execute("COMMIT")
+        except BaseException:
+            if writer.in_transaction:
+                writer.execute("ROLLBACK")
+            raise
+    assert found.id == "group:ops"
+    assert [(item.id, item.body) for item in unread] == [
+        ("cb_000000000002", "@nanna please review")
+    ]
+    assert waiting_rings == []
+    assert _unread("nanna") == [
+        "cb_000000000001",
+        "cb_000000000002",
+        "cb_000000000003",
+        "cb_000000000098",
+    ]
+    assert rows("SELECT id, body FROM messages WHERE id = ?", "cb_000000000098") == [
+        ("cb_000000000098", "uncommitted group")
+    ]

@@ -49,6 +49,7 @@ from callboard.store import (
     durable_write,
     insert_audit,
     participant,
+    read_transaction,
     running_agents,
     write,
 )
@@ -495,7 +496,7 @@ def follow_thread(conn: sqlite3.Connection, message_id: str, caller: str, *, fol
 def read_thread(
     conn: sqlite3.Connection, message_id: str, caller: str, now: str, *, peek: bool
 ) -> ThreadView:
-    with write(conn) if peek else durable_write(conn):
+    with read_transaction(conn) if peek else durable_write(conn):
         where, found = require_message(conn, message_id, caller)
         root = _shown_root(conn, found, caller)
         params = {"root": root, "conversation_id": where.id, "caller": caller}
@@ -524,7 +525,7 @@ def thread_summaries(
 def read_conversation(
     conn: sqlite3.Connection, conversation_id: str, caller: str, now: str, *, peek: bool
 ) -> tuple[Conversation, list[Message], list[WaitingRing]]:
-    with write(conn) if peek else durable_write(conn):
+    with read_transaction(conn) if peek else durable_write(conn):
         current = canonical_id(conn, conversation_id)
         found, shared = _history_access(conn, current, caller, conversation_id)
         view = _MESSAGE_VIEW if shared else "SELECT m.* FROM messages AS m"
@@ -546,7 +547,7 @@ def read_conversation(
 def read_message(
     conn: sqlite3.Connection, message_id: str, caller: str, now: str, *, peek: bool
 ) -> tuple[Conversation, Message, list[WaitingRing]]:
-    with write(conn) if peek else durable_write(conn):
+    with read_transaction(conn) if peek else durable_write(conn):
         where, found = require_message(conn, message_id, caller)
         waiting_rings = [] if peek else mark_read(conn, [found.id], caller, now)
     return where, found, waiting_rings

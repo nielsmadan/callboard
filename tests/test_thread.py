@@ -1,6 +1,13 @@
+import os
+import sqlite3
+from contextlib import closing
+
 import pytest
 
-from helpers import Callboard, chat_scenario, rows, seed
+from callboard.messages import read_thread
+from callboard.paths import store_path
+from callboard.store import busy_at_most, open_store
+from helpers import CLOCK, Callboard, chat_scenario, rows, seed
 
 pytestmark = pytest.mark.usefixtures("ringing")
 
@@ -88,3 +95,50 @@ def test_a_non_member_cannot_read_a_thread(cb: Callboard, tree: dict[str, str]) 
 def test_an_unknown_message_is_not_found(cb: Callboard, tree: dict[str, str]) -> None:
     result = cb("--as", "nanna", "thread", "cb_0123456789ab", "--json")
     assert (result.code, result.json()["error"]["code"]) == (3, "message_not_found")
+
+
+def test_read_thread_peek_reads_committed_snapshot_while_writer_holds_lock(
+    tree: dict[str, str],
+) -> None:
+    path = store_path(os.environ)
+    with closing(open_store(path)) as writer, closing(open_store(path)) as reader:
+        assert writer.execute("PRAGMA journal_mode").fetchone()[0].lower() == "wal"
+        writer.execute("BEGIN IMMEDIATE")
+        try:
+            writer.execute(
+                "INSERT INTO messages"
+                " (id, conversation_id, sender, body, parent_id, created_at, thread_id)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (
+                    "cb_000000000097",
+                    "group:ops",
+                    "nanna",
+                    "uncommitted reply",
+                    tree["root"],
+                    CLOCK,
+                    tree["root"],
+                ),
+            )
+            with busy_at_most(reader, 0.05):
+                view = read_thread(reader, tree["child"], "enki", CLOCK, peek=True)
+                with pytest.raises(sqlite3.OperationalError, match="locked"):
+                    read_thread(reader, tree["child"], "enki", CLOCK, peek=False)
+            writer.execute("COMMIT")
+        except BaseException:
+            if writer.in_transaction:
+                writer.execute("ROLLBACK")
+            raise
+    assert view.conversation.id == "group:ops"
+    assert view.root == tree["root"]
+    assert [item.id for item in view.messages] == [
+        tree["root"],
+        tree["child"],
+        tree["grandchild"],
+        tree["sibling"],
+    ]
+    assert view.following is True
+    assert view.waiting_rings == []
+    assert _unread("enki") == ["cb_000000000003", tree["child"], tree["grandchild"]]
+    assert rows("SELECT id, body FROM messages WHERE id = ?", "cb_000000000097") == [
+        ("cb_000000000097", "uncommitted reply")
+    ]
