@@ -62,24 +62,7 @@ def test_the_sdist_carries_the_skill_and_the_docs(dist: Path) -> None:
     } <= names
 
 
-def test_helper_wheel_builds_from_the_base_source_archive(dist: Path, tmp_path: Path) -> None:
-    (sdist,) = dist.glob("callboard-*.tar.gz")
-    with tarfile.open(sdist) as archive:
-        archive.extractall(tmp_path, filter="data")
-    (source,) = tmp_path.iterdir()
-    uv = shutil.which("uv", path=ENVIRONMENT.get("PATH"))
-    assert uv is not None
-    out = tmp_path / "dist"
-    built = subprocess.run(
-        [uv, "build", "--out-dir", str(out), str(source / "helpers" / "camlock")],
-        env=ENVIRONMENT,
-        check=False,
-        capture_output=True,
-        text=True,
-        timeout=300,
-    )
-    assert built.returncode == 0, built.stderr
-    (wheel,) = out.glob("callboard_camlock-*.whl")
+def _assert_helper_wheel(wheel: Path) -> None:
     with zipfile.ZipFile(wheel) as archive:
         assert "callboard_camlock/cli.py" in archive.namelist()
         (metadata,) = [name for name in archive.namelist() if name.endswith(".dist-info/METADATA")]
@@ -92,10 +75,108 @@ def test_helper_wheel_builds_from_the_base_source_archive(dist: Path, tmp_path: 
         assert archive.read(license_file) == LICENSE
         (entry_points,) = [name for name in archive.namelist() if name.endswith("entry_points.txt")]
         assert b"callboard-camlock = callboard_camlock.cli:main" in archive.read(entry_points)
-    (helper_sdist,) = out.glob("callboard_camlock-*.tar.gz")
+
+
+@pytest.fixture(scope="module")
+def helper_dist(dist: Path, tmp_path_factory: pytest.TempPathFactory) -> Path:
+    work = tmp_path_factory.mktemp("helper")
+    (sdist,) = dist.glob("callboard-*.tar.gz")
+    with tarfile.open(sdist) as archive:
+        archive.extractall(work, filter="data")
+    (source,) = work.iterdir()
+    uv = shutil.which("uv", path=ENVIRONMENT.get("PATH"))
+    assert uv is not None
+    out = work / "dist"
+    built = subprocess.run(
+        [uv, "build", "--out-dir", str(out), str(source / "helpers" / "camlock")],
+        env=ENVIRONMENT,
+        check=False,
+        capture_output=True,
+        text=True,
+        timeout=300,
+    )
+    assert built.returncode == 0, built.stderr
+    return out
+
+
+def test_helper_wheel_builds_from_the_base_source_archive(helper_dist: Path) -> None:
+    (wheel,) = helper_dist.glob("callboard_camlock-*.whl")
+    _assert_helper_wheel(wheel)
+    (helper_sdist,) = helper_dist.glob("callboard_camlock-*.tar.gz")
     with tarfile.open(helper_sdist) as archive:
         (license_path,) = [name for name in archive.getnames() if name.endswith("/LICENSE")]
         extracted = archive.extractfile(license_path)
         assert extracted is not None
         with extracted:
             assert extracted.read() == LICENSE
+
+
+def test_helper_source_archive_builds_an_installable_wheel(
+    helper_dist: Path, tmp_path: Path
+) -> None:
+    (helper_sdist,) = helper_dist.glob("callboard_camlock-*.tar.gz")
+    uv = shutil.which("uv", path=ENVIRONMENT.get("PATH"))
+    assert uv is not None
+    rebuilt = tmp_path / "wheel"
+    built = subprocess.run(
+        [uv, "build", "--wheel", "--out-dir", str(rebuilt), str(helper_sdist)],
+        env=ENVIRONMENT,
+        check=False,
+        capture_output=True,
+        text=True,
+        timeout=300,
+    )
+    assert built.returncode == 0, built.stderr
+    (wheel,) = rebuilt.glob("callboard_camlock-*.whl")
+    _assert_helper_wheel(wheel)
+
+    env_dir = tmp_path / "venv"
+    venv = subprocess.run(
+        [uv, "venv", "--quiet", "--python", "3.13", str(env_dir)],
+        env=ENVIRONMENT,
+        check=False,
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert venv.returncode == 0, venv.stderr
+    installed = subprocess.run(
+        [
+            uv,
+            "pip",
+            "install",
+            "--quiet",
+            "--no-deps",
+            "--python",
+            str(env_dir / "bin" / "python"),
+            str(wheel),
+        ],
+        env=ENVIRONMENT,
+        check=False,
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert installed.returncode == 0, installed.stderr
+    assert (env_dir / "bin" / "callboard-camlock").is_file()
+    verified = subprocess.run(
+        [
+            str(env_dir / "bin" / "python"),
+            "-I",
+            "-c",
+            (
+                "import importlib.metadata, importlib.util; "
+                "dist = importlib.metadata.distribution('callboard-camlock'); "
+                "assert dist.version; "
+                "assert importlib.util.find_spec('callboard_camlock.cli') is not None; "
+                "assert 'callboard-camlock' in {ep.name for ep in dist.entry_points}"
+            ),
+        ],
+        cwd=tmp_path,
+        env=ENVIRONMENT,
+        check=False,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert verified.returncode == 0, verified.stderr

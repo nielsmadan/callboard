@@ -1,7 +1,9 @@
 import hashlib
 import importlib.util
 import json
+import os
 import re
+import shutil
 import subprocess
 import sys
 import tomllib
@@ -10,6 +12,7 @@ from pathlib import Path
 import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
+JUST = shutil.which("just")
 SCRIPT = ROOT / "scripts" / "release.py"
 SPEC = importlib.util.spec_from_file_location("release_script", SCRIPT)
 assert SPEC is not None
@@ -102,15 +105,25 @@ def test_the_formula_names_the_tagged_archive_and_its_digest(tmp_path: Path) -> 
     assert release.formula_version(rendered) == (9, 8, 7)
 
 
-def test_a_formula_for_a_malformed_tag_is_not_written(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    ("tag", "expected"),
+    [
+        ("v9.8", "canonical"),
+        ("9.8.7", "does not start with v"),
+        ("", "does not start with v"),
+    ],
+)
+def test_a_formula_for_a_malformed_tag_is_not_written(
+    tmp_path: Path, tag: str, expected: str
+) -> None:
     archive = tmp_path / "source.tar.gz"
     archive.write_bytes(b"release source")
     output = tmp_path / "formula.rb"
 
-    result = run("formula", "v9.8", archive, output)
+    result = run("formula", tag, archive, output)
 
     assert result.returncode == 1
-    assert "canonical" in result.stderr
+    assert expected in result.stderr
     assert not output.exists()
 
 
@@ -178,3 +191,63 @@ def test_the_release_policy_names_this_project() -> None:
 
     assert policy["repository"] == f"nielsmadan/{NAME}"
     assert (ROOT / ".github" / "workflows" / policy["workflow"]).is_file()
+
+
+def _run_check_release_helper(working_dir: Path) -> subprocess.CompletedProcess[str]:
+    assert JUST is not None
+    home = working_dir / "home"
+    tmp = working_dir / "tmp"
+    home.mkdir(exist_ok=True)
+    tmp.mkdir(exist_ok=True)
+    return subprocess.run(
+        (
+            JUST,
+            "--justfile",
+            str(ROOT / "Justfile"),
+            "--working-directory",
+            str(working_dir),
+            "check-release-helper",
+        ),
+        env={"HOME": str(home), "PATH": os.defpath, "TMPDIR": str(tmp)},
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=30,
+    )
+
+
+@pytest.mark.parametrize(
+    ("wheels", "expected"),
+    [
+        ((), "dist/callboard_camlock-*.whl is missing"),
+        (
+            (
+                "callboard_camlock-0.1.0-py3-none-any.whl",
+                "callboard_camlock-0.2.0-py3-none-any.whl",
+            ),
+            "expected one dist/callboard_camlock-*.whl, found 2",
+        ),
+    ],
+)
+def test_check_release_helper_requires_exactly_one_wheel(
+    tmp_path: Path, wheels: tuple[str, ...], expected: str
+) -> None:
+    if wheels:
+        dist = tmp_path / "dist"
+        dist.mkdir()
+        for name in wheels:
+            (dist / name).write_bytes(b"")
+
+    result = _run_check_release_helper(tmp_path)
+
+    assert result.returncode == 1
+    assert expected in result.stderr
+
+
+def test_check_release_helper_rejects_a_non_file_wheel_match(tmp_path: Path) -> None:
+    (tmp_path / "dist" / "callboard_camlock-0.1.0-py3-none-any.whl").mkdir(parents=True)
+
+    result = _run_check_release_helper(tmp_path)
+
+    assert result.returncode == 1
+    assert "is not a file" in result.stderr

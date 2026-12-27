@@ -139,8 +139,24 @@ check-formula:
     brew test "$tap/$name"
 
 check-release-helper:
-    @uv run --isolated --no-project --python 3.13 --no-build-package camlock \
-        --with 'camlock==0.3.0' --with dist/callboard_camlock-*.whl \
+    #!/usr/bin/env bash
+    set -euo pipefail
+    shopt -s nullglob
+    wheels=(dist/callboard_camlock-*.whl)
+    if [ "${#wheels[@]}" -eq 0 ]; then
+        echo "check-release-helper: dist/callboard_camlock-*.whl is missing; run just build first" >&2
+        exit 1
+    fi
+    if [ "${#wheels[@]}" -gt 1 ]; then
+        echo "check-release-helper: expected one dist/callboard_camlock-*.whl, found ${#wheels[@]}; run just build first" >&2
+        exit 1
+    fi
+    if [ ! -f "${wheels[0]}" ]; then
+        echo "check-release-helper: ${wheels[0]} is not a file; run just build first" >&2
+        exit 1
+    fi
+    uv run --isolated --no-project --python 3.13 --no-build-package camlock \
+        --with 'camlock==0.3.0' --with "${wheels[0]}" \
         python -I -m unittest discover -s helpers/camlock/tests -v
 
 install:
