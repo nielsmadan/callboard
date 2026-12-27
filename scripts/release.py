@@ -46,11 +46,16 @@ def with_version(source: str, version: str) -> str:
     return source[:start] + version + source[end:]
 
 
-def tagged_version(tag: str, manifest: Path) -> str:
+def tag_version(tag: str) -> str:
     version = tag.removeprefix("v")
     if tag == version:
         raise ReleaseError(f"release tag {tag!r} does not start with v")
     parsed(version)
+    return version
+
+
+def tagged_version(tag: str, manifest: Path) -> str:
+    version = tag_version(tag)
     found = project(manifest).get("version")
     if found != version:
         raise ReleaseError(f"tag version {version!r} does not match project version {found!r}")
@@ -87,7 +92,7 @@ def project_metadata(args: argparse.Namespace) -> None:
 
 
 def formula(args: argparse.Namespace) -> None:
-    version = args.tag.removeprefix("v")
+    version = tag_version(args.tag)
     digest = hashlib.sha256(args.archive.read_bytes()).hexdigest()
     template = FORMULA_TEMPLATE.read_text(encoding="utf-8")
     args.output.write_text(rendered(template, version, digest), encoding="utf-8")
