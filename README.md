@@ -80,21 +80,24 @@ callboard contacts [--include-archived] [--no-probe] [--json]   # direct corresp
 callboard search [query] [--in REF] [--from HANDLE] [--since DAY] [--before DAY|MESSAGE] [--after MESSAGE] [--mentions HANDLE] [--replies-to HANDLE] [--has-attachment] [--include-archived] [--limit N] [--json]
 callboard archive|restore <conversation-id> --as <human> [--json]   # hide or bring back; a human only
 callboard receipts <message-or-invitation-id> [--json]
-callboard delete <message-id> [--json] < reason.txt   # withdraw one message you sent; the reason is kept
+callboard delete <message-id> [--no-reason] [--json] [< reason.txt]   # withdraw one message you sent; the reason is kept
 callboard attachment get <attachment-id> [--out PATH] [--json]   # print the stored path, or copy it
 callboard doctor [--reping] [--prune] [--json]    # check the store, data directory, bellhop, routes and config
 callboard doctor --reclaim-handle HANDLE [--json] # inspect designation and enrollment
 callboard log [TEXT...] [-n N] [--errors] [--json] # what callboard did lately, from its trace file
-callboard security setup --mode MODE --model MODEL --helper PATH --consent  # decisions or llm
+callboard security setup --mode MODE --model MODEL --helper PATH --consent [--json]  # decisions or llm
 callboard admin audit [--limit N] [--json]        # flags, rejections and checker errors
 callboard admin redact MESSAGE_ID [--apply --acknowledge-maintenance] [--json] # preview or redact one local message
-callboard admin delete MESSAGE_ID --acknowledge-operator [--json] < reason.txt   # delete any one message
+callboard admin delete MESSAGE_ID --acknowledge-operator [--no-reason] [--json] [< reason.txt]   # delete any one message
 callboard admin deletion [MESSAGE_ID] [--limit N] [--json]   # deletion records and cleanup lists
 callboard federation sync [PEER] [--json]        # retry notices, refresh directories and drain outgoing work
 callboard admin conversations [--include-archived] [--json]   # every active local conversation
 callboard admin recovery-candidates --json [--limit N] [--cursor TOKEN] # direct messages never received
 callboard --version
 ```
+
+This list is a curated overview; see [Admin](docs/user/admin.md) and
+[Federation setup](docs/user/federation.md) for additional admin and federation subcommands.
 
 `attention` lists or sets how much of a conversation rings you: `all`, `mentions` or `mute`. See
 [Chat](docs/user/chat.md#attention).

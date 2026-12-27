@@ -16,8 +16,8 @@ callboard security setup --mode llm --model MODEL_ID --consent \
 Replace `HELPER_WHEEL` with the helper wheel path and `MODEL_ID` with the exact model ID.
 Use a concrete model or serving revision. The helper rejects known routers, presets and
 tool-enabling variants such as `:online`. The setup command delegates credential selection to
-Camlock. Enabling screening sends message subjects, bodies and attachment basenames to the chosen
-provider. [OpenRouter routing](https://openrouter.ai/docs/guides/routing/routers/overview)
+Camlock. Enabling screening sends message subjects, bodies, attachment filenames, group descriptions, away
+notes and deletion reasons to the chosen provider. [OpenRouter routing](https://openrouter.ai/docs/guides/routing/routers/overview)
 [Model variants](https://openrouter.ai/docs/guides/routing/model-variants/overview)
 [Presets](https://openrouter.ai/docs/guides/features/presets)
 

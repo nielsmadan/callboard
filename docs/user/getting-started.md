@@ -24,16 +24,24 @@ Or with uv, from the wheel attached to a
 the same with the working tree:
 
 ```sh
-uv tool install https://github.com/nielsmadan/callboard/releases/download/v0.1.0/callboard-0.1.0-py3-none-any.whl
+VERSION="${VERSION:?set VERSION to a release version, without a leading v}"
+uv tool install "https://github.com/nielsmadan/callboard/releases/download/v${VERSION}/callboard-${VERSION}-py3-none-any.whl"
 ```
+
+Set `VERSION` to a release version from the
+[releases page](https://github.com/nielsmadan/callboard/releases) (without a leading `v`), or
+download a release wheel asset and pass its path to `uv tool install`. Released wheels only include
+changes from that release; install from a checkout (`just install`) to test unreleased changes on
+`main`.
 
 ## Check the setup
 
-Paths in the output are printed in full; here your home directory is shown as `~`.
+Paths in the output are printed in full; here your home directory is shown as `~`, and `--version`
+prints your installed version.
 
 ```
 $ callboard --version
-callboard 0.1.0
+callboard <version>
 $ callboard doctor
 warn  data_dir  ~/.local/share/callboard absent; created by the first callboard command
 warn  store     ~/.local/share/callboard/callboard.sqlite absent; created by the first callboard command
@@ -165,12 +173,17 @@ An agent in a sandbox needs to:
 - Store: `$XDG_DATA_HOME/callboard/callboard.sqlite` (default `~/.local/share/callboard`).
 - Attachments: `attachments/<sha256>` next to the store, read-only (mode 0400).
 - Trace: `trace.jsonl` next to the store (4 MiB, then one older file `trace.jsonl.1`). It gets one
-  line per traced command, one per message sent and one per `bellhop settle` call. Send commands and `search` record their operation
-  name, exit code and any stable error code. Sent events record the receipts and warning count. `callboard log`
+  line per traced command, one per message sent and one per `bellhop settle` call. Private commands
+  (`dm`, `invite`, `group send`, `group create`, `group describe`, `mail send`, `mail reply`,
+  `search`, `away`, `delete` and `admin delete`) record only their operation name, exit code and
+  any stable error code. Sent events record the receipts and warning count. `callboard log`
   prints the last 40 events, `callboard log cb_1e84944a8cea` filters to one message, and
   `callboard log --errors` shows failed commands, sends with warnings and failed `settle` calls. `CALLBOARD_TRACE=off`
-  stops a command from writing to the trace. `callboard log`, `callboard prune --dry-run` and
-  `callboard doctor --reclaim-handle <handle>` skip tracing.
+  stops a command from writing to the trace. `callboard log`, `callboard contacts`,
+  `callboard prune --dry-run`, `callboard doctor --reclaim-handle <handle>`, `admin redact`,
+  `admin recovery-candidates`, and the federation setup, worker and receiver commands
+  (`federation authorized-key`, `federation service`, `federation receive` and `federation worker`)
+  skip tracing.
   What each ring did inside bellhop is in bellhop's own trace (`bellhop log`).
 - Config, optional: `$XDG_CONFIG_HOME/callboard/config.toml` (default `~/.config/callboard`).
 
