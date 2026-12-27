@@ -294,6 +294,15 @@ def test_a_reason_on_the_command_line_is_refused_and_not_repeated_or_traced(
         assert result.code == 2
         assert "synthetic-reason-text" not in result.out + result.err
         assert "pipe the reason on stdin" in result.err
+        assert "--no-reason" in result.err
+
+        json_result = cb(*argv, "--json", stdin="")
+        assert json_result.code == 2
+        assert json_result.err == ""
+        assert "synthetic-reason-text" not in json_result.out
+        message = json_result.json()["error"]["message"]
+        assert "pipe the reason on stdin" in message
+        assert "--no-reason" in message
     assert "synthetic-reason-text" not in cb("log", "--json").out
 
 
