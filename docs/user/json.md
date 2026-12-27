@@ -162,6 +162,22 @@ was found: `"--as"`, `"CALLBOARD_AS"` or `"session"` (`bellhop whoami`), or `nul
 ambiguity, an hls outage or a bellhop failure is reported in `warnings`. `participants` lists active local
 participants sorted by handle; each one adds `away`, an away object or `null`.
 
+With federation configured, `peers` lists the directory cache for each configured peer.
+`name` is the machine name and `last_refresh` is the most recent successful refresh, or
+`null` before the first one. Each remote participant has a qualified `handle` and a `kind`.
+
+```json
+{"schema_version": 1, "status": "ok", "warnings": [], "you": "sam", "you_from": "--as",
+ "participants": [{"handle": "sam", "kind": "agent", "route": "laptop-route",
+                   "created_at": "2026-11-14T09:00:00Z", "away": null}],
+ "peers": [
+   {"name": "shed", "last_refresh": "2026-11-14T09:00:00Z",
+    "participants": [{"handle": "shed/sam", "kind": "agent"}]},
+   {"name": "studio", "last_refresh": "2026-11-14T09:00:00Z",
+    "participants": [{"handle": "studio/sam", "kind": "agent"}]}
+ ]}
+```
+
 ## `callboard away [note] --json`
 
 ```json
@@ -179,22 +195,6 @@ participants sorted by handle; each one adds `away`, an away object or `null`.
 
 `was_away` is `true` when an away was in effect and `back` ended it. `unread` counts unread
 messages and `unread_conversations` the conversations they are in, as `inbox` would list them.
-
-With federation configured, `peers` lists the directory cache for each configured peer.
-`name` is the machine name and `last_refresh` is the most recent successful refresh, or
-`null` before the first one. Each remote participant has a qualified `handle` and a `kind`.
-
-```json
-{"schema_version": 1, "status": "ok", "warnings": [], "you": "sam", "you_from": "--as",
- "participants": [{"handle": "sam", "kind": "agent", "route": "laptop-route",
-                   "created_at": "2026-11-14T09:00:00Z"}],
- "peers": [
-   {"name": "shed", "last_refresh": "2026-11-14T09:00:00Z",
-    "participants": [{"handle": "shed/sam", "kind": "agent"}]},
-   {"name": "studio", "last_refresh": "2026-11-14T09:00:00Z",
-    "participants": [{"handle": "studio/sam", "kind": "agent"}]}
- ]}
-```
 
 ## `callboard federation sync [PEER] --json`
 
@@ -379,6 +379,15 @@ the group:
 A missing `--as`, or an agent handle, is `usage` (exit 2); an unknown group is
 `conversation_not_found`.
 
+An edit queued for a remote group's home returns `conversation`, `handle`,
+`queued: true`, and an `id` for the request. Use the ID to match any later refusal in
+the sync result or worker log.
+
+```json
+{"schema_version": 1, "status": "ok", "warnings": [], "conversation": "group:laptop/ops",
+ "handle": "laptop/ghost", "queued": true, "id": "9c026dc0f2d3464eb6c0c4288fb63846"}
+```
+
 ## `callboard group describe <name> <text> --json` and `group rename --json`
 
 ```json
@@ -425,15 +434,6 @@ not joined; a closed group the caller is not in is `conversation_not_found` (exi
 With a ref, the object has the effective `level` (`all`, `mentions` or `mute`) and whether it is
 the kind's `default`. Without one, `settings` lists the levels the caller changed, by ref.
 
-An edit queued for a remote group's home returns `conversation`, `handle`,
-`queued: true`, and an `id` for the request. Use the ID to match any later refusal in
-the sync result or worker log.
-
-```json
-{"schema_version": 1, "status": "ok", "warnings": [], "conversation": "group:laptop/ops",
- "handle": "laptop/ghost", "queued": true, "id": "9c026dc0f2d3464eb6c0c4288fb63846"}
-```
-
 ## `callboard attachment get <attachment-id> --json`
 
 ```json
@@ -462,8 +462,9 @@ written to, or `null` without `--out`.
 ```
 
 `events` holds the last N (`-n`, default 40) trace events that contain every TEXT, oldest first.
-A `command` event has `exit`, `ms` and `code` when it failed. Send commands and `search` store just
-the canonical operation in `argv`. Other recognized commands also carry `argv`, `cwd`, `as` when set, and `error`
+A `command` event has `exit`, `ms` and `code` when it failed. The private commands listed in
+[Getting started](getting-started.md#files-and-configuration) store only their canonical operation
+in `argv`. Other recognized traced commands also carry `argv`, `cwd`, `as` when set, and `error`
 when they fail. A `sent` event has `message`, `conversation`, `sender`, `receipts` (the shared
 receipt objects as they stood after the ring), `flagged` for flagged messages, and `warning_count`
 when a send has warnings. An `invited` event records the invitation ID, target session, delivery
@@ -482,17 +483,17 @@ state and warning count. A `settle` event records one `bellhop settle` call: `me
     {
       "name": "data_dir",
       "status": "ok",
-      "detail": "/var/folders/lc/vlsgsdm90bv0zythw30qtd5h0000gn/T/cb-qa-doctor-j3ygqs5l/data/callboard"
+      "detail": "/home/u/.local/share/callboard"
     },
     {
       "name": "store",
       "status": "ok",
-      "detail": "schema version 20, 6 participants"
+      "detail": "schema version 23, 6 participants"
     },
     {
       "name": "bellhop",
       "status": "ok",
-      "detail": "/Users/nielsmadan/fleet/work/callboard/explicit-handle-replacement/tests/fakes/bellhop"
+      "detail": "/home/u/.local/bin/bellhop"
     },
     {
       "name": "routes",
@@ -502,7 +503,7 @@ state and warning count. A `settle` event records one `bellhop settle` call: `me
     {
       "name": "config",
       "status": "ok",
-      "detail": "/var/folders/lc/vlsgsdm90bv0zythw30qtd5h0000gn/T/cb-qa-doctor-j3ygqs5l/config/callboard/config.toml absent; using the defaults"
+      "detail": "/home/u/.config/callboard/config.toml absent; using the defaults"
     }
   ],
   "unresolved": [
@@ -541,6 +542,9 @@ state and warning count. A `settle` event records one `bellhop settle` call: `me
   "failed_receipts": []
 }
 ```
+
+The `store` check's `detail` reports the store's schema version (version-dependent; `23` on current
+`main`) and participant count.
 
 With `--prune`, the object also has
 `"pruned": {"blobs": 1, "blob_bytes": 2304, "temp_files": 0, "wal_truncated": true}`, or
@@ -631,7 +635,7 @@ tracks the group home's acknowledgement. Both objects have a `state` of `queued`
   "id": "cb_000000000004", "conversation": "group:laptop/ops", "sender": "sam",
   "created_at": "2026-11-14T09:00:00Z", "parent_id": null, "attachments": [],
   "receipts": [], "submission": {"state": "queued", "error": null}
-}}
+}, "away": []}
 ```
 
 Ringing never fails the command. Problems with a recipient's ping add strings to `warnings`
@@ -854,6 +858,23 @@ For a flagged message, `warnings` includes a screening warning. Its `message` ob
 `flagged: true`, an empty `body` and an empty `attachments` list. Open the message with
 `callboard read <message-id>` to see the original content.
 
+For a federated message, a receipt can also have `delivery`. A `received` delivery means
+the destination has stored the message. `read_at` is set separately when the recipient
+reads it and their acknowledgement reaches this store. The receipt's Bellhop fields concern
+notifications submitted on this machine. For remote group posts, the shared `message`
+object also carries `submission` when available.
+
+```json
+{"schema_version": 1, "status": "ok", "warnings": [], "message": {
+  "id": "cb_000000000001", "conversation_id": "dm:sam:studio/sam", "sender": "sam",
+  "body": "ready when you are", "parent_id": null, "created_at": "2026-11-14T09:00:00Z",
+  "attachments": []
+ }, "receipts": [
+  {"recipient": "studio/sam", "ping": "none", "ping_state": null, "bellhop_id": null,
+   "inline": false, "read_at": null, "delivery": {"state": "received", "error": null}}
+ ]}
+```
+
 ## `callboard admin redact MESSAGE_ID --json`
 
 The default preview returns `mode: "preview"`, counts for the message, queued payloads,
@@ -926,6 +947,27 @@ The same object (also with `--no-reason`), with `authority: "local_operator"` an
 With an ID, `deletion` is the object above. Without one, `deletions` lists the latest records,
 oldest first, without cleanup lists. An ID with no record gives `message_not_found` (exit 3).
 
+## `callboard security setup … --json`
+
+```json
+{"schema_version": 1, "status": "ok", "warnings": [],
+ "security": {"enabled": true, "mode": "decisions", "model": "typesafe/jev-1.14",
+  "provider": "openrouter", "credential_source": "app_key",
+  "helper": "/home/u/.local/share/callboard-camlock/bin/callboard-camlock",
+  "timeout": 2.0, "flag_threshold": 0.5, "reject_threshold": 0.9,
+  "credential_ref": "0123456789abcdef0123456789abcdef"},
+ "config": "/home/u/.config/callboard/config.toml"}
+```
+
+`security` holds the `[security]` table written to `config`. `credential_ref` is present when
+`credential_source` is `"app_key"` and omitted when it is `"environment"`. Passing `--as` or
+omitting `--consent` fails with `usage` (exit 2).
+
+If setup stages an application key and then fails or is interrupted before publishing `config.toml`,
+the error envelope includes a top-level `staged_credential` object with `reference`, `service`
+(`camlock:<sha256 of callboard-screening:<reference>>`) and `account` (`"openrouter"`), so an
+operator can identify and clean up the unused OS keyring entry ([Screening setup](security.md#identify-a-staged-application-key)).
+
 ## `callboard admin audit --json`
 
 The object contains `store` and `events`. Events are ordered by `created_at`, with ties in the
@@ -935,23 +977,6 @@ order they were stored. Each event has `attempt_id`, `message_id`, `conversation
 `recipients` holds recipient handles, including mail's To and Cc addresses. `action` is `flag`,
 `reject`, or `error`. The `message_id` is the attempt ID for a flag and `null` for a blocked send.
 `model`, `score`, and `category` are `null` for checker errors, which carry a stable `error_code`.
-
-For a federated message, a receipt can also have `delivery`. A `received` delivery means
-the destination has stored the message. `read_at` is set separately when the recipient
-reads it and their acknowledgement reaches this store. The receipt's Bellhop fields concern
-notifications submitted on this machine. For remote group posts, the shared `message`
-object also carries `submission` when available.
-
-```json
-{"schema_version": 1, "status": "ok", "warnings": [], "message": {
-  "id": "cb_000000000001", "conversation_id": "dm:sam:studio/sam", "sender": "sam",
-  "body": "ready when you are", "parent_id": null, "created_at": "2026-11-14T09:00:00Z",
-  "attachments": []
- }, "receipts": [
-  {"recipient": "studio/sam", "ping": "none", "ping_state": null, "bellhop_id": null,
-   "inline": false, "read_at": null, "delivery": {"state": "received", "error": null}}
- ]}
-```
 
 ## `callboard admin recovery-candidates --json`
 

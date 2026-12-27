@@ -85,4 +85,6 @@ applies to a thread that exists, so it cannot be set ahead of a mail.
 `mail:<id>` threads can be searched with `callboard search`, read with `thread` and paged with the
 `history` filters ([Chat](chat.md#catching-up)).
 
-Not supported: folders, forwarding and deleting.
+Not supported: folders, forwarding and deleting a whole mail thread. A single mail message can be
+withdrawn with `callboard delete <message-id>` ([Chat](chat.md#deleting-a-message-you-sent)) or
+`callboard admin delete <message-id>` ([Admin](admin.md#deleting-one-message)).
