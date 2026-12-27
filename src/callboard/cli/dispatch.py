@@ -128,7 +128,7 @@ def _run(argv: Sequence[str], runtime: Runtime) -> tuple[tuple[str, ...], int | 
             return ("admin", "redact"), CallboardError(message, code="usage", extra=extra)
         if not command and error.code == "usage" and private_operation(argv) in DELETIONS:
             return private_operation(argv) or (), CallboardError(
-                "invalid delete arguments; give one message id and pipe the reason on stdin",
+                "invalid delete arguments; give one message id and pipe the reason on stdin or pass --no-reason",
                 code="usage",
             )
         return command or private_operation(argv) or (), error

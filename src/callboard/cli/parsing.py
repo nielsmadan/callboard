@@ -2,7 +2,7 @@ import argparse
 import re
 from collections.abc import Callable, Sequence
 from datetime import UTC, date, datetime, timedelta
-from itertools import pairwise
+from itertools import pairwise, takewhile
 from pathlib import Path
 from typing import Any, NoReturn
 
@@ -719,7 +719,17 @@ SEARCH_FLAGS = frozenset(
 )
 DESCRIBE_FLAGS = frozenset({"--", "--as", "--json", "-h", "--help"})
 CREATE_FLAGS = frozenset(
-    {"--as", "--members", "--open", "--project", "--description", "--json", "-h", "--help"}
+    {
+        "--as",
+        "--members",
+        "--open",
+        "--remote-open",
+        "--project",
+        "--description",
+        "--json",
+        "-h",
+        "--help",
+    }
 )
 TEXT_COMMANDS = (("dm",), ("invite",), ("group", "send"), ("mail", "send"), ("mail", "reply"))
 PRIVATE_COMMANDS = (
@@ -836,4 +846,4 @@ def parse(argv: Sequence[str]) -> argparse.Namespace:
 
 
 def json_requested(argv: Sequence[str]) -> bool:
-    return "--json" in argv
+    return "--json" in takewhile(lambda argument: argument != "--", argv)

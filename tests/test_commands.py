@@ -667,6 +667,10 @@ def test_a_dash_description_error_names_how_to_pass_it(
             ["group", "create", "ops", "--description", "--open"],
             "argument --description: expected one argument",
         ),
+        (
+            ["group", "create", "ops", "--description", "--remote-open"],
+            "argument --description: expected one argument",
+        ),
     ],
 )
 def test_a_missing_description_without_a_dash_value_gets_the_plain_error(

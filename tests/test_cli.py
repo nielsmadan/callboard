@@ -12,6 +12,7 @@ import pytest
 from callboard import __version__
 from callboard.bellhop_client import caller_for
 from callboard.cli import main, random_token, read_stdin, utc_now
+from callboard.cli.parsing import json_requested
 from callboard.models import Runtime
 from callboard.paths import data_dir
 
@@ -37,6 +38,41 @@ def test_unknown_option_in_json_mode_prints_the_error_envelope(
         "exit_code": 2,
         "error": {"code": "usage", "message": "unrecognized arguments: --bogus --json"},
     }
+
+
+def test_json_flag_after_terminator_does_not_enable_json_errors(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    assert json_requested(["dm", "ghost", "--", "--json"]) is False
+    assert json_requested(["--", "--json"]) is False
+    assert json_requested(["--bogus", "--json"]) is True
+    assert json_requested(["dm", "--json", "ghost", "--", "hi"]) is True
+    assert json_requested(["dm", "--json", "ghost", "--", "--json"]) is True
+
+    assert main(["dm", "--bogus", "--", "--json"]) == 2
+    out, err = capsys.readouterr()
+    assert out == ""
+    assert err == "callboard: unrecognized arguments: --bogus\n"
+
+    assert main(["dm", "--json", "--bogus", "--", "hi"]) == 2
+    out, err = capsys.readouterr()
+    assert err == ""
+    assert json.loads(out) == {
+        "schema_version": 1,
+        "status": "error",
+        "exit_code": 2,
+        "error": {"code": "usage", "message": "unrecognized arguments: --bogus"},
+    }
+
+    assert main(["--as", "enki", "dm", "ghost", "--", "--json"]) == 3
+    out, err = capsys.readouterr()
+    assert out == ""
+    assert err.startswith("callboard: ")
+
+    assert main(["--as", "enki", "dm", "--json", "ghost", "--", "--json"]) == 3
+    out, err = capsys.readouterr()
+    assert err == ""
+    assert json.loads(out)["error"]["code"] == "unknown_handle"
 
 
 def test_module_entry_point_runs_the_cli() -> None:
