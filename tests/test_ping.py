@@ -5,13 +5,16 @@ import signal
 import sqlite3
 import subprocess
 import sys
+import threading
 import time
+from collections.abc import Mapping, Sequence
 from contextlib import closing
 from pathlib import Path
 from typing import Any, TypedDict
 
 import pytest
 
+from callboard import bellhop_client
 from callboard.bellhop_client import caller_for
 from callboard.mail import mail_level
 from callboard.messages import send_direct
@@ -1085,6 +1088,57 @@ def test_a_ring_that_may_start_its_agent_is_given_bellhops_tmux_time(
 ) -> None:
     ring = Ring("cb_000000000001", "nanna", SESSION, level, "enki", "text")
     assert send_worst(ring, confirm) == worst
+
+
+@pytest.mark.parametrize(
+    ("level", "allow_wake", "budget", "expected"),
+    [
+        ("idle", True, 20.0, (20.0, True)),
+        ("now", True, 20.0, (20.0, True)),
+        ("hold", True, 20.0, (10.0, False)),
+        ("idle", False, 20.0, (10.0, False)),
+        ("idle", True, 12.0, (12.0, True)),
+    ],
+)
+def test_ring_one_hands_wake_adjusted_timeout_to_bellhop_run(
+    monkeypatch: pytest.MonkeyPatch,
+    level: str,
+    allow_wake: bool,
+    budget: float,
+    expected: tuple[float, bool],
+) -> None:
+    observed: list[tuple[list[str], float]] = []
+
+    def fake_run(
+        command: Sequence[str],
+        arguments: Sequence[str],
+        env: Mapping[str, str],
+        timeout: float,
+        stdin: str | None = None,
+        cancel: threading.Event | None = None,
+    ) -> bellhop_client.Reply:
+        del command, env, stdin, cancel
+        observed.append((list(arguments), timeout))
+        return bellhop_client.Reply(
+            0,
+            {
+                "schema_version": 1,
+                "status": "ok",
+                "message": {"id": "bh_000000000001", "state": "pending"},
+            },
+        )
+
+    monkeypatch.setattr(bellhop_client, "run", fake_run)
+    ring = Ring("cb_000000000001", "nanna", SESSION, level, "enki", "text", allow_wake=allow_wake)
+    caller = bellhop_client.Caller(("bellhop",), {}, deadline=100.0, budget=budget)
+    rung = ring_one(ring, caller, now=lambda: 99.0)
+    assert rung.bellhop is not None
+    assert (rung.bellhop.state, rung.failed, rung.warnings) == ("pending", False, ())
+    expected_timeout, expects_wake = expected
+    assert len(observed) == 1
+    arguments, timeout = observed[0]
+    assert ("--wake" in arguments) is expects_wake
+    assert timeout == expected_timeout
 
 
 def test_bellhop_text_in_a_warning_is_escaped_and_cut(cb: Callboard, bellhop: FakeBellhop) -> None:
