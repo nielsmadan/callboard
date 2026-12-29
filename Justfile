@@ -1,4 +1,4 @@
-bellhop_commit := "14de6c2e38c2e132fa19b50a31d7abf4315edf63"
+bellhop_commit := "f6eef6e157de96eca5bbd52c9bb0538da08504ce"
 bellhop_repo := env("BELLHOP_REPO", justfile_directory() / "../../bellhop/dev1")
 
 [private]

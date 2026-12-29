@@ -10,6 +10,7 @@ from callboard.bellhop_client import (
     error_code,
     parse_agents,
     parse_configured_agent,
+    parse_live_sessions,
     parse_message,
     parse_sessions,
     parse_status,
@@ -157,13 +158,23 @@ def test_a_confirmed_send_and_an_inbox_take_show_that_the_text_arrived() -> None
 
 
 def test_sessions_and_agents_parse() -> None:
-    assert parse_sessions(_load("sessions.json")) == {
+    sessions = _load("sessions.json")
+    assert parse_sessions(sessions) == {
         "2e2042a9-937c-4e03-ba25-74b5ba14a58f",
         "enki",
         "2e20ffff-0000-4000-8000-000000000002",
         "7f00aa11-0000-4000-8000-000000000003",
         "7f00bb22-0000-4000-8000-000000000004",
     }
+    assert [
+        (s.session_id, s.agent, s.reachable, s.reachability_checked)
+        for s in parse_live_sessions(sessions)
+    ] == [
+        ("2e2042a9-937c-4e03-ba25-74b5ba14a58f", "enki", True, True),
+        ("2e20ffff-0000-4000-8000-000000000002", None, False, True),
+        ("7f00aa11-0000-4000-8000-000000000003", None, True, True),
+        ("7f00bb22-0000-4000-8000-000000000004", None, True, True),
+    ]
     assert parse_agents(_load("agents.json")) == {"enki", "nanna", "scribe"}
 
 

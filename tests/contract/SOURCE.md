@@ -1,8 +1,8 @@
 # Where these fixtures come from
 
 `tests/fakes/bellhop` replays these files. They are bellhop's own contract, copied from
-`bellhop/tests/golden/` at bellhop commit **14de6c2** with
-`git -C <bellhop> archive 14de6c2 tests/golden`, unchanged:
+`bellhop/tests/golden/` at bellhop **v0.6.1** (`f6eef6e157de96eca5bbd52c9bb0538da08504ce`) with
+`git -C <bellhop> archive f6eef6e157de96eca5bbd52c9bb0538da08504ce tests/golden`, unchanged:
 
 `agents.json`, `bind.json`, `bind-conflict.json`, `doctor-failed.json`, `inbox.json`,
 `integration-export.json`, `integration-show.json`, `integration-show-claude.json`,
@@ -12,17 +12,14 @@
 `send-read.json`, `send-sending.json`, `send-sent.json`, `send-target-ambiguous.json`,
 `send-target-not-found.json`, `send-usage.json`, `send-wake.json`, `send-wake-cannot-launch.json`,
 `send-wake-confirm.json`, `send-wake-failed.json`,
-`sessions.json`, `status.json`, `whoami.json`, `whoami-caller-unknown.json`.
+`sessions.json`, `settle.json`, `status.json`, `whoami.json`, `whoami-caller-unknown.json`.
 
-bellhop's `docs/user/json.md` at that commit documents every object and error code.
+bellhop's `docs/user/json.md` at that release documents every object and error code.
 
 Copied but read by no test, kept so the set stays bellhop's whole contract (`UNUSED` in
 `test_bellhop_contract.py`): `bind.json`, `bind-conflict.json`, `doctor-failed.json`,
 `inbox.json`, `integration-export.json`, `integration-show.json`, `integration-show-claude.json`,
 `launch-failed.json`, `launch-live.json`, `launch-started.json`.
-
-`settle.json` is copied the same way from bellhop commit **d556092**, the first one with
-`bellhop settle`.
 
 ## Derived
 
