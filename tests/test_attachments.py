@@ -668,6 +668,32 @@ def test_an_interrupt_as_the_out_file_is_created_leaves_nothing(
     assert out.read_bytes() == BINARY
 
 
+def test_a_second_interrupt_during_cleanup_still_removes_the_partial_file(
+    cb: Callboard,
+    sent: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caller_mask: set[signal.Signals],
+) -> None:
+    out = tmp_path / "copy.bin"
+    real_lstat = os.lstat
+    interrupted: list[str] = []
+
+    def lstat(path: str) -> os.stat_result:
+        if path == str(out):
+            interrupted.append(path)
+            signal.raise_signal(signal.SIGINT)
+        return real_lstat(path)
+
+    _fail_after_ten_bytes(monkeypatch, _interrupt)
+    monkeypatch.setattr("callboard.cli.reading.os.lstat", lstat)
+    with pytest.raises(KeyboardInterrupt):
+        cb(*GET, "--out", str(out))
+    assert interrupted == [str(out)]
+    assert not out.exists()
+    assert _signal_mask() == caller_mask
+
+
 def test_an_interrupt_as_an_existing_out_is_refused_keeps_it(
     cb: Callboard,
     sent: Path,

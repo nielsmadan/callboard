@@ -510,7 +510,10 @@ def _copy_stored(item: Attachment, stored: Path, source: BinaryIO, out: str) -> 
                 with open(os.dup(created.fileno()), "wb", buffering=0) as target:
                     _copy_chunks(item, stored, source, target)
             except BaseException:
-                _discard_partial(out, identity)
+                try:
+                    signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGINT})
+                finally:
+                    _discard_partial(out, identity)
                 raise
     finally:
         signal.pthread_sigmask(signal.SIG_SETMASK, caller_mask)
