@@ -343,6 +343,27 @@ last three can be null when no route exists or was expected. For `--native-sessi
 and retry return `previous: null` and an empty `displaced` list. A reservation conflict returns
 `handle_taken` with `handle` and `requested_route`.
 
+## `callboard autojoin --json`
+
+```json
+{"schema_version": 1, "status": "ok", "warnings": [], "outcome": "joined", "handle": "demo", "route": "2e20ffff-0000-4000-8000-000000000002", "existing": false, "away_ended": false, "group": {"name": "demo", "conversation": "group:demo", "status": "created"}, "reason": null, "note": "This session joined callboard as `demo` and created its project group `group:demo`."}
+```
+
+`outcome` is one of `joined`, `already_joined`, `skipped`, `not_in_session`, `conflict` or
+`failed`. `handle` and `route` identify the active participant when joined or already joined, and
+are `null` otherwise. `existing` is `true` when the session already held its handle before
+`autojoin` ran. `away_ended` is `true` when `autojoin` ended an active away status. `group` is
+`null` when no project group was attempted, or `{"name", "conversation", "status"}` with `status`
+one of `joined`, `created`, `closed` or `failed`. `reason` gives a machine-readable code for
+non-joining outcomes (`disabled`, `skip_rule`, `not_a_git_checkout`, `invalid_handle`,
+`not_in_session`, `handle_taken`, `timeout`, or a Callboard error code), or `null`. `note` is the
+advisory message without the `Callboard: ` prefix.
+
+All startup outcomes exit `0` so harness hooks can deliver the advisory note. CLI usage errors
+(including `--as`) and malformed `config.toml` (`invalid_config`) exit `2` with the standard error
+envelope in `--json` mode; without `--json`, a malformed `config.toml` fails closed before
+registration, prints the selected harness advisory and exits `0`.
+
 ## `callboard prune --dry-run --json`
 
 ```json

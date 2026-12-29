@@ -66,6 +66,43 @@ def build_parser() -> argparse.ArgumentParser:
     join_mode.add_argument("--replace-route", metavar="ROUTE", help="replace this exact route")
     join_mode.add_argument("--native-session", metavar="UUID", help="claim this native session")
     join.add_argument("--json", action="store_true", help="print one JSON object")
+    autojoin = commands.add_parser(
+        "autojoin",
+        parents=[_rejected_as()],
+        help="join callboard at session start for a harness hook",
+    )
+    autojoin.add_argument(
+        "--harness",
+        choices=("plain", "claude", "codex", "cursor", "antigravity"),
+        default="plain",
+        help="hook input and output format (default: plain)",
+    )
+    autojoin.add_argument(
+        "--cwd",
+        metavar="PATH",
+        help="working directory (defaults to hook stdin cwd or process cwd)",
+    )
+    autojoin.add_argument(
+        "--no-group", action="store_true", help="skip joining or creating a project group"
+    )
+    autojoin.add_argument(
+        "--no-back",
+        action="store_true",
+        help="do not end away status for an already-joined session",
+    )
+    autojoin.add_argument(
+        "--wait",
+        type=_autojoin_wait,
+        metavar="SECONDS",
+        help="seconds to wait for bellhop session discovery (0 to 30)",
+    )
+    autojoin.add_argument(
+        "--timeout",
+        type=_autojoin_timeout,
+        metavar="SECONDS",
+        help="end-to-end startup deadline in seconds (0.5 to 30)",
+    )
+    autojoin.add_argument("--json", action="store_true", help="print one JSON object")
     who = commands.add_parser("who", parents=[_as_flag()], help="list participants")
     who.add_argument("--json", action="store_true", help="print one JSON object")
     away = commands.add_parser(
@@ -167,6 +204,9 @@ MAX_ADMIN_LIMIT = 500
 MAX_SEARCH_LIMIT = 500
 MIN_INTERVAL = 0.05
 MAX_INTERVAL = 10.0
+MAX_AUTOJOIN_WAIT = 30.0
+MIN_AUTOJOIN_TIMEOUT = 0.5
+MAX_AUTOJOIN_TIMEOUT = 30.0
 
 
 def _within(high: int) -> Callable[[str], int]:
@@ -179,16 +219,28 @@ def _within(high: int) -> Callable[[str], int]:
     return check
 
 
-def _interval(text: str) -> float:
+def _seconds_in_range(text: str, low: float, high: float) -> float:
     try:
         value = float(text)
     except ValueError:
-        value = 0.0
-    if not MIN_INTERVAL <= value <= MAX_INTERVAL:
+        value = -1.0
+    if not low <= value <= high:
         raise argparse.ArgumentTypeError(
-            f"must be a number of seconds from {MIN_INTERVAL} to {MAX_INTERVAL:g}, got '{text}'"
+            f"must be a number of seconds from {low:g} to {high:g}, got '{text}'"
         )
     return value
+
+
+def _interval(text: str) -> float:
+    return _seconds_in_range(text, MIN_INTERVAL, MAX_INTERVAL)
+
+
+def _autojoin_wait(text: str) -> float:
+    return _seconds_in_range(text, 0.0, MAX_AUTOJOIN_WAIT)
+
+
+def _autojoin_timeout(text: str) -> float:
+    return _seconds_in_range(text, MIN_AUTOJOIN_TIMEOUT, MAX_AUTOJOIN_TIMEOUT)
 
 
 _positive = _within(MAX_LIMIT)

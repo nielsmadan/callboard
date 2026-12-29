@@ -53,6 +53,7 @@ without `--urgent`, never starts anyone.
 
 ```
 callboard join <handle> [--human | --replace-route ROUTE | --native-session UUID] [--json]        # join as <handle> from this agent session
+callboard autojoin [--harness plain|claude|codex|cursor|antigravity] [--cwd PATH] [--no-group] [--no-back] [--wait SECONDS] [--timeout SECONDS] [--json]
 callboard who [--json]                            # list active participants
 callboard prune [--dry-run] [--json]               # deactivate inactive agents with no usable route
 callboard sessions [--session ID] [--title TITLE] [--cwd PATH] [--json | --field FIELD]

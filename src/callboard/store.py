@@ -1052,13 +1052,15 @@ def _keep_private(path: Path) -> None:
         path.chmod(mode & 0o700)
 
 
-def open_store(path: Path, *, check_same_thread: bool = True) -> sqlite3.Connection:
+def open_store(
+    path: Path, *, check_same_thread: bool = True, busy_timeout: float = BUSY_TIMEOUT_SECONDS
+) -> sqlite3.Connection:
     try:
         path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         _keep_private(path.parent)
         os.close(os.open(path, os.O_CREAT | os.O_RDWR, 0o600))
         _keep_private(path)
-        conn = connect(path, check_same_thread=check_same_thread)
+        conn = connect(path, busy_timeout=busy_timeout, check_same_thread=check_same_thread)
     except (OSError, sqlite3.Error) as error:
         raise CallboardError(
             f"cannot open store {path}: {error}", code="store_unavailable"
