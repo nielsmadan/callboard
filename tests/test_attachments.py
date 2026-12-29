@@ -1,9 +1,12 @@
+import errno
 import hashlib
 import io
 import os
+import signal
 import sqlite3
 import stat
 import time
+from collections.abc import Buffer, Callable, Iterator
 from contextlib import closing
 from datetime import datetime
 from pathlib import Path
@@ -21,6 +24,7 @@ pytestmark = pytest.mark.usefixtures("ringing")
 
 PNG = bytes.fromhex("89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c489")
 BINARY = bytes(range(256)) * 9
+GET = ("--as", "nanna", "attachment", "get", "at_000000000002")
 
 
 @pytest.fixture(autouse=True)
@@ -493,23 +497,323 @@ def test_control_characters_in_filenames_cannot_forge_lines(cb: Callboard, tmp_p
     assert listed["attachments"][0]["filename"] == "a\nfake line\x1b[31m.txt"
 
 
-def test_a_failed_out_copy_leaves_no_partial_file(
-    cb: Callboard, files: dict[str, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+@pytest.fixture
+def sent(cb: Callboard, files: dict[str, Path]) -> Path:
     assert cb("--as", "enki", "dm", "nanna", "f", "--attach", str(files["blob.bin"])).code == 0
+    return attachments_dir(os.environ) / hashlib.sha256(BINARY).hexdigest()
+
+
+def _open_with(monkeypatch: pytest.MonkeyPatch, target: type[io.FileIO]) -> None:
+    def opened(
+        path: str | int,
+        mode: str,
+        buffering: int = -1,
+        *,
+        opener: Callable[[str, int], int] | None = None,
+    ) -> io.FileIO:
+        return target(path, mode, opener=opener)
+
+    monkeypatch.setattr("callboard.cli.reading.open", opened, raising=False)
+
+
+def _fail_after_ten_bytes(monkeypatch: pytest.MonkeyPatch, fail: Callable[[], None]) -> None:
+    class Target(io.FileIO):
+        def write(self, data: Buffer, /) -> int:
+            if self.tell():
+                fail()
+            return super().write(memoryview(data)[:10])
+
+    _open_with(monkeypatch, Target)
+
+
+def _fail_first_close(monkeypatch: pytest.MonkeyPatch, fail: Callable[[], None]) -> None:
+    pending = [fail]
+
+    class Target(io.FileIO):
+        def close(self) -> None:
+            super().close()
+            if pending:
+                pending.pop()()
+
+    _open_with(monkeypatch, Target)
+
+
+def _disk_full() -> None:
+    raise OSError(errno.ENOSPC, "No space left on device")
+
+
+def _interrupt() -> None:
+    raise KeyboardInterrupt
+
+
+def test_a_failed_out_copy_leaves_no_partial_file(
+    cb: Callboard, sent: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     out = tmp_path / "copy.bin"
-
-    def disk_full(source: io.BufferedReader, target: io.BufferedWriter) -> None:
-        target.write(source.read(10))
-        raise OSError(28, "No space left on device")
-
-    monkeypatch.setattr("callboard.cli.reading.shutil.copyfileobj", disk_full)
-    assert cb("--as", "nanna", "attachment", "get", "at_000000000002", "--out", str(out)) == (
+    _fail_after_ten_bytes(monkeypatch, _disk_full)
+    assert cb(*GET, "--out", str(out)) == (
         2,
         "",
         f"callboard: --out: cannot write {out}: No space left on device\n",
     )
     assert not out.exists()
+
+
+def test_an_out_that_cannot_be_created_is_an_out_error(
+    cb: Callboard, sent: Path, tmp_path: Path
+) -> None:
+    out = tmp_path / "absent" / "copy.bin"
+    assert cb(*GET, "--out", str(out)) == (
+        2,
+        "",
+        f"callboard: --out: cannot write {out}: No such file or directory\n",
+    )
+
+
+def test_a_stored_file_that_cannot_be_opened_is_named(
+    cb: Callboard, sent: Path, tmp_path: Path
+) -> None:
+    out = tmp_path / "copy.bin"
+    sent.chmod(0)
+    message = f"attachment at_000000000002: cannot read its file {sent}: Permission denied"
+    assert cb(*GET, "--out", str(out)) == (1, "", f"callboard: {message}\n")
+    failed = cb(*GET, "--out", str(out), "--json")
+    assert (failed.code, failed.json()["error"]["code"]) == (1, "attachment_missing")
+    assert not out.exists()
+
+
+def test_an_unreadable_attachments_folder_is_a_stored_file_error(
+    cb: Callboard, sent: Path, tmp_path: Path
+) -> None:
+    sent.parent.chmod(0)
+    try:
+        failed = cb(*GET, "--out", str(tmp_path / "copy.bin"))
+    finally:
+        sent.parent.chmod(0o700)
+    message = f"attachment at_000000000002: cannot read its file {sent}: Permission denied"
+    assert failed == (1, "", f"callboard: {message}\n")
+
+
+def test_a_read_failure_during_the_copy_names_the_stored_file(
+    cb: Callboard, sent: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    out = tmp_path / "copy.bin"
+    copied: list[bytes] = []
+
+    class Source(io.FileIO):
+        def read(self, size: int | None = -1, /) -> bytes:
+            if self.tell():
+                copied.append(out.read_bytes())
+                raise OSError(errno.EIO, "Input/output error")
+            return super().read(10) or b""
+
+    def opened(path: Path, mode: str) -> io.FileIO:
+        return Source(path, mode)
+
+    monkeypatch.setattr(Path, "open", opened)
+    failed = cb(*GET, "--out", str(out))
+    message = f"attachment at_000000000002: cannot read its file {sent}: Input/output error"
+    assert failed == (1, "", f"callboard: {message}\n")
+    assert copied == [BINARY[:10]]
+    assert not out.exists()
+
+
+def test_an_interrupted_out_copy_can_be_retried(cb: Callboard, sent: Path, tmp_path: Path) -> None:
+    out = tmp_path / "copy.bin"
+    with pytest.MonkeyPatch.context() as patched:
+        _fail_after_ten_bytes(patched, _interrupt)
+        with pytest.raises(KeyboardInterrupt):
+            cb(*GET, "--out", str(out))
+    assert not out.exists()
+    assert cb(*GET, "--out", str(out)).code == 0
+    assert out.read_bytes() == BINARY
+
+
+@pytest.fixture(params=[set(), {signal.SIGUSR1}], ids=["empty", "usr1"])
+def caller_mask(request: pytest.FixtureRequest) -> Iterator[set[signal.Signals]]:
+    handler = signal.signal(signal.SIGINT, signal.default_int_handler)
+    original = signal.pthread_sigmask(signal.SIG_SETMASK, request.param)
+    try:
+        yield request.param
+    finally:
+        signal.pthread_sigmask(signal.SIG_SETMASK, original)
+        signal.signal(signal.SIGINT, handler)
+
+
+def _signal_mask() -> set[int]:
+    return set(signal.pthread_sigmask(signal.SIG_BLOCK, set()))
+
+
+def _interrupt_when_opened(monkeypatch: pytest.MonkeyPatch) -> None:
+    def opener(path: str, flags: int) -> int:
+        try:
+            return os.open(path, flags, 0o600)
+        finally:
+            signal.raise_signal(signal.SIGINT)
+
+    monkeypatch.setattr("callboard.cli.reading._private", opener)
+
+
+def test_an_interrupt_as_the_out_file_is_created_leaves_nothing(
+    cb: Callboard, sent: Path, tmp_path: Path, caller_mask: set[signal.Signals]
+) -> None:
+    out = tmp_path / "copy.bin"
+    with pytest.MonkeyPatch.context() as patched:
+        _interrupt_when_opened(patched)
+        with pytest.raises(KeyboardInterrupt):
+            cb(*GET, "--out", str(out))
+    assert not out.exists()
+    assert _signal_mask() == caller_mask
+    assert cb(*GET, "--out", str(out)).code == 0
+    assert out.read_bytes() == BINARY
+
+
+def test_a_second_interrupt_during_cleanup_still_removes_the_partial_file(
+    cb: Callboard,
+    sent: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caller_mask: set[signal.Signals],
+) -> None:
+    out = tmp_path / "copy.bin"
+    real_lstat = os.lstat
+    interrupted: list[str] = []
+
+    def lstat(path: str) -> os.stat_result:
+        if path == str(out):
+            interrupted.append(path)
+            signal.raise_signal(signal.SIGINT)
+        return real_lstat(path)
+
+    _fail_after_ten_bytes(monkeypatch, _interrupt)
+    monkeypatch.setattr("callboard.cli.reading.os.lstat", lstat)
+    with pytest.raises(KeyboardInterrupt):
+        cb(*GET, "--out", str(out))
+    assert interrupted == [str(out)]
+    assert not out.exists()
+    assert _signal_mask() == caller_mask
+
+
+def test_an_interrupt_as_an_existing_out_is_refused_keeps_it(
+    cb: Callboard,
+    sent: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caller_mask: set[signal.Signals],
+) -> None:
+    out = tmp_path / "copy.bin"
+    out.write_bytes(b"keep")
+    _interrupt_when_opened(monkeypatch)
+    with pytest.raises(KeyboardInterrupt):
+        cb(*GET, "--out", str(out))
+    assert out.read_bytes() == b"keep"
+    assert _signal_mask() == caller_mask
+
+
+def test_out_copies_under_the_callers_signal_mask(
+    cb: Callboard,
+    sent: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caller_mask: set[signal.Signals],
+) -> None:
+    while_writing: list[set[int]] = []
+
+    class Target(io.FileIO):
+        def write(self, data: Buffer, /) -> int:
+            while_writing.append(_signal_mask())
+            return super().write(data)
+
+    _open_with(monkeypatch, Target)
+    out = tmp_path / "copy.bin"
+    assert cb(*GET, "--out", str(out)).code == 0
+    assert while_writing == [caller_mask]
+    assert cb(*GET, "--out", str(out)).code == 2
+    assert _signal_mask() == caller_mask
+
+
+@pytest.mark.parametrize("fail_when", [_fail_after_ten_bytes, _fail_first_close])
+def test_a_failed_out_copy_keeps_a_file_that_replaced_it(
+    cb: Callboard,
+    sent: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    fail_when: Callable[[pytest.MonkeyPatch, Callable[[], None]], None],
+) -> None:
+    out = tmp_path / "copy.bin"
+
+    def replaced() -> None:
+        other = tmp_path / "other"
+        other.write_bytes(b"keep")
+        other.replace(out)
+        _disk_full()
+
+    fail_when(monkeypatch, replaced)
+    assert cb(*GET, "--out", str(out)).code == 2
+    assert out.read_bytes() == b"keep"
+
+
+def test_an_out_that_fails_to_close_leaves_no_partial_file(
+    cb: Callboard, sent: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    out = tmp_path / "copy.bin"
+    _fail_first_close(monkeypatch, _disk_full)
+    assert cb(*GET, "--out", str(out)) == (
+        2,
+        "",
+        f"callboard: --out: cannot write {out}: No space left on device\n",
+    )
+    assert not out.exists()
+
+
+@pytest.mark.parametrize(("step", "code"), [(100, 0), (0, 2)])
+def test_short_writes_advance_and_no_progress_is_an_error(
+    cb: Callboard,
+    sent: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    step: int,
+    code: int,
+) -> None:
+    class Target(io.FileIO):
+        def write(self, data: Buffer, /) -> int:
+            return super().write(memoryview(data)[:step])
+
+    _open_with(monkeypatch, Target)
+    out = tmp_path / "copy.bin"
+    result = cb(*GET, "--out", str(out))
+    assert result.code == code
+    if code:
+        assert result.err == f"callboard: --out: cannot write {out}: no bytes were written\n"
+        assert not out.exists()
+    else:
+        assert out.read_bytes() == BINARY
+
+
+def test_a_partial_copy_that_cannot_be_removed_is_reported(
+    cb: Callboard, sent: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    folder = tmp_path / "locked"
+    folder.mkdir()
+    out = folder / "copy.bin"
+
+    def locked() -> None:
+        folder.chmod(0o500)
+        _disk_full()
+
+    _fail_after_ten_bytes(monkeypatch, locked)
+    try:
+        failed = cb(*GET, "--out", str(out))
+    finally:
+        folder.chmod(0o700)
+    assert failed == (
+        2,
+        "",
+        (
+            f"callboard: --out: cannot remove partial copy {out}: Permission denied\n"
+            f"callboard: --out: cannot write {out}: No space left on device\n"
+        ),
+    )
 
 
 def test_an_argument_that_is_not_utf8_copies_nothing(cb: Callboard, files: dict[str, Path]) -> None:

@@ -79,7 +79,8 @@ in this envelope too, whenever `--json` appears on the command line.
   (a live session or a configured agent; also when bellhop cannot say), or an agent join conflicts with an existing route or a stale `--replace-route`, or `join` from an agent
   session named a human's handle, or first-contact DM admission for a configured agent hits a route
   or concurrent join conflict.
-- `attachment_missing`: an attachment row exists but its file is gone from `attachments/`.
+- `attachment_missing`: an attachment row exists but its file in `attachments/` is gone or cannot
+  be read.
 - `screening_rejected`: the score reached the rejection threshold.
 - `screening_unavailable`: screening could not complete. `screening_failure` identifies the
   failure, for example `timeout`.

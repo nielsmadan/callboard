@@ -1,15 +1,19 @@
 import argparse
+import errno
 import os
 import shlex
-import shutil
+import signal
 import sqlite3
-from collections.abc import Mapping, Sequence
+import stat
+from collections.abc import Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
+from io import FileIO
 from pathlib import Path
-from typing import Literal, NamedTuple
+from typing import BinaryIO, Literal, NamedTuple
 
+from callboard.attachments import CHUNK_BYTES, attachments_of
 from callboard.attachments import attachment as attachment_of
-from callboard.attachments import attachments_of
 from callboard.bellhop_client import Caller
 from callboard.cli.context import as_caller, bellhop, session_route, settings, settle_read
 from callboard.cli.invitations import invitation_receipts, read_invitation
@@ -453,6 +457,76 @@ def _private(path: str, flags: int) -> int:
     return os.open(path, flags, 0o600)
 
 
+@contextmanager
+def _reading_stored(item: Attachment, stored: Path) -> Iterator[None]:
+    try:
+        yield
+    except OSError as error:
+        raise CallboardError(
+            f"attachment {item.id}: cannot read its file {stored}: {error.strerror or error}",
+            code="attachment_missing",
+        ) from error
+
+
+def _stored_file_exists(item: Attachment, stored: Path) -> bool:
+    with _reading_stored(item, stored):
+        try:
+            return stat.S_ISREG(stored.stat().st_mode)
+        except FileNotFoundError:
+            return False
+
+
+def _discard_partial(out: str, identity: os.stat_result) -> None:
+    try:
+        if os.path.samestat(identity, os.lstat(out)):
+            os.unlink(out)
+    except FileNotFoundError:
+        pass
+    except OSError as error:
+        diagnostic(f"--out: cannot remove partial copy {out}: {error.strerror or error}")
+
+
+def _write_all(target: FileIO, chunk: bytes) -> None:
+    remaining = memoryview(chunk)
+    while remaining:
+        written = target.write(remaining)
+        if not written:
+            raise OSError(errno.EIO, "no bytes were written")
+        remaining = remaining[written:]
+
+
+def _copy_chunks(item: Attachment, stored: Path, source: BinaryIO, target: FileIO) -> None:
+    while True:
+        with _reading_stored(item, stored):
+            chunk = source.read(CHUNK_BYTES)
+        if not chunk:
+            return
+        _write_all(target, chunk)
+
+
+def _copy_stored(item: Attachment, stored: Path, source: BinaryIO, out: str) -> None:
+    caller_mask = signal.pthread_sigmask(signal.SIG_BLOCK, set())
+    try:
+        # An interrupt between creating the file and arming its cleanup waits until both are done.
+        signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGINT})
+        # `created` stays open through cleanup, so a replacement cannot reuse its inode.
+        with open(out, "xb", buffering=0, opener=_private) as created:
+            identity = os.fstat(created.fileno())
+            try:
+                signal.pthread_sigmask(signal.SIG_SETMASK, caller_mask)
+                # Unbuffered, so closing cannot replace an earlier error or interrupt.
+                with open(os.dup(created.fileno()), "wb", buffering=0) as target:
+                    _copy_chunks(item, stored, source, target)
+            except BaseException:
+                try:
+                    signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGINT})
+                finally:
+                    _discard_partial(out, identity)
+                raise
+    finally:
+        signal.pthread_sigmask(signal.SIG_SETMASK, caller_mask)
+
+
 def attachment(args: argparse.Namespace, runtime: Runtime) -> int:
     bell = bellhop(runtime, settings(runtime))
     with as_caller(args, runtime, bell) as (conn, caller):
@@ -462,7 +536,7 @@ def attachment(args: argparse.Namespace, runtime: Runtime) -> int:
         item, message_id = found
         require_message(conn, message_id, caller.handle)
     stored = attachments_dir(runtime.env) / item.sha256
-    if not stored.is_file():
+    if not _stored_file_exists(item, stored):
         raise CallboardError(
             f"attachment {item.id} is missing its file {stored}", code="attachment_missing"
         )
@@ -471,18 +545,16 @@ def attachment(args: argparse.Namespace, runtime: Runtime) -> int:
         return 0
     if os.path.isdir(args.out):
         raise CallboardError(f"--out: {args.out} is a directory; name a file", code="usage")
-    created = False
+    with _reading_stored(item, stored):
+        source = stored.open("rb")
     try:
-        with stored.open("rb") as source, open(args.out, "xb", opener=_private) as target:
-            created = True
-            shutil.copyfileobj(source, target)
+        with source:
+            _copy_stored(item, stored, source, args.out)
     except FileExistsError as error:
         raise CallboardError(f"--out: {args.out} already exists", code="usage") from error
     except OSError as error:
-        if created:
-            Path(args.out).unlink(missing_ok=True)
         raise CallboardError(
-            f"--out: cannot write {args.out}: {error.strerror}", code="usage"
+            f"--out: cannot write {args.out}: {error.strerror or error}", code="usage"
         ) from error
     _got(args, item, runtime, args.out)
     return 0
