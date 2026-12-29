@@ -2,6 +2,7 @@ import argparse
 import errno
 import os
 import shlex
+import signal
 import sqlite3
 import stat
 from collections.abc import Iterator, Mapping, Sequence
@@ -486,22 +487,33 @@ def _write_all(target: FileIO, chunk: bytes) -> None:
         remaining = remaining[written:]
 
 
+def _copy_chunks(item: Attachment, stored: Path, source: BinaryIO, target: FileIO) -> None:
+    while True:
+        with _reading_stored(item, stored):
+            chunk = source.read(CHUNK_BYTES)
+        if not chunk:
+            return
+        _write_all(target, chunk)
+
+
 def _copy_stored(item: Attachment, stored: Path, source: BinaryIO, out: str) -> None:
-    # `created` stays open through cleanup, so a replacement cannot reuse its inode.
-    with open(out, "xb", buffering=0, opener=_private) as created:
-        identity = os.fstat(created.fileno())
-        try:
-            # Unbuffered, so closing cannot replace an earlier error or interrupt.
-            with open(os.dup(created.fileno()), "wb", buffering=0) as target:
-                while True:
-                    with _reading_stored(item, stored):
-                        chunk = source.read(CHUNK_BYTES)
-                    if not chunk:
-                        break
-                    _write_all(target, chunk)
-        except BaseException:
-            _discard_partial(out, identity)
-            raise
+    caller_mask = signal.pthread_sigmask(signal.SIG_BLOCK, set())
+    try:
+        # An interrupt between creating the file and arming its cleanup waits until both are done.
+        signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGINT})
+        # `created` stays open through cleanup, so a replacement cannot reuse its inode.
+        with open(out, "xb", buffering=0, opener=_private) as created:
+            identity = os.fstat(created.fileno())
+            try:
+                signal.pthread_sigmask(signal.SIG_SETMASK, caller_mask)
+                # Unbuffered, so closing cannot replace an earlier error or interrupt.
+                with open(os.dup(created.fileno()), "wb", buffering=0) as target:
+                    _copy_chunks(item, stored, source, target)
+            except BaseException:
+                _discard_partial(out, identity)
+                raise
+    finally:
+        signal.pthread_sigmask(signal.SIG_SETMASK, caller_mask)
 
 
 def attachment(args: argparse.Namespace, runtime: Runtime) -> int:

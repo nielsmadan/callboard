@@ -2,10 +2,11 @@ import errno
 import hashlib
 import io
 import os
+import signal
 import sqlite3
 import stat
 import time
-from collections.abc import Buffer, Callable
+from collections.abc import Buffer, Callable, Iterator
 from contextlib import closing
 from datetime import datetime
 from pathlib import Path
@@ -626,6 +627,83 @@ def test_an_interrupted_out_copy_can_be_retried(cb: Callboard, sent: Path, tmp_p
     assert not out.exists()
     assert cb(*GET, "--out", str(out)).code == 0
     assert out.read_bytes() == BINARY
+
+
+@pytest.fixture(params=[set(), {signal.SIGUSR1}], ids=["empty", "usr1"])
+def caller_mask(request: pytest.FixtureRequest) -> Iterator[set[signal.Signals]]:
+    handler = signal.signal(signal.SIGINT, signal.default_int_handler)
+    original = signal.pthread_sigmask(signal.SIG_SETMASK, request.param)
+    try:
+        yield request.param
+    finally:
+        signal.pthread_sigmask(signal.SIG_SETMASK, original)
+        signal.signal(signal.SIGINT, handler)
+
+
+def _signal_mask() -> set[int]:
+    return set(signal.pthread_sigmask(signal.SIG_BLOCK, set()))
+
+
+def _interrupt_when_opened(monkeypatch: pytest.MonkeyPatch) -> None:
+    def opener(path: str, flags: int) -> int:
+        try:
+            return os.open(path, flags, 0o600)
+        finally:
+            signal.raise_signal(signal.SIGINT)
+
+    monkeypatch.setattr("callboard.cli.reading._private", opener)
+
+
+def test_an_interrupt_as_the_out_file_is_created_leaves_nothing(
+    cb: Callboard, sent: Path, tmp_path: Path, caller_mask: set[signal.Signals]
+) -> None:
+    out = tmp_path / "copy.bin"
+    with pytest.MonkeyPatch.context() as patched:
+        _interrupt_when_opened(patched)
+        with pytest.raises(KeyboardInterrupt):
+            cb(*GET, "--out", str(out))
+    assert not out.exists()
+    assert _signal_mask() == caller_mask
+    assert cb(*GET, "--out", str(out)).code == 0
+    assert out.read_bytes() == BINARY
+
+
+def test_an_interrupt_as_an_existing_out_is_refused_keeps_it(
+    cb: Callboard,
+    sent: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caller_mask: set[signal.Signals],
+) -> None:
+    out = tmp_path / "copy.bin"
+    out.write_bytes(b"keep")
+    _interrupt_when_opened(monkeypatch)
+    with pytest.raises(KeyboardInterrupt):
+        cb(*GET, "--out", str(out))
+    assert out.read_bytes() == b"keep"
+    assert _signal_mask() == caller_mask
+
+
+def test_out_copies_under_the_callers_signal_mask(
+    cb: Callboard,
+    sent: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caller_mask: set[signal.Signals],
+) -> None:
+    while_writing: list[set[int]] = []
+
+    class Target(io.FileIO):
+        def write(self, data: Buffer, /) -> int:
+            while_writing.append(_signal_mask())
+            return super().write(data)
+
+    _open_with(monkeypatch, Target)
+    out = tmp_path / "copy.bin"
+    assert cb(*GET, "--out", str(out)).code == 0
+    assert while_writing == [caller_mask]
+    assert cb(*GET, "--out", str(out)).code == 2
+    assert _signal_mask() == caller_mask
 
 
 @pytest.mark.parametrize("fail_when", [_fail_after_ten_bytes, _fail_first_close])
