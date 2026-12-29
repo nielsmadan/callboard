@@ -125,6 +125,82 @@ def test_a_short_body_and_a_subject_match_keep_the_start_of_the_body(cb: Callboa
     assert subject["preview"] == "x" * 139 + "…"
 
 
+@pytest.mark.parametrize(
+    ("body", "query", "before", "shown"),
+    [
+        ("a" * 300 + "end\nstart" + "b" * 300, "END\nstart", "a" * 30, "end\\nstart"),
+        ("a" * 300 + "end\tstart" + "b" * 300, "d\ts", "a" * 28 + "en", "d\\tstart"),
+        (
+            "end\\nstart" + "a" * 300 + "end\nstart" + "b" * 300,
+            "end\nstart",
+            "a" * 30,
+            "end\\nstart",
+        ),
+        (
+            "end\nstart" + "a" * 300 + "end\\nstart" + "b" * 300,
+            "end\\nstart",
+            "a" * 30,
+            "end\\nstart",
+        ),
+        ("x\note" + "a" * 300 + "note" + "b" * 300, "NOTE", "a" * 30, "note"),
+        ("\u0085\n\t" + "ß" * 300 + "Straße" + "b" * 300, "STRASSE", "ß" * 30, "Straße"),
+        ("a" * 300 + "\n\t" + "needle" + "b" * 300, "needle", "a" * 26 + "\\n\\t", "needle"),
+    ],
+    ids=[
+        "line-break",
+        "tab",
+        "line-break-after-literal-escape",
+        "literal-escape-after-line-break",
+        "plain-query-after-lookalike",
+        "casefold-expansion-after-escapes",
+        "escapes-inside-the-context",
+    ],
+)
+def test_a_preview_follows_the_match_in_the_stored_text(
+    cb: Callboard, body: str, query: str, before: str, shown: str
+) -> None:
+    send(cb, "--as", "enki", "dm", "nanna", body)
+
+    [match] = matches(cb, "nanna", query)
+
+    lead = f"…{before}{shown}"
+    assert match["preview"] == lead + "b" * (139 - len(lead)) + "…"
+    assert cb("--as", "nanna", "search", query).out.endswith(f"  enki: {match['preview']}\n")
+
+
+def test_a_subject_match_ignores_an_escape_lookalike_in_the_body(cb: Callboard) -> None:
+    mail(cb, "Release note", "a" * 200 + "\note" + "b" * 300)
+
+    [match] = matches(cb, "nanna", "note")
+
+    assert match["preview"] == "a" * 139 + "…"
+    assert cb("--as", "nanna", "search", "note").out.endswith(f"  enki: {match['preview']}\n")
+
+
+def _unused(*_args: object, **_kwargs: object) -> object:
+    raise AssertionError("built the view that is not printed")
+
+
+def test_search_builds_only_the_requested_view(
+    cb: Callboard, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    send(cb, "--as", "enki", "dm", "nanna", "needle one")
+    send(cb, "--as", "enki", "dm", "nanna", "needle two")
+    argv = ("--as", "nanna", "search", "needle", "--limit", "1")
+
+    with monkeypatch.context() as patch:
+        patch.setattr("callboard.cli.reading.search_json", _unused)
+        text = cb(*argv)
+    assert (text.code, len(text.out.splitlines())) == (0, 2)
+    assert "enki: needle two\nolder messages: callboard " in text.out
+
+    with monkeypatch.context() as patch:
+        patch.setattr("callboard.cli.reading.search_lines", _unused)
+        found = cb(*argv, "--json")
+    assert [match["preview"] for match in found.json()["matches"]] == ["needle two"]
+    assert found.json()["more"] is True
+
+
 def test_filters_intersect(cb: Callboard, tmp_path: Path) -> None:
     attachment = tmp_path / "notes.txt"
     attachment.write_text("notes")

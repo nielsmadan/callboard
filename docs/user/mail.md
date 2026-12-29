@@ -20,6 +20,10 @@ sent cb_bceb9f8770c7 to mail:3d00fc950c05
   to 80 characters.
 - `--urgent` rings at `idle` instead, like a direct message. A short urgent mail arrives in full.
   A recipient who is [away](chat.md#away) is held even with `--urgent`; you are told so.
+- Bellhop cannot hold a ring for a
+  [verified unnamed OpenCode session](getting-started.md#join-from-an-agent-session).
+  Mail to it without `--urgent`, or any mail while it is away, rings nothing and stays unread in
+  Callboard.
 - `--attach PATH` works as in [chat](chat.md#attachments).
 - With screening enabled, replies are checked with the thread subject. A flagged delivery
   rings with a warning and message ID, including urgent mail. [Message screening](security.md)

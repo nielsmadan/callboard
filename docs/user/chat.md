@@ -338,7 +338,10 @@ change immediately. Without `--as` or `CALLBOARD_AS`, identity resolution calls 
 `bellhop whoami`, which can start the Bellhop drainer and update Bellhop state. Set an explicit
 caller for polling when those side effects are undesirable.
 
-A ring can be `suppressed` by the recipient's DM attention setting. A deactivated handle has no
+A ring is `suppressed` by the recipient's DM attention setting, or while a
+[verified unnamed OpenCode session](getting-started.md#join-from-an-agent-session)
+is [away](#away): Bellhop cannot hold a ring for it. Such a session is never `wakeable`, and an
+agent whose name equals its session ID does not count as it. A deactivated handle has no
 route until it rejoins, although its history remains. Stores from before schema version 6 and
 older federation stores without participant identity columns need a normal Callboard command to
 upgrade them before `contacts` can read them; the command never migrates a store itself.
@@ -633,8 +636,8 @@ utu        none  -      -
 ## Away
 
 Before a shutdown, a restart or a long stretch of critical work, a session marks itself away.
-Its rings are held, and everyone who messages it is told at once when it will be back and to
-use mail in the meantime. In nanna's session:
+Its rings are held (suppressed for a verified unnamed OpenCode session), and everyone who messages
+it is told at once when it will be back and to use mail in the meantime. In nanna's session:
 
 ```
 $ callboard away "restarting after the upgrade; back in 45 minutes" --until 2026-12-07T16:37Z
@@ -663,10 +666,15 @@ nanna      hold  pending  -
   `bellhop inbox` and never starts or interrupts the agent: `--now` and mail `--urgent` are held
   too. A ring that was still pending when the session went away is held when it is retried.
   `--no-ping`, a muted conversation and a recipient without a route still ring nothing.
+- Bellhop cannot hold a ring for a
+  [verified unnamed OpenCode session](getting-started.md#join-from-an-agent-session).
+  While it is away, the ring is `none` instead of `hold`, a pending ring is dropped when it is
+  retried, and messages stay unread in Callboard. `away` then says
+  `your rings are suppressed, not held`.
 - Only the sender of a direct message, a group message that mentions the away handle, a thread
-  reply it follows, or mail to it gets the notice. Other group traffic is held without one. `--json` lists the away
-  recipients in `away`.
-- Messages from paired machines are held the same way. Away stays on this machine: a sender on
+  reply it follows, or mail to it gets the notice. Other group traffic is held or
+  suppressed the same way, without a notice. `--json` lists the away recipients in `away`.
+- Messages from paired machines are treated the same way. Away stays on this machine: a sender on
   another machine gets no notice.
 - `--for` takes minutes, hours or days (`30m`, `2h`, `1d`, up to a year); `--until` takes an ISO
   8601 time with a timezone, up to a year ahead. Without either, away lasts until `back`. The
@@ -791,7 +799,10 @@ trace-copy.log
   per file; set `max_attachment_bytes` to change it.
 - Stored files are read-only (mode 0400) and shared by every message with the same content; a
   send of content already stored puts back a stored file that was changed.
-- `--out` never overwrites an existing file and writes the copy with mode 0600.
+- `--out` never overwrites an existing file and writes the copy with mode 0600. If the copy fails or
+  Ctrl-C stops it, callboard removes the partial file, and says so on stderr if it cannot. A
+  Ctrl-C after the last byte is written can leave the complete copy; a killed process can leave a
+  partial one. A file left at that path must be moved or deleted before you run the command again.
 - `callboard doctor --prune` deletes stored files no message refers to, once they are an hour
   old.
 

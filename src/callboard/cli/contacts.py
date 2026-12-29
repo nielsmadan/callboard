@@ -1,25 +1,62 @@
 import argparse
 import sqlite3
 from contextlib import closing
+from typing import NamedTuple
 
 from callboard.cli.context import bellhop, settings
 from callboard.cli.presentation import diagnostic, emit
 from callboard.errors import CallboardError
-from callboard.identity import contact_inventory, resolve_caller, validate_handle
+from callboard.identity import (
+    OPENCODE_HARNESS,
+    contact_inventory,
+    resolve_caller,
+    validate_handle,
+)
 from callboard.jsonout import ok_payload
 from callboard.models import Runtime
 from callboard.paths import store_path
-from callboard.store import contact_rows, contacts_schema_usable, open_readonly, read_transaction
+from callboard.store import (
+    contact_rows,
+    contacts_schema_usable,
+    exact_opencode_handles,
+    open_readonly,
+    read_transaction,
+)
+
+
+class _Inventory(NamedTuple):
+    rows: list[dict[str, object]]
+    complete: bool
+
+
+def _exact_opencode_matches(
+    route: str, sessions: list[dict[str, object]], agents: list[dict[str, object]]
+) -> tuple[list[dict[str, object]], bool]:
+    listed = [item for item in sessions if item.get("session_id") == route]
+    matching = [
+        item
+        for item in listed
+        if item.get("agent") is None and item.get("harness") == OPENCODE_HARNESS
+    ]
+    claimed = any(
+        isinstance(binding := item.get("binding"), dict)
+        and binding.get("state") == "live"
+        and binding.get("session_id") == route
+        for item in agents
+    )
+    return matching, claimed or len(matching) != len(listed)
 
 
 def _status(
     row: sqlite3.Row,
-    sessions: list[dict[str, object]],
-    agents: list[dict[str, object]],
-    sessions_complete: bool,
-    agents_complete: bool,
+    session_inventory: _Inventory,
+    agent_inventory: _Inventory,
     as_of: str,
+    *,
+    exact_opencode: bool,
 ) -> dict[str, object]:
+    sessions, sessions_complete = session_inventory
+    agents, agents_complete = agent_inventory
     route = row["route"] if row["pruned_at"] is None else None
     remote = "/" in row["handle"]
     away = (
@@ -30,7 +67,11 @@ def _status(
             and (row["away_ends_at"] is None or row["away_ends_at"] > as_of)
         )
     )
-    matching_agents = [item for item in agents if item.get("agent") == route and route is not None]
+    matching_agents = [
+        item
+        for item in agents
+        if item.get("agent") == route and route is not None and not exact_opencode
+    ]
     bound = {
         binding.get("session_id")
         for item in matching_agents
@@ -52,7 +93,9 @@ def _status(
     )
     aliases = [item for item in sessions if route is not None and item.get("agent") == route]
     conflict = len(matching_agents) > 1
-    if matching_agents:
+    if exact_opencode:
+        matching, conflict = _exact_opencode_matches(row["route"], sessions, agents)
+    elif matching_agents:
         conflict = conflict or any(item.get("session_id") not in bound for item in aliases)
         matching = [item for item in matching if item.get("session_id") in bound]
     elif agents_complete and aliases:
@@ -97,7 +140,7 @@ def _status(
     elif row["attention"] in {"mute", "mentions"}:
         ring = "suppressed"
     elif away:
-        ring = "held (away)"
+        ring = "suppressed" if exact_opencode else "held (away)"
     elif session and checked and isinstance(reachable, bool):
         ring = "reachable" if reachable else "unreachable"
     elif session:
@@ -202,6 +245,7 @@ def contacts(args: argparse.Namespace, runtime: Runtime) -> int:
                 code=error.code,
             ) from error
         rows = contact_rows(conn, caller.handle, include_archived=args.include_archived)
+        exact_opencode = exact_opencode_handles(conn, [row["handle"] for row in rows])
     sessions: list[dict[str, object]] = []
     agents: list[dict[str, object]] = []
     sessions_complete = agents_complete = False
@@ -218,7 +262,14 @@ def contacts(args: argparse.Namespace, runtime: Runtime) -> int:
         warnings.extend(found)
     as_of = runtime.clock()
     result = [
-        _status(row, sessions, agents, sessions_complete, agents_complete, as_of) for row in rows
+        _status(
+            row,
+            _Inventory(sessions, sessions_complete),
+            _Inventory(agents, agents_complete),
+            as_of,
+            exact_opencode=row["handle"] in exact_opencode,
+        )
+        for row in rows
     ]
     for warning in warnings:
         diagnostic(warning)

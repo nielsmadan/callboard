@@ -1,13 +1,20 @@
+import math
 import os
+import sqlite3
+import subprocess
+from collections.abc import Sequence
 from contextlib import closing
+from functools import partial
+from typing import NoReturn
 
 import pytest
 
+from callboard.bellhop_client import call
 from callboard.cli.dispatch import run
 from callboard.models import Runtime
 from callboard.paths import store_path
 from callboard.refs import dm_id
-from callboard.store import MIGRATIONS, connect, migrate, open_store
+from callboard.store import MIGRATIONS, connect, contact_rows, migrate, open_store
 from helpers import CLOCK, Callboard, FakeBellhop, history_rows, seed
 
 
@@ -121,16 +128,31 @@ def test_receipt_counts_follow_acknowledgements(cb: Callboard, bellhop: FakeBell
     assert bellhop.calls() == []
 
 
-def test_inventory_deadline_keeps_message_summary(cb: Callboard, bellhop: FakeBellhop) -> None:
+def test_inventory_deadline_keeps_message_summary(
+    cb: Callboard, bellhop: FakeBellhop, monkeypatch: pytest.MonkeyPatch
+) -> None:
     seed(("me", "me"), ("other", "other"))
     _dm("other")
-    bellhop.behave(sleep=1)
-    result = cb("--as", "me", "contacts", "--json", deadline=0.1)
+    now = 0.0
+    attempts: list[list[str]] = []
+
+    def time_out(argv: Sequence[str], _env: object, timeout: float, *_: object) -> NoReturn:
+        nonlocal now
+        attempts.append(list(argv[1:]))
+        now = math.inf
+        raise subprocess.TimeoutExpired(argv, timeout)
+
+    monkeypatch.setattr("callboard.bellhop_client._exchange", time_out)
+    monkeypatch.setattr("callboard.identity.call", partial(call, now=lambda: now))
+    result = cb("--as", "me", "contacts", "--json")
     assert result.code == 0
     assert result.json()["contacts"][0]["unread_by_me"] == 1
     assert result.json()["contacts"][0]["presence"] == "unknown"
-    assert result.json()["warnings"]
-    assert bellhop.calls() == [["sessions", "--json", "--read-only"]]
+    assert result.json()["warnings"] == [
+        "bellhop sessions inventory unavailable",
+        "bellhop agents inventory unavailable",
+    ]
+    assert attempts == [["sessions", "--json", "--read-only"]]
 
 
 def test_many_contacts_use_same_inventory_calls(cb: Callboard, bellhop: FakeBellhop) -> None:
@@ -590,3 +612,259 @@ def test_unchecked_running_session_reports_unknown_ring(
     assert result.code == 0, result.err
     row = result.json()["contacts"][0]
     assert (row["presence"], row["ring"], row["route_checked"]) == ("running", "unknown", False)
+
+
+OPENCODE_ROUTE = "ses_contact1"
+
+
+def _claim_opencode(cb: Callboard, bellhop: FakeBellhop) -> None:
+    bellhop.respond(
+        "whoami",
+        {
+            "schema_version": 1,
+            "status": "ok",
+            "warnings": [],
+            "session": {
+                "session_id": OPENCODE_ROUTE,
+                "harness": "opencode",
+                "title": None,
+                "agent": None,
+            },
+        },
+    )
+    joined = cb("join", "oc", "--native-session", OPENCODE_ROUTE, "--json")
+    assert joined.code == 0, joined.err
+    _dm("oc")
+
+
+def _inventories(
+    bellhop: FakeBellhop,
+    sessions: list[dict[str, object]],
+    agents: list[dict[str, object]],
+    *,
+    session_warnings: tuple[str, ...] = (),
+) -> None:
+    bellhop.respond(
+        "sessions",
+        {
+            "schema_version": 1,
+            "status": "ok",
+            "warnings": list(session_warnings),
+            "sessions": sessions,
+        },
+    )
+    bellhop.respond(
+        "agents", {"schema_version": 1, "status": "ok", "warnings": [], "agents": agents}
+    )
+
+
+def _session(session_id: str = OPENCODE_ROUTE, **changes: object) -> dict[str, object]:
+    return {
+        "session_id": session_id,
+        "harness": "opencode",
+        "agent": None,
+        "reachable": True,
+        "reachability_checked": True,
+        "phase": "idle",
+        "observed_at": CLOCK,
+    } | changes
+
+
+def _agent(name: str = OPENCODE_ROUTE, session_id: str | None = None) -> dict[str, object]:
+    binding = None if session_id is None else {"state": "live", "session_id": session_id}
+    return {"agent": name, "configured": True, "binding": binding}
+
+
+def _contact(cb: Callboard, *flags: str, clock: str = CLOCK) -> dict[str, object]:
+    result = cb("--as", "me", "contacts", "--json", *flags, clock=clock)
+    assert result.code == 0, result.err
+    (row,) = result.json()["contacts"]
+    assert isinstance(row, dict)
+    return row
+
+
+def test_away_exact_opencode_ring_is_suppressed_until_away_ends(
+    cb: Callboard, bellhop: FakeBellhop
+) -> None:
+    seed(("me", "me"))
+    _claim_opencode(cb, bellhop)
+    _inventories(bellhop, [_session()], [])
+    assert cb("--as", "oc", "away", "--for", "30m").code == 0
+    away = _contact(cb)
+    assert (away["presence"], away["away"], away["ring"]) == ("running", True, "suppressed")
+    expired = _contact(cb, clock="2026-11-14T10:00:00Z")
+    assert (expired["away"], expired["ring"]) == (False, "reachable")
+    assert cb("--as", "oc", "back").code == 0
+    ended = _contact(cb)
+    assert (ended["away"], ended["ring"]) == (False, "reachable")
+
+
+def test_away_opencode_route_without_native_provenance_is_held(
+    cb: Callboard, bellhop: FakeBellhop
+) -> None:
+    seed(("me", "me"), ("oc", OPENCODE_ROUTE))
+    _dm("oc")
+    _inventories(bellhop, [_session("s1", agent=OPENCODE_ROUTE)], [_agent(session_id="s1")])
+    present = _contact(cb)
+    assert (present["presence"], present["ring"]) == ("running", "reachable")
+    assert cb("--as", "oc", "away").code == 0
+    assert _contact(cb)["ring"] == "held (away)"
+
+
+@pytest.mark.parametrize("bound_to", [None, "s1"])
+def test_same_named_agent_does_not_replace_an_exact_opencode_session(
+    cb: Callboard, bellhop: FakeBellhop, bound_to: str | None
+) -> None:
+    seed(("me", "me"))
+    _claim_opencode(cb, bellhop)
+    named = _session("s1", agent=OPENCODE_ROUTE, reachable=False, phase="working")
+    _inventories(
+        bellhop,
+        [_session(), *([named] if bound_to else [])],
+        [_agent(session_id=bound_to)],
+    )
+    row = _contact(cb)
+    assert (row["presence"], row["ring"], row["phase"]) == ("running", "reachable", "idle")
+
+
+@pytest.mark.parametrize("bound_to", [None, "s1"])
+def test_unlisted_exact_opencode_session_is_not_wakeable(
+    cb: Callboard, bellhop: FakeBellhop, bound_to: str | None
+) -> None:
+    seed(("me", "me"))
+    _claim_opencode(cb, bellhop)
+    named = _session("s1", agent=OPENCODE_ROUTE)
+    _inventories(bellhop, [named] if bound_to else [], [_agent(session_id=bound_to)])
+    row = _contact(cb)
+    assert (row["presence"], row["ring"], row["phase"]) == ("not listed", "no route", None)
+
+
+@pytest.mark.parametrize(
+    ("sessions", "agents", "warnings"),
+    [
+        ([_session(agent="enki")], [], ()),
+        ([_session(agent=OPENCODE_ROUTE)], [_agent(session_id=OPENCODE_ROUTE)], ()),
+        ([_session(harness="codex")], [], ()),
+        ([_session(harness=None)], [], ()),
+        ([_session()], [_agent("enki", OPENCODE_ROUTE)], ()),
+        ([_session(), _session()], [], ()),
+        ([], [_agent()], ("incomplete snapshot",)),
+    ],
+    ids=[
+        "other-agent",
+        "same-named-agent",
+        "other-harness",
+        "no-harness",
+        "bound-to-an-agent",
+        "duplicate",
+        "incomplete",
+    ],
+)
+def test_uncertain_exact_opencode_evidence_is_unknown(
+    cb: Callboard,
+    bellhop: FakeBellhop,
+    sessions: list[dict[str, object]],
+    agents: list[dict[str, object]],
+    warnings: tuple[str, ...],
+) -> None:
+    seed(("me", "me"))
+    _claim_opencode(cb, bellhop)
+    _inventories(bellhop, sessions, agents, session_warnings=warnings)
+    row = _contact(cb)
+    assert (row["presence"], row["ring"], row["route_checked"]) == ("unknown", "unknown", None)
+
+
+def test_exact_provenance_comes_from_the_same_snapshot_as_the_route(
+    cb: Callboard, bellhop: FakeBellhop, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seed(("me", "me"))
+    _claim_opencode(cb, bellhop)
+    _inventories(bellhop, [_session()], [])
+    assert cb("--as", "oc", "away").code == 0
+
+    def rebind_after_reading(
+        conn: sqlite3.Connection, caller: str, *, include_archived: bool
+    ) -> list[sqlite3.Row]:
+        found = contact_rows(conn, caller, include_archived=include_archived)
+        with closing(open_store(store_path(os.environ))) as writer:
+            writer.execute("UPDATE participants SET route = 'moved' WHERE handle = 'oc'")
+        return found
+
+    monkeypatch.setattr("callboard.cli.contacts.contact_rows", rebind_after_reading)
+    assert _contact(cb)["ring"] == "suppressed"
+    assert _contact(cb)["ring"] == "held (away)"
+
+
+@pytest.mark.parametrize("attention", ["mute", "mentions"])
+def test_attention_suppresses_a_reachable_exact_opencode_session(
+    cb: Callboard, bellhop: FakeBellhop, attention: str
+) -> None:
+    seed(("me", "me"))
+    _claim_opencode(cb, bellhop)
+    _inventories(bellhop, [_session()], [])
+    with closing(open_store(store_path(os.environ))) as conn:
+        conn.execute("UPDATE members SET attention = ? WHERE handle = 'oc'", (attention,))
+    row = _contact(cb)
+    assert (row["presence"], row["away"], row["ring"]) == ("running", False, "suppressed")
+
+
+def test_failed_agent_binding_does_not_claim_an_exact_opencode_session(
+    cb: Callboard, bellhop: FakeBellhop
+) -> None:
+    seed(("me", "me"))
+    _claim_opencode(cb, bellhop)
+    failed = _agent("enki") | {"binding": {"state": "failed", "session_id": OPENCODE_ROUTE}}
+    _inventories(bellhop, [_session()], [failed])
+    row = _contact(cb)
+    assert (row["presence"], row["ring"]) == ("running", "reachable")
+
+
+def test_listed_exact_opencode_session_counts_in_an_incomplete_inventory(
+    cb: Callboard, bellhop: FakeBellhop
+) -> None:
+    seed(("me", "me"))
+    _claim_opencode(cb, bellhop)
+    _inventories(bellhop, [_session()], [], session_warnings=("incomplete snapshot",))
+    row = _contact(cb)
+    assert (row["presence"], row["ring"]) == ("running", "reachable")
+
+
+def test_unprobed_exact_opencode_session_reports_unknown_ring(
+    cb: Callboard, bellhop: FakeBellhop
+) -> None:
+    seed(("me", "me"))
+    _claim_opencode(cb, bellhop)
+    _inventories(bellhop, [_session(reachable=False, reachability_checked=False)], [_agent()])
+    row = _contact(cb, "--no-probe")
+    assert (row["presence"], row["ring"], row["route_checked"]) == ("running", "unknown", False)
+
+
+def test_store_without_native_provenance_reports_away_opencode_route_as_held(
+    cb: Callboard, bellhop: FakeBellhop
+) -> None:
+    path = store_path(os.environ)
+    path.parent.mkdir(parents=True)
+    ident = dm_id("me", "oc")
+    with closing(connect(path)) as conn:
+        migrate(conn, MIGRATIONS[:19])
+        conn.executemany(
+            "INSERT INTO participants (handle, kind, route, created_at) VALUES (?, 'agent', ?, ?)",
+            [("me", "me", CLOCK), ("oc", OPENCODE_ROUTE, CLOCK)],
+        )
+        conn.execute(
+            "INSERT INTO conversations (id, kind, created_by, created_at) VALUES (?, 'dm', 'me', ?)",
+            (ident, CLOCK),
+        )
+        conn.executemany(
+            "INSERT INTO members (conversation_id, handle, role, joined_at) VALUES (?, ?, 'member', ?)",
+            [(ident, person, CLOCK) for person in ("me", "oc")],
+        )
+        conn.execute("INSERT INTO away (handle, started_at) VALUES ('oc', ?)", (CLOCK,))
+    _inventories(bellhop, [_session()], [])
+    row = _contact(cb)
+    assert (row["presence"], row["away"], row["ring"]) == ("running", True, "held (away)")
+    with closing(connect(path)) as conn:
+        assert (
+            conn.execute("SELECT value FROM meta WHERE key = 'schema_version'").fetchone()[0]
+            == "19"
+        )

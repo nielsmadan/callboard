@@ -134,8 +134,8 @@ and shared by every message with the same content, so never edit it; `callboard 
 
 ## Away
 
-Before a restart, shutdown or long critical work, run `callboard away "why" --for 30m`: your rings
-are held and senders are told to mail you; `callboard back` ends it. `@x is away …` means: mail it.
+Before a restart, shutdown or long critical work, run `callboard away "why" --for 30m`: rings are held
+(none for unnamed OpenCode) and senders told to mail; `callboard back` ends it. `@x is away …`: mail it.
 
 ## When something goes wrong
 

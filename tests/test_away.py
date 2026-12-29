@@ -72,6 +72,24 @@ def test_away_without_an_end_lasts_until_back(cb: Callboard) -> None:
     )
 
 
+def test_away_tells_an_exact_opencode_session_its_rings_are_suppressed(
+    cb: Callboard, bellhop: FakeBellhop
+) -> None:
+    route = "ses_away1"
+    session = {"session_id": route, "harness": "opencode", "title": None, "agent": None}
+    bellhop.respond(
+        "whoami", {"schema_version": 1, "status": "ok", "warnings": [], "session": session}
+    )
+    assert cb("join", "oc", "--native-session", route, "--json").code == 0
+    assert cb("--as", "oc", "away").out == (
+        "oc is away; your rings are suppressed, not held, until you run: callboard back\n"
+    )
+    assert cb("--as", "oc", "away", "restarting", "--for", "30m").out == (
+        f"oc is away until {ENDS}: restarting; your rings are suppressed, not held, until it"
+        " ends or you run: callboard back\n"
+    )
+
+
 def test_a_note_at_the_limit_is_kept_whole(cb: Callboard) -> None:
     assert cb("--as", "nanna", "away", "x" * 1000).code == 0
     assert rows("SELECT length(note) FROM away") == [(1000,)]

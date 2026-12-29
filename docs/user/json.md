@@ -79,7 +79,8 @@ in this envelope too, whenever `--json` appears on the command line.
   (a live session or a configured agent; also when bellhop cannot say), or an agent join conflicts with an existing route or a stale `--replace-route`, or `join` from an agent
   session named a human's handle, or first-contact DM admission for a configured agent hits a route
   or concurrent join conflict.
-- `attachment_missing`: an attachment row exists but its file is gone from `attachments/`.
+- `attachment_missing`: an attachment row exists but its file in `attachments/` is gone or cannot
+  be read.
 - `screening_rejected`: the score reached the rejection threshold. Group descriptions, away notes
   and deletion reasons are also rejected when the score reaches the flag threshold.
 - `screening_unavailable`: screening could not complete. `screening_failure` identifies the
@@ -640,6 +641,8 @@ one entry per recipient (never the sender), with the ping each one gets: `idle` 
 message (`now` with `--now`, `none` with `--no-ping`); `idle` or `now` for mentioned group
 members and `none` for the rest; `hold` for mail (`idle` with `--urgent`). A recipient with no
 route always gets `none`, and a recipient who is away gets `hold` in place of `idle` or `now`.
+A [verified unnamed OpenCode session](getting-started.md#join-from-an-agent-session)
+gets `none` wherever another recipient would get `hold`.
 `away` lists away objects for the away recipients the sender is told about: the recipient of a
 direct message, the mentioned members of a group message, every mail recipient. The text output
 adds one notice line for each. The receipts are read back after ringing: `bellhop_id` and
@@ -811,7 +814,9 @@ unchecked reachability is never reported as unreachable. See [Contacts](chat.md#
 for the polling and caller-resolution constraints.
 
 `presence` is `running`, `not listed`, or `unknown`. `ring` is `reachable`, `unreachable`,
-`wakeable`, `no route`, `held (away)`, `suppressed`, or `unknown`. `route_checked` is true or
+`wakeable`, `no route`, `held (away)`, `suppressed`, or `unknown`. An away contact is
+`suppressed` instead of `held (away)` when it is a verified unnamed OpenCode session, which is
+never `wakeable`. `route_checked` is true or
 false for a listed session and null when there is no uniquely matched session. `away` is null for
 remote contacts. `phase` is `idle`, `working`, `permission`, `compacting`, `unknown`, or null;
 its `phase_observed_at` is Bellhop's observation time, while `as_of` is the report time.

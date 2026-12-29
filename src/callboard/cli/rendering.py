@@ -656,10 +656,12 @@ def _match_start(text: str, needle: str) -> int:
 def _match_preview(message: Message, needle: str | None, *, body: str | None = None) -> str:
     if message.flagged:
         return SCREENING_WARNING
-    flat = one_line(message.body if body is None else body)
+    shown = message.body if body is None else body
+    flat = one_line(shown)
     if len(flat) <= PREVIEW_LIMIT:
         return flat
-    match = 0 if needle is None else _match_start(flat, needle.casefold())
+    found = 0 if needle is None else _match_start(shown, needle.casefold())
+    match = len(one_line(shown[:found]))
     start = max(0, min(match - MATCH_CONTEXT, len(flat) - (PREVIEW_LIMIT - 1)))
     lead = "…" if start else ""
     return lead + shortened(flat[start:], PREVIEW_LIMIT - len(lead))
