@@ -184,20 +184,33 @@ UNION SELECT reader FROM (
 
 
 def mark_read(
-    conn: sqlite3.Connection, message_ids: Sequence[str], recipient: str, now: str
+    conn: sqlite3.Connection,
+    message_ids: Sequence[str],
+    recipient: str,
+    now: str,
+    *,
+    holder_route: str | None = None,
 ) -> list[WaitingRing]:
     if not message_ids:
         return []
     changed = conn.execute(
         "UPDATE receipts SET read_at = :now,"
         " tombstone_read = m.deleted_at IS NOT NULL,"
-        " holder_route = CASE WHEN m.deleted_at IS NOT NULL THEN holder_route"
-        " ELSE (SELECT route FROM participants WHERE handle = :recipient) END"
+        " holder_route = CASE"
+        " WHEN m.deleted_at IS NOT NULL THEN holder_route"
+        " WHEN :holder_route IS NOT NULL THEN :holder_route"
+        " WHEN inline = 1 AND bellhop_id IS NOT NULL AND ping_state != 'failed' THEN holder_route"
+        " ELSE NULL END"
         " FROM messages AS m WHERE m.id = receipts.message_id"
         " AND receipts.message_id IN (SELECT value FROM json_each(:ids))"
         " AND recipient = :recipient AND read_at IS NULL"
         " RETURNING receipts.message_id, tombstone_read, bellhop_id, ping_state",
-        {"now": now, "ids": json.dumps(message_ids), "recipient": recipient},
+        {
+            "now": now,
+            "ids": json.dumps(message_ids),
+            "recipient": recipient,
+            "holder_route": holder_route,
+        },
     ).fetchall()
     enqueue_reads(
         conn,
@@ -210,19 +223,29 @@ def mark_read(
     )
 
 
-def _thread_ref(root: str | None, body: str | None, flagged: bool) -> ThreadRef | None:
+def _thread_ref(
+    root: str | None, body: str | None, flagged: bool, *, deleted: bool = False
+) -> ThreadRef | None:
     if root is None:
         return None
+    if deleted:
+        return ThreadRef(root, None, root_deleted=True)
     if flagged:
         return ThreadRef(root, None, subject_flagged=True)
     return ThreadRef(root, None if body is None else thread_subject(body))
 
 
+def _has_deleted_at(conn: sqlite3.Connection) -> bool:
+    return any(row[1] == "deleted_at" for row in conn.execute("PRAGMA table_info(messages)"))
+
+
 def inbox(
     conn: sqlite3.Connection, recipient: str, *, conversation_id: str | None = None
 ) -> list[InboxEntry]:
+    root_deleted = "t.deleted_at IS NOT NULL" if _has_deleted_at(conn) else "0"
     rows = conn.execute(
-        """SELECT q.*, t.body AS root_body, t.flagged AS root_flagged FROM (
+        f"""SELECT q.*, t.body AS root_body, t.flagged AS root_flagged,
+  {root_deleted} AS root_deleted FROM (
 SELECT c.*, count(*) AS unread,
   sum(EXISTS (SELECT 1 FROM mentions x WHERE x.message_id = m.id AND x.handle = :caller)) AS mentioned,
   sum(m.flagged) AS flagged_unread,
@@ -251,7 +274,12 @@ ORDER BY q.mentioned > 0 DESC, q.latest DESC""",
             row["mentioned"],
             row["latest_sender"],
             row["flagged_unread"],
-            _thread_ref(row["thread_key"], row["root_body"], bool(row["root_flagged"])),
+            _thread_ref(
+                row["thread_key"],
+                row["root_body"],
+                bool(row["root_flagged"]),
+                deleted=bool(row["root_deleted"]),
+            ),
         )
         for row in rows
     ]

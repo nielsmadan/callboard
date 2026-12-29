@@ -34,8 +34,10 @@ from callboard.group_wire import (
     GroupEdit,
     GroupKey,
     GroupMetadata,
+    GroupReport,
 )
-from callboard.models import RosterEntry, Runtime
+from callboard.groups import GroupReceiver, receive_group
+from callboard.models import Delivery, RosterEntry, Runtime
 from callboard.observe import batch, status_changes
 from callboard.paths import attachments_dir, config_path, store_path
 from callboard.security import ScreenResult
@@ -2943,6 +2945,43 @@ def test_a_reader_only_the_home_knows_about_is_on_the_authors_cleanup_list(
         if read
         else ("uncertain", "peer_copy", None)
     )
+
+
+@pytest.mark.usefixtures("allowed")
+@pytest.mark.parametrize("reported_first", [True, False])
+def test_a_later_weaker_group_report_cannot_downgrade_known_evidence(
+    nodes: tuple[Network, Machine, Machine, Machine], reported_first: bool
+) -> None:
+    _, home, studio, shed = nodes
+    _create(home, "studio/sam", "shed/sam")
+    home.ok("federation", "sync")
+    sent = _send(studio, "synthetic canary", group="laptop/ops")
+    studio.ok("federation", "sync")
+    home.ok("federation", "sync")
+    shed.as_("sam", "read", REMOTE)
+    shed.ok("federation", "sync")
+    if reported_first:
+        home.ok("federation", "sync")
+    _delete(studio, sent)
+    if not reported_first:
+        home.ok("federation", "sync")
+    expected_detail = "read" if reported_first else "peer_read_late"
+    assert _evidence(studio, sent, "shed/sam") == ("known", expected_detail, "no_local_agent")
+
+    ((wire_id,),) = studio.rows("SELECT wire_id FROM message_origins WHERE message_id = ?", sent)
+    weaker = GroupReport(
+        group=_group_key(home, LOCAL),
+        origin=Origin("studio", wire_id),
+        author="studio/sam",
+        destination="shed/sam",
+        delivery=Delivery("received", None),
+        read_at=None,
+    )
+    federation = load_config(studio.config).federation
+    assert federation is not None
+    with closing(open_store(studio.store)) as conn:
+        receive_group(conn, weaker, GroupReceiver(federation, "laptop", "cb_0000000000ff", CLOCK))
+    assert _evidence(studio, sent, "shed/sam") == ("known", expected_detail, "no_local_agent")
 
 
 @pytest.mark.usefixtures("allowed")

@@ -736,8 +736,9 @@ counts unread messages that mention the caller. `sender` is the sender of the ne
 message. Entries include `flagged_unread` when at least one unread message is flagged. Mail
 threads appear under a separate `mail:` heading in the text output. A mail thread with a flagged
 subject carries `subject_flagged: true` and `subject: null`. A thread's `subject` is its root's
-first line, cut to 60 characters; it is `null` for a root with no text, and a flagged root gives
-`subject: null` with `subject_flagged: true`. `away` is the caller's away object, or `null` when
+first line, cut to 60 characters; it is `null` for a root with no text, a flagged root gives
+`subject: null` with `subject_flagged: true`, and a deleted root gives `subject: null` with
+`deleted: true`. `away` is the caller's away object, or `null` when
 the caller is not away.
 
 ## `callboard read <ref> --json`
@@ -848,7 +849,8 @@ unless `--include-archived`. `attention` is the caller's effective level for eac
 one, narrowed by the `history` filters), newest first, at
 most `--limit` (default 50, 1 to 500). With `--after`, `matches` holds the oldest matches after
 that message, still newest first. `more` is true when matches beyond `--limit` exist. `preview` is one line of the body around the
-match (from its start without a query), cut with `…`. `subject` is the mail thread's subject, `null` otherwise or when it is flagged. No
+match (from its start without a query), cut with `…`. Deleted matches include `deleted: true`.
+`subject` is the mail thread's subject, `null` otherwise or when it is flagged. No
 match is `"matches": []`. The text body of a match is not returned: `read` or `history` the
 `ref` for it.
 
@@ -1070,7 +1072,8 @@ message count `messages`, the `seq` of its first message `first_seq`, and its la
 `admin conversations` leaves out unless `--include-archived`; `admin history` and `admin watch`
 always include it. `kind` is `dm`, `group`, `mail` or `topic`. `preview` is the
 body on one line (control characters escaped), cut to 140 characters. A flagged latest message
-has `last.flagged: true` and a warning as its preview. Flagged mail subjects use the same
+has `last.flagged: true` and a warning as its preview. A deleted latest message has
+`last.deleted: true`. Flagged mail subjects use the same
 `subject_flagged` and `subject` fields as the inbox. Conversations are ordered by their latest
 message, newest first, then those without messages by id.
 

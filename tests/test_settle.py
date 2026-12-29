@@ -677,7 +677,7 @@ def test_no_settle_starts_once_the_time_for_bellhop_is_spent(
 def test_an_interrupt_while_settling_leaves_the_finished_read(
     cb: Callboard, people: FakeBellhop, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    def interrupted(*_: object) -> None:
+    def interrupted(*_: object, **__: object) -> None:
         raise KeyboardInterrupt
 
     send(cb, "dm", "nanna", "hi")

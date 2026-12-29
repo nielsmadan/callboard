@@ -9,20 +9,54 @@ from typing import Any
 
 import pytest
 
+from callboard import ping as ping_module
 from callboard.bellhop_client import caller_for
 from callboard.cli import deletion as cli_deletion
+from callboard.cli.rendering import (
+    inbox_json,
+    message_lines,
+    search_json,
+    summary_line,
+    watch_message_line,
+)
+from callboard.config import Federation, Peer
 from callboard.deletion import clean_store, delete_message
-from callboard.models import BellhopMessage, Runtime
+from callboard.federation_store import record_late_copy, record_origin
+from callboard.federation_wire import Origin
+from callboard.messages import search_messages
+from callboard.models import (
+    BellhopMessage,
+    Conversation,
+    ConversationSummary,
+    Message,
+    MessageFilter,
+    Runtime,
+    SearchQuery,
+    Sequenced,
+)
 from callboard.observe import batch, snapshot_with_fingerprint, status_changes
 from callboard.paths import config_path, store_path
-from callboard.ping import KEY_MISMATCH, Ring, Rung, record, ring_notices
+from callboard.ping import (
+    KEY_MISMATCH,
+    Ring,
+    Rung,
+    record,
+    ring_messages,
+    ring_notices,
+    ring_remote_messages,
+)
+from callboard.receipts import inbox as inbox_of
 from callboard.store import (
+    DELETION_SCHEMA_VERSION,
     MIGRATIONS,
     Session,
+    connect,
     join_participant,
+    mark_invitation_read,
     migrate,
     open_readonly,
     open_store,
+    pin_machine,
     schema_version,
 )
 from helpers import (
@@ -135,7 +169,7 @@ def test_a_sender_deletes_their_message_and_every_view_shows_the_tombstone(
     assert "deleted" not in shown[reply]
     assert cb("--as", "nanna", "search", CANARY, "--json").json()["matches"] == []
     text = cb("--as", "nanna", "history", "@enki").out
-    assert f"]: [deleted]\n  by enki at {CLOCK}: {REASON}\n" in text
+    assert f"] [deleted]: by enki at {CLOCK}: {REASON}\n" in text
 
 
 def test_the_original_text_leaves_every_table(cb: Callboard, screened: FakeBellhop) -> None:
@@ -387,9 +421,25 @@ def _inline(cb: Callboard, _: FakeBellhop) -> str:
     return send(cb, "dm", "nanna", CANARY)
 
 
-def _read(cb: Callboard, _: FakeBellhop) -> str:
+def _as_session(bellhop: FakeBellhop, session_id: str) -> None:
+    bellhop.respond(
+        "whoami",
+        {
+            "schema_version": 1,
+            "status": "ok",
+            "warnings": [],
+            "session": {"session_id": session_id, "agent": None, "harness": "claude"},
+        },
+    )
+
+
+def _read(cb: Callboard, bellhop: FakeBellhop) -> str:
     message_id = send(cb, "dm", "nanna", CANARY, "--no-ping")
-    assert cb("--as", "nanna", "read", message_id).code == 0
+    _as_session(bellhop, "sess-nanna")
+    try:
+        assert cb("read", message_id).code == 0
+    finally:
+        bellhop.replay("whoami", "whoami.json")
     return message_id
 
 
@@ -1236,7 +1286,11 @@ def test_a_read_message_left_to_ring_is_never_rung_again_once_deleted(
     screened.replay("send", "send-usage.json")
     message_id = send(cb, "dm", "nanna", CANARY if inline else CANARY + "x" * 600)
     assert rows("SELECT ping_state, bellhop_id FROM receipts") == [("pending", None)]
-    assert cb("--as", "nanna", "read", message_id).code == 0
+    _as_session(screened, "sess-nanna")
+    try:
+        assert cb("read", message_id).code == 0
+    finally:
+        screened.replay("whoami", "whoami.json")
     screened.replay("send", "send-not-running.json")
     before = len(screened.calls())
     assert delete(cb, message_id).code == 0
@@ -1610,3 +1664,997 @@ def test_failing_vacuum_keeps_deletion_and_warns(
     assert expected_warning in data["warnings"]
     assert expected_warning in result.err
     assert bodies() == [f"[deleted]\nby enki at {CLOCK}: no reason given"]
+
+
+def test_message_views_distinguish_real_deletions_from_sender_lookalikes(
+    cb: Callboard, screened: FakeBellhop
+) -> None:
+    real = send(cb, "dm", "nanna", CANARY)
+    assert operator(cb, real).code == 0
+    expected_body = f"[deleted]\nby the local operator at {CLOCK}: {REASON}"
+    fake = send(cb, "dm", "nanna", expected_body)
+    assert bodies() == [expected_body, expected_body]
+
+    expected_real = f"{real}  {CLOCK}  enki [deleted]: by the local operator at {CLOCK}: {REASON}"
+    expected_fake = (
+        f"{fake}  {CLOCK}  enki: [deleted]\n  by the local operator at {CLOCK}: {REASON}"
+    )
+
+    history = cb("--as", "nanna", "history", "@enki")
+    assert history.code == 0, history
+    assert expected_real in history.out
+    assert expected_fake in history.out
+    assert f"{real}  {CLOCK}  enki: [deleted]" not in history.out
+
+    for result in (
+        cb("--as", "nanna", "read", real, "--peek"),
+        cb("--as", "nanna", "thread", real, "--peek"),
+    ):
+        assert result.code == 0, result
+        assert expected_real in result.out
+        assert f"{real}  {CLOCK}  enki: [deleted]" not in result.out
+
+    admin_hist = cb("admin", "history", "dm:enki:nanna").out
+    assert f"#1  {expected_real}" in admin_hist
+    assert f"#2  {expected_fake}" in admin_hist
+
+
+def test_search_distinguishes_real_deletions_from_lookalikes_and_mail_spoofs(
+    cb: Callboard, screened: FakeBellhop
+) -> None:
+    real = send(cb, "dm", "nanna", CANARY)
+    assert operator(cb, real).code == 0
+    expected_body = f"[deleted]\nby the local operator at {CLOCK}: {REASON}"
+    fake = send(cb, "dm", "nanna", expected_body)
+
+    search_text = cb("--as", "nanna", "search", "deleted").out
+    assert (
+        f"{real}  {CLOCK} [deleted]  @enki  enki: by the local operator at {CLOCK}: {REASON}"
+        in search_text
+    )
+    assert (
+        f"{fake}  {CLOCK}  @enki  enki: [deleted]\\nby the local operator at {CLOCK}: {REASON}"
+        in search_text
+    )
+    search_items = {
+        item["message_id"]: item
+        for item in cb("--as", "nanna", "search", "deleted", "--json").json()["matches"]
+    }
+    assert search_items[real]["deleted"] is True
+    assert "deleted" not in search_items[fake]
+
+    spoof_subject = f"plan)  enki [deleted]: by the local operator at {CLOCK}: spoofed"
+    mail_id = send(cb, "mail", "send", "--to", "nanna", "--subject", spoof_subject, "ordinary body")
+    mail_search = cb("--as", "nanna", "search", "ordinary").out
+    assert f"{mail_id}  {CLOCK}  mail:" in mail_search
+    assert f"{mail_id}  {CLOCK} [deleted]" not in mail_search
+
+
+def test_admin_summaries_and_watch_distinguish_real_deletions_from_lookalikes(
+    cb: Callboard, screened: FakeBellhop
+) -> None:
+    real = send(cb, "dm", "nanna", CANARY)
+    assert operator(cb, real).code == 0
+    expected_body = f"[deleted]\nby the local operator at {CLOCK}: {REASON}"
+    fake = send(cb, "dm", "nanna", expected_body)
+
+    conv_fake = cb("admin", "conversations").out
+    assert f"{CLOCK} enki: [deleted]\\nby the local operator at {CLOCK}: {REASON}" in conv_fake
+    assert f"{CLOCK} enki [deleted]:" not in conv_fake
+    fake_last = {
+        item["id"]: item["last"]
+        for item in cb("admin", "conversations", "--json").json()["conversations"]
+    }["dm:enki:nanna"]
+    assert "deleted" not in fake_last
+
+    other = send(cb, "dm", "utu", CANARY)
+    assert operator(cb, other).code == 0
+    conv_real = cb("admin", "conversations").out
+    assert "dm:enki:utu" in conv_real
+    assert f"{CLOCK} enki [deleted]: by the local operator at {CLOCK}: {REASON}" in conv_real
+    real_last = {
+        item["id"]: item["last"]
+        for item in cb("admin", "conversations", "--json").json()["conversations"]
+    }["dm:enki:utu"]
+    assert real_last["deleted"] is True
+
+    real_msg = Message(real, "dm:enki:nanna", "enki", expected_body, None, CLOCK, deleted=True)
+    fake_msg = Message(fake, "dm:enki:nanna", "enki", expected_body, None, CLOCK, deleted=False)
+    assert watch_message_line(Sequenced(1, real_msg)) == (
+        f"#1  dm:enki:nanna  enki [deleted]: by the local operator at {CLOCK}: {REASON}"
+    )
+    assert watch_message_line(Sequenced(2, fake_msg)) == "#2  dm:enki:nanna  enki: [deleted]"
+
+    flagged_deleted = Message(
+        real, "dm:enki:nanna", "enki", expected_body, None, CLOCK, flagged=True, deleted=True
+    )
+    assert message_lines(flagged_deleted, (), Path("attachments"))[0].startswith(
+        f"{real}  {CLOCK}  enki [deleted]: warning: message flagged by screening"
+    )
+    conv = Conversation("dm:enki:nanna", "dm", None, None, None, "enki", CLOCK)
+    summary = ConversationSummary(conv, ("enki", "nanna"), 1, 1, Sequenced(1, flagged_deleted))
+    assert "enki [deleted]: warning: message flagged by screening" in summary_line(summary, (13, 9))
+    assert watch_message_line(Sequenced(1, flagged_deleted)) == (
+        f"#1  dm:enki:nanna  enki [deleted]  {real}  warning: message flagged by screening"
+    )
+
+
+def test_thread_hints_and_rings_distinguish_deleted_roots_from_lookalikes(
+    cb: Callboard, screened: FakeBellhop
+) -> None:
+    assert cb("--as", "enki", "group", "create", "topics", "--members", "nanna,niels").code == 0
+    real_root = send(cb, "group", "send", "topics", "--thread", "Real topic", "body")
+    assert operator(cb, real_root).code == 0
+    fake_root = send(cb, "group", "send", "topics", "--thread", "[deleted]", "spoofed topic")
+    before_replies = len(screened.entries())
+    send(cb, "group", "send", "topics", "@nanna @niels reply real", "--reply-to", real_root)
+    send(cb, "group", "send", "topics", "@nanna @niels reply fake", "--reply-to", fake_root)
+    reply_rings = [
+        entry["stdin"]
+        for entry in screened.entries()[before_replies:]
+        if entry["argv"][0] == "send"
+    ]
+    assert any(
+        "thread in group topics from enki: @nanna @niels reply real" in text for text in reply_rings
+    )
+    assert any(
+        'thread "[deleted]" in group topics from enki: @nanna @niels reply fake' in text
+        for text in reply_rings
+    )
+    inbox_text = cb("--as", "niels", "inbox").out
+    assert f"in thread {real_root} [deleted]" in inbox_text
+    assert f'in thread {fake_root} "[deleted]"' in inbox_text
+    inbox_threads = {
+        entry["thread"]["root"]: entry["thread"]
+        for entry in cb("--as", "niels", "inbox", "--json").json()["conversations"]
+        if "thread" in entry
+    }
+    assert inbox_threads[real_root] == {"root": real_root, "subject": None, "deleted": True}
+    assert inbox_threads[fake_root] == {"root": fake_root, "subject": "[deleted]"}
+    read_text = cb("--as", "niels", "read", "group:topics", "--peek").out
+    assert f"in thread {real_root} [deleted]; run: callboard thread {real_root}" in read_text
+    assert f'in thread {fake_root} "[deleted]"; run: callboard thread {fake_root}' in read_text
+    read_threads = {
+        item["root"]: item
+        for item in cb("--as", "niels", "read", "group:topics", "--peek", "--json").json()[
+            "threads"
+        ]
+    }
+    assert read_threads[real_root]["deleted"] is True
+    assert read_threads[real_root]["subject"] is None
+    assert "deleted" not in read_threads[fake_root]
+    assert read_threads[fake_root]["subject"] == "[deleted]"
+
+
+@pytest.mark.parametrize(
+    ("body", "reason"),
+    [
+        ("ok", "took the wrong conversation"),
+        ("ok", "looks wrong"),
+        ("no", "not meant for this group"),
+        ("key", "wrong keyboard shortcut"),
+        ("$500", "quoted $5000 limit"),
+        ("a", "posted in the wrong place"),
+    ],
+)
+def test_short_body_allows_incidental_substring_reasons(
+    cb: Callboard, screened: FakeBellhop, body: str, reason: str
+) -> None:
+    message_id = send(cb, "dm", "nanna", body)
+    result = delete(cb, message_id, reason=reason)
+    assert result.code == 0, result
+    assert result.json()["deletion"]["reason"] == reason
+
+
+@pytest.mark.parametrize(
+    ("body", "reason"),
+    [
+        ("ok", "pasted ok by mistake"),
+        ("ok", 'sent "ok" by mistake'),
+        ("ok", "took ok by mistake"),
+        ("ok", "OK"),
+        ("key", "I pasted KEY by accident"),
+        ("s3cr3t", "pasted_s3cr3t"),
+        ("12345", "pin=12345"),
+        ("$500", "quoted $500"),
+        ("two\nlines", "pasted TWO LINES here"),
+        ("秘密", "誤って秘密を送った"),
+    ],
+)
+def test_short_body_refuses_actual_quotations_with_accurate_error(
+    cb: Callboard, screened: FakeBellhop, body: str, reason: str
+) -> None:
+    message_id = send(cb, "dm", "nanna", body)
+    capture = Path(os.environ["ADMISSION_CAPTURE"])
+    capture.unlink()
+    result = delete(cb, message_id, reason=reason)
+    assert (result.code, error(result)) == (2, "usage")
+    assert result.json()["error"]["message"] == (
+        "the reason repeats the message; describe why without quoting it, or pass --no-reason"
+    )
+    assert not capture.exists()
+    assert bodies() == [body]
+
+
+def test_long_body_quote_error_explains_twelve_character_overlap(
+    cb: Callboard, screened: FakeBellhop
+) -> None:
+    message_id = send(cb, "dm", "nanna", "please rotate the staging key tonight")
+    result = delete(cb, message_id, reason="it said rotate the st by mistake")
+    assert (result.code, error(result)) == (2, "usage")
+    assert result.json()["error"]["message"] == (
+        "the reason repeats part of the message; describe why without quoting it"
+        " (12 shared characters, such as one long word, is enough)"
+    )
+
+
+@pytest.mark.parametrize("identity", ["--as", "CALLBOARD_AS"])
+@pytest.mark.parametrize("command", ["read-id", "read-conv", "thread"])
+@pytest.mark.parametrize("delivery", ["no-ping", "pointer"])
+def test_explicit_identity_reads_do_not_notify_the_bound_session(
+    cb: Callboard,
+    screened: FakeBellhop,
+    monkeypatch: pytest.MonkeyPatch,
+    identity: str,
+    command: str,
+    delivery: str,
+) -> None:
+    body = CANARY if delivery == "no-ping" else CANARY + "x" * 600
+    extra = ("--no-ping",) if delivery == "no-ping" else ()
+    message_id = send(cb, "dm", "nanna", body, *extra)
+    argv = {
+        "read-id": ("read", message_id),
+        "read-conv": ("read", "@enki"),
+        "thread": ("thread", message_id),
+    }[command]
+    if identity == "--as":
+        read_result = cb("--as", "nanna", *argv)
+    else:
+        monkeypatch.setenv("CALLBOARD_AS", "nanna")
+        read_result = cb(*argv)
+        monkeypatch.delenv("CALLBOARD_AS")
+    assert read_result.code == 0, read_result
+    assert cb("--as", "nanna", "inbox", "--json").json()["conversations"] == []
+
+    deleted = delete(cb, message_id)
+    assert deleted.code == 0, deleted
+    assert len(deleted.json()["warnings"]) == 1
+    assert listed(cb, message_id, "nanna") == ("known", "read", "skipped", "holder_unknown")
+    assert notices(screened) == []
+
+
+@pytest.mark.parametrize("command", ["read-conv", "thread"])
+def test_bound_session_reads_still_notify_the_reading_session(
+    cb: Callboard, screened: FakeBellhop, command: str
+) -> None:
+    message_id = send(cb, "dm", "nanna", CANARY, "--no-ping")
+    argv = ("read", "@enki") if command == "read-conv" else ("thread", message_id)
+    _as_session(screened, "sess-nanna")
+    try:
+        assert cb(*argv).code == 0
+    finally:
+        screened.replay("whoami", "whoami.json")
+    assert delete(cb, message_id).code == 0
+    assert listed(cb, message_id, "nanna") == ("known", "read", "stored", None)
+    assert len(notices(screened)) == 1
+
+
+def test_explicit_read_after_confirmed_inline_ring_preserves_holder_route(
+    cb: Callboard, screened: FakeBellhop
+) -> None:
+    message_id = send(cb, "dm", "nanna", CANARY)
+    assert cb("--as", "nanna", "read", message_id).code == 0
+    assert delete(cb, message_id).code == 0
+    assert listed(cb, message_id, "nanna") == ("known", "read", "stored", None)
+    assert len(notices(screened)) == 1
+
+
+@pytest.mark.parametrize(
+    ("settle_state", "settle_detail", "expect_notice"),
+    [
+        ("confirmed", "arrived", True),
+        ("read", "settled before delivery", False),
+        ("failed", "target unreachable", False),
+    ],
+)
+def test_explicit_read_with_pending_inline_ring_follows_bellhop_outcome(
+    cb: Callboard,
+    screened: FakeBellhop,
+    settle_state: str,
+    settle_detail: str,
+    expect_notice: bool,
+) -> None:
+    message_id = _pending(cb, screened)
+    ring_id = bellhop_ids()["nanna"]
+    screened.respond(
+        "settle",
+        {
+            "schema_version": 1,
+            "status": "ok",
+            "warnings": [],
+            "messages": [
+                {"id": ring_id, "state": settle_state, "urgency": "idle", "detail": settle_detail}
+            ],
+        },
+    )
+    assert cb("--as", "nanna", "read", message_id).code == 0
+    screened.replay("send", "send-confirmed.json")
+    assert delete(cb, message_id).code == 0
+    if expect_notice:
+        assert listed(cb, message_id, "nanna") == ("known", "read", "stored", None)
+        assert len(notices(screened)) == 1
+    else:
+        assert listed(cb, message_id, "nanna") == ("known", "read", "skipped", "holder_unknown")
+        assert notices(screened) == []
+
+
+@pytest.mark.parametrize(
+    ("send_fixture", "settle_outcome", "expect_notice"),
+    [
+        ("send-confirmed.json", None, True),
+        ("send-sent.json", None, True),
+        ("send-pending.json", ("confirmed", "arrived"), True),
+        ("send-pending.json", ("read", "settled before delivery"), False),
+        ("send-pending.json", ("failed", "expired"), False),
+    ],
+)
+def test_in_flight_inline_ring_after_explicit_read_tracks_holder_route(
+    cb: Callboard,
+    screened: FakeBellhop,
+    monkeypatch: pytest.MonkeyPatch,
+    send_fixture: str,
+    settle_outcome: tuple[str, str] | None,
+    expect_notice: bool,
+) -> None:
+    real_ring_one = ping_module.ring_one
+    screened.replay("send", send_fixture)
+
+    def explicit_read_during_send(ring: Ring, *args: Any, **kwargs: Any) -> Rung:
+        rung = real_ring_one(ring, *args, **kwargs)
+        if not ring.message_id.startswith("delete:"):
+            assert cb("--as", "nanna", "read", ring.message_id).code == 0
+            if settle_outcome is not None and rung.bellhop is not None:
+                state, detail = settle_outcome
+                screened.respond(
+                    "settle",
+                    {
+                        "schema_version": 1,
+                        "status": "ok",
+                        "warnings": [],
+                        "messages": [
+                            {
+                                "id": rung.bellhop.id,
+                                "state": state,
+                                "urgency": "idle",
+                                "detail": detail,
+                            }
+                        ],
+                    },
+                )
+        return rung
+
+    monkeypatch.setattr(ping_module, "ring_one", explicit_read_during_send)
+    message_id = send(cb, "dm", "nanna", CANARY)
+    screened.replay("send", "send-confirmed.json")
+    assert delete(cb, message_id).code == 0
+    if expect_notice:
+        assert listed(cb, message_id, "nanna") == ("known", "read", "stored", None)
+        assert len(notices(screened)) == 1
+    else:
+        assert listed(cb, message_id, "nanna") == ("known", "read", "skipped", "holder_unknown")
+        assert notices(screened) == []
+
+
+@pytest.mark.parametrize("entry", ["group-send", "reping"])
+def test_batch_rings_recheck_before_each_send_and_stop_after_deletion(
+    cb: Callboard,
+    screened: FakeBellhop,
+    monkeypatch: pytest.MonkeyPatch,
+    entry: str,
+) -> None:
+    seed(("m0", "sess-m0"), ("m1", "sess-m1"), ("m2", "sess-m2"))
+    assert cb("--as", "enki", "group", "create", "batch", "--members", "m0,m1,m2").code == 0
+    if entry == "reping":
+        with monkeypatch.context() as patch:
+            patch.setenv("PATH", os.defpath)
+            message_id = send(cb, "group", "send", "batch", f"@m0 @m1 @m2 {CANARY}")
+    else:
+        message_id = FIRST
+
+    real_ring_one = ping_module.ring_one
+    rung_recipients: list[str] = []
+
+    def delete_during_first(ring: Ring, *args: Any, **kwargs: Any) -> Rung:
+        if not ring.message_id.startswith("delete:"):
+            rung_recipients.append(ring.recipient)
+            if ring.recipient == "m0":
+                with closing(open_store(store_path(os.environ), busy_timeout=0)) as other:
+                    delete_message(other, ring.message_id, REASON, CLOCK, sender=None)
+        return real_ring_one(ring, *args, **kwargs)
+
+    monkeypatch.setattr(ping_module, "MAX_PARALLEL", 1)
+    monkeypatch.setattr(ping_module, "ring_one", delete_during_first)
+    if entry == "reping":
+        assert cb("doctor", "--reping").code in {0, 1}
+    else:
+        message_id = send(cb, "group", "send", "batch", f"@m0 @m1 @m2 {CANARY}")
+
+    assert rung_recipients == ["m0"]
+    message_sends = [
+        call[call.index("--key") + 1]
+        for call in screened.calls()
+        if call[0] == "send" and not call[call.index("--key") + 1].startswith("delete:")
+    ]
+    assert message_sends == [f"{message_id}:m0"]
+    assert listed(cb, message_id, "m0")[:2] == ("known", "inline_ring_late")
+    [(m0_bellhop,)] = rows("SELECT bellhop_id FROM receipts WHERE recipient = 'm0'")
+    assert m0_bellhop is not None
+    assert rows(
+        "SELECT recipient, ping, bellhop_id FROM receipts WHERE message_id = ? ORDER BY recipient",
+        message_id,
+    ) == [
+        ("m0", "none", m0_bellhop),
+        ("m1", "none", None),
+        ("m2", "none", None),
+    ]
+    before = len(screened.calls())
+    assert cb("doctor", "--reping").code in {0, 1}
+    assert [
+        call
+        for call in screened.calls()[before:]
+        if call[0] == "send" and not call[call.index("--key") + 1].startswith("delete:")
+    ] == []
+
+
+def test_parallel_batch_rechecks_queued_rings_after_deletion(
+    cb: Callboard, screened: FakeBellhop, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    members = [f"w{index}" for index in range(10)]
+    seed(*((name, f"sess-{name}") for name in members))
+    assert cb("--as", "enki", "group", "create", "wide", "--members", ",".join(members)).code == 0
+    mentions = " ".join(f"@{name}" for name in members)
+    with monkeypatch.context() as patch:
+        patch.setenv("PATH", os.defpath)
+        message_id = send(cb, "group", "send", "wide", f"{mentions} {CANARY}")
+
+    real_ring_one = ping_module.ring_one
+    barrier = threading.Barrier(ping_module.MAX_PARALLEL, timeout=5)
+    deleted_done = threading.Event()
+    sent_to: list[str] = []
+    lock = threading.Lock()
+
+    def barrier_then_delete(ring: Ring, *args: Any, **kwargs: Any) -> Rung:
+        with lock:
+            sent_to.append(ring.recipient)
+        if barrier.wait() == 0:
+            with closing(open_store(store_path(os.environ), busy_timeout=0)) as other:
+                delete_message(other, ring.message_id, REASON, CLOCK, sender=None)
+            deleted_done.set()
+        else:
+            assert deleted_done.wait(timeout=5)
+        return real_ring_one(ring, *args, **kwargs)
+
+    monkeypatch.setattr(ping_module, "ring_one", barrier_then_delete)
+    bell = caller_for(["bellhop"], os.environ, 20.0)
+    with closing(open_store(store_path(os.environ))) as conn:
+        count, warnings = ring_messages(conn, [message_id], bell, CLOCK)
+        assert not conn.in_transaction
+    assert warnings == []
+    assert count == ping_module.MAX_PARALLEL
+    assert len(sent_to) == ping_module.MAX_PARALLEL
+    assert sorted(sent_to) == members[: ping_module.MAX_PARALLEL]
+    assert rows(
+        "SELECT recipient, bellhop_id FROM receipts WHERE message_id = ? AND recipient IN ('w8', 'w9')"
+        " ORDER BY recipient",
+        message_id,
+    ) == [("w8", None), ("w9", None)]
+
+
+def test_batch_invitation_rings_skip_an_invitation_read_mid_batch(
+    cb: Callboard, screened: FakeBellhop, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    s1 = "2e2042a9-937c-4e03-ba25-74b5ba14a58f"
+    s2 = "2e20ffff-0000-4000-8000-000000000002"
+    with closing(open_store(store_path(os.environ))) as conn:
+        conn.executemany(
+            "INSERT INTO invitations (id, sender, session_id, body, created_at)"
+            " VALUES (?, 'enki', ?, 'join us', ?)",
+            [("ci_000000000001", s1, CLOCK), ("ci_000000000002", s2, CLOCK)],
+        )
+    real_ring_one = ping_module.ring_one
+    rung_rings: list[Ring] = []
+
+    def read_second_during_first(ring: Ring, *args: Any, **kwargs: Any) -> Rung:
+        rung_rings.append(ring)
+        if ring.message_id == "ci_000000000001":
+            with closing(open_store(store_path(os.environ), busy_timeout=0)) as other:
+                mark_invitation_read(other, "ci_000000000002", CLOCK)
+        return real_ring_one(ring, *args, **kwargs)
+
+    monkeypatch.setattr(ping_module, "MAX_PARALLEL", 1)
+    monkeypatch.setattr(ping_module, "ring_one", read_second_during_first)
+    before = len(screened.calls())
+    bell = caller_for(["bellhop"], os.environ, 20.0)
+    with closing(open_store(store_path(os.environ))) as conn:
+        count, warnings = ring_messages(conn, None, bell, CLOCK)
+    assert (count, warnings) == (1, [])
+    assert [(ring.message_id, ring.exact_session, ring.invitation) for ring in rung_rings] == [
+        ("ci_000000000001", True, True)
+    ]
+    send_calls = [call for call in screened.calls()[before:] if call[0] == "send"]
+    assert len(send_calls) == 1
+    assert "--session-only" in send_calls[0]
+    assert "--or-hold" not in send_calls[0]
+    assert send_calls[0][-2:] == ["--", s1]
+    assert rows("SELECT id, ping_state, bellhop_id IS NOT NULL FROM invitations ORDER BY id") == [
+        ("ci_000000000001", "confirmed", 1),
+        ("ci_000000000002", "pending", 0),
+    ]
+
+
+def test_remote_batch_rings_stop_for_a_message_deleted_mid_batch(
+    cb: Callboard, screened: FakeBellhop, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    first_id = send(cb, "dm", "nanna", "one", "--no-ping")
+    second_id = send(cb, "dm", "utu", "two", "--no-ping")
+    with closing(open_store(store_path(os.environ))) as conn:
+        pin_machine(conn, "laptop")
+        for mid, wire in ((first_id, "1" * 32), (second_id, "2" * 32)):
+            record_origin(conn, Origin("studio", wire), mid, "f" * 64, relay_peer="studio")
+            conn.execute(
+                "UPDATE receipts SET ping = 'idle', ping_state = 'pending' WHERE message_id = ?",
+                (mid,),
+            )
+    federation = Federation(
+        "laptop",
+        (Peer("studio", "callboard", ("studio.example",), 22, Path("id"), Path("known_hosts")),),
+    )
+    real_ring_one = ping_module.ring_one
+    rung_ids: list[str] = []
+
+    def delete_second_during_first(ring: Ring, *args: Any, **kwargs: Any) -> Rung:
+        rung_ids.append(ring.message_id)
+        if ring.message_id == first_id:
+            with closing(open_store(store_path(os.environ), busy_timeout=0)) as other:
+                delete_message(other, second_id, REASON, CLOCK, sender=None)
+        return real_ring_one(ring, *args, **kwargs)
+
+    monkeypatch.setattr(ping_module, "MAX_PARALLEL", 1)
+    monkeypatch.setattr(ping_module, "ring_one", delete_second_during_first)
+    bell = caller_for(["bellhop"], os.environ, 20.0)
+    with closing(open_store(store_path(os.environ))) as conn:
+        count, warnings = ring_remote_messages(conn, federation, bell, CLOCK)
+    assert (count, warnings, rung_ids) == (1, [], [first_id])
+
+
+def test_record_late_copy_cannot_downgrade_known_evidence(
+    cb: Callboard, screened: FakeBellhop
+) -> None:
+    message_id = send(cb, "dm", "nanna", CANARY)
+    assert delete(cb, message_id).code == 0
+    with closing(open_store(store_path(os.environ))) as conn:
+        conn.executemany(
+            "INSERT INTO deletion_recipients"
+            " (message_id, recipient, evidence, detail, notice, notice_detail)"
+            " VALUES (?, ?, ?, ?, ?, ?)",
+            [
+                (message_id, "studio/sam", "known", "read", "skipped", "no_local_agent"),
+                (message_id, "shed/sam", "known", "peer_read_late", "skipped", "no_local_agent"),
+                (message_id, "barn/sam", "none", "canceled_before_send", None, None),
+                (message_id, "lab/author", "author", "author", "skipped", "no_local_agent"),
+            ],
+        )
+        record_late_copy(conn, message_id, "studio/sam", read=False)
+        record_late_copy(conn, message_id, "studio/sam", read=True)
+        record_late_copy(conn, message_id, "shed/sam", read=False)
+        record_late_copy(conn, message_id, "lab/author", read=False)
+        record_late_copy(conn, message_id, "lab/author", read=True)
+        record_late_copy(conn, message_id, "barn/sam", read=False)
+        assert listed(cb, message_id, "barn/sam") == ("uncertain", "peer_copy", None, None)
+        record_late_copy(conn, message_id, "barn/sam", read=True)
+        assert listed(cb, message_id, "barn/sam") == (
+            "known",
+            "peer_read_late",
+            "skipped",
+            "no_local_agent",
+        )
+        record_late_copy(conn, message_id, "barn/sam", read=False)
+
+    assert listed(cb, message_id, "studio/sam") == ("known", "read", "skipped", "no_local_agent")
+    assert listed(cb, message_id, "shed/sam") == (
+        "known",
+        "peer_read_late",
+        "skipped",
+        "no_local_agent",
+    )
+    assert listed(cb, message_id, "barn/sam") == (
+        "known",
+        "peer_read_late",
+        "skipped",
+        "no_local_agent",
+    )
+    assert listed(cb, message_id, "lab/author") == ("author", "author", "skipped", "no_local_agent")
+
+
+def test_mid_batch_away_downgrades_later_queued_ring_to_hold_pointer(
+    cb: Callboard, screened: FakeBellhop, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seed(("m0", "sess-m0"), ("m1", "sess-m1"))
+    assert cb("--as", "enki", "group", "create", "awaybatch", "--members", "m0,m1").code == 0
+    real_ring_one = ping_module.ring_one
+    observed: list[tuple[str, str, str]] = []
+
+    def away_during_first(ring: Ring, *args: Any, **kwargs: Any) -> Rung:
+        observed.append((ring.recipient, ring.level, ring.text))
+        if ring.recipient == "m0":
+            assert cb("--as", "m1", "away", "stepping out", "--for", "30m").code == 0
+        return real_ring_one(ring, *args, **kwargs)
+
+    monkeypatch.setattr(ping_module, "MAX_PARALLEL", 1)
+    monkeypatch.setattr(ping_module, "ring_one", away_during_first)
+    message_id = send(cb, "group", "send", "awaybatch", f"@m0 @m1 {CANARY}")
+
+    assert [item[:2] for item in observed] == [("m0", "idle"), ("m1", "hold")]
+    assert CANARY in observed[0][2]
+    assert CANARY not in observed[1][2]
+    assert f"read: callboard read {message_id}" in observed[1][2]
+    assert rows(
+        "SELECT ping, inline FROM receipts WHERE message_id = ? AND recipient = 'm1'", message_id
+    ) == [("hold", 0)]
+
+
+def _claim_opencode(cb: Callboard, bellhop: FakeBellhop, handle: str, route: str) -> None:
+    bellhop.respond(
+        "whoami",
+        {
+            "schema_version": 1,
+            "status": "ok",
+            "warnings": [],
+            "session": {"session_id": route, "harness": "opencode", "title": None, "agent": None},
+        },
+    )
+    try:
+        assert cb("join", handle, "--native-session", route, "--json").code == 0
+    finally:
+        bellhop.replay("whoami", "whoami.json")
+
+
+def _opencode_confirmed(route: str) -> dict[str, object]:
+    return {
+        "schema_version": 1,
+        "status": "ok",
+        "warnings": [],
+        "message": {
+            "id": "bh_000000000001",
+            "key": None,
+            "sender": "enki",
+            "urgency": "idle",
+            "state": "confirmed",
+            "degraded_from": None,
+            "route": "opencode-plugin",
+            "detail": None,
+            "created_at": CLOCK,
+            "sent_at": CLOCK,
+            "confirmed_at": CLOCK,
+            "target": {
+                "kind": "session",
+                "agent": None,
+                "session_id": route,
+                "harness": "opencode",
+                "title": None,
+            },
+        },
+    }
+
+
+def test_mid_batch_away_suppresses_exact_opencode_recipient_without_bellhop_call(
+    cb: Callboard, screened: FakeBellhop, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    oc_away = "ses_d3f46b477ffeeADQSrdcZDDo7w"
+    oc_active = "ses_a1b2c3d4e5f6g7h8i9j0k1l2m3n4"
+    seed(("m0", "sess-m0"))
+    _claim_opencode(cb, screened, "oc", oc_away)
+    _claim_opencode(cb, screened, "oc2", oc_active)
+    assert cb("--as", "enki", "group", "create", "ocbatch", "--members", "m0,oc,oc2").code == 0
+    real_ring_one = ping_module.ring_one
+    rung_recipients: list[tuple[str, bool]] = []
+
+    def away_during_first(ring: Ring, *args: Any, **kwargs: Any) -> Rung:
+        rung_recipients.append((ring.recipient, ring.exact_session))
+        if ring.recipient == "m0":
+            assert cb("--as", "oc", "away", "stepping out", "--for", "30m").code == 0
+            screened.respond("send", _opencode_confirmed(oc_active))
+        return real_ring_one(ring, *args, **kwargs)
+
+    monkeypatch.setattr(ping_module, "MAX_PARALLEL", 1)
+    monkeypatch.setattr(ping_module, "ring_one", away_during_first)
+    before = len(screened.calls())
+    result = cb("--as", "enki", "group", "send", "ocbatch", f"@m0 @oc @oc2 {CANARY}", "--json")
+    assert result.code == 0, result
+    assert result.json()["warnings"] == []
+    message_id = result.json()["message"]["id"]
+
+    assert rung_recipients == [("m0", False), ("oc2", True)]
+    send_calls = [call for call in screened.calls()[before:] if call[0] == "send"]
+    assert len(send_calls) == 2
+    assert all(oc_away not in call and f"{message_id}:oc" not in call for call in send_calls)
+    assert send_calls[1] == [
+        "send",
+        "--session-only",
+        "--urgency",
+        "idle",
+        "--from",
+        "enki",
+        "--key",
+        f"{message_id}:oc2",
+        "--confirm",
+        "5",
+        "--json",
+        "--",
+        oc_active,
+    ]
+    assert rows(
+        "SELECT ping, ping_state, inline, bellhop_id FROM receipts"
+        " WHERE message_id = ? AND recipient = 'oc'",
+        message_id,
+    ) == [("none", None, 0, None)]
+
+
+def test_mid_batch_away_suppresses_remote_exact_opencode_recipient_without_bellhop_call(
+    cb: Callboard, screened: FakeBellhop, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    oc_away = "ses_d3f46b477ffeeADQSrdcZDDo7w"
+    seed(("m0", "sess-m0"))
+    _claim_opencode(cb, screened, "oc", oc_away)
+    first_id = send(cb, "dm", "m0", "remote-one", "--no-ping")
+    second_id = send(cb, "dm", "oc", "remote-two", "--no-ping")
+    with closing(open_store(store_path(os.environ))) as conn:
+        pin_machine(conn, "laptop")
+        for mid, wire in ((first_id, "1" * 32), (second_id, "2" * 32)):
+            record_origin(conn, Origin("studio", wire), mid, "f" * 64, relay_peer="studio")
+            conn.execute(
+                "UPDATE receipts SET ping = 'idle', ping_state = 'pending', inline = 0"
+                " WHERE message_id = ?",
+                (mid,),
+            )
+    federation = Federation(
+        "laptop",
+        (Peer("studio", "callboard", ("studio.example",), 22, Path("id"), Path("known_hosts")),),
+    )
+    real_ring_one = ping_module.ring_one
+    rung_ids: list[str] = []
+
+    def away_during_first(ring: Ring, *args: Any, **kwargs: Any) -> Rung:
+        rung_ids.append(ring.message_id)
+        if ring.message_id == first_id:
+            assert cb("--as", "oc", "away", "stepping out", "--for", "30m").code == 0
+        return real_ring_one(ring, *args, **kwargs)
+
+    monkeypatch.setattr(ping_module, "MAX_PARALLEL", 1)
+    monkeypatch.setattr(ping_module, "ring_one", away_during_first)
+    before = len(screened.calls())
+    bell = caller_for(["bellhop"], os.environ, 20.0)
+    with closing(open_store(store_path(os.environ))) as conn:
+        count, warnings = ring_remote_messages(conn, federation, bell, CLOCK)
+    assert (count, warnings, rung_ids) == (1, [], [first_id])
+    send_calls = [call for call in screened.calls()[before:] if call[0] == "send"]
+    assert len(send_calls) == 1
+    assert all(oc_away not in call for call in send_calls)
+    assert rows(
+        "SELECT ping, ping_state, inline, bellhop_id FROM receipts"
+        " WHERE message_id = ? AND recipient = 'oc'",
+        second_id,
+    ) == [("none", None, 0, None)]
+
+
+def test_mid_batch_away_for_later_recipient_does_not_clobber_earlier_in_flight_recipient(
+    cb: Callboard, screened: FakeBellhop, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seed(("m0", "sess-m0"), ("m1", "sess-m1"))
+    assert cb("--as", "enki", "group", "create", "scopedaway", "--members", "m0,m1").code == 0
+    real_ring_one = ping_module.ring_one
+
+    def both_away_after_first(ring: Ring, *args: Any, **kwargs: Any) -> Rung:
+        rung = real_ring_one(ring, *args, **kwargs)
+        if ring.recipient == "m0":
+            assert cb("--as", "m0", "away", "done", "--for", "30m").code == 0
+            assert cb("--as", "m1", "away", "stepping out", "--for", "30m").code == 0
+        return rung
+
+    monkeypatch.setattr(ping_module, "MAX_PARALLEL", 1)
+    monkeypatch.setattr(ping_module, "ring_one", both_away_after_first)
+    message_id = send(cb, "group", "send", "scopedaway", f"@m0 @m1 {CANARY}")
+
+    assert rows(
+        "SELECT recipient, ping, inline, read_at FROM receipts"
+        " WHERE message_id = ? ORDER BY recipient",
+        message_id,
+    ) == [("m0", "idle", 1, CLOCK), ("m1", "hold", 0, None)]
+    assert delete(cb, message_id).code == 0
+    assert listed(cb, message_id, "m0") == ("known", "read", "stored", None)
+
+
+def test_mid_batch_preexisting_hold_on_exact_opencode_clears_without_bellhop_call(
+    cb: Callboard, screened: FakeBellhop, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    oc_route = "ses_d3f46b477ffeeADQSrdcZDDo7w"
+    seed(("m0", "sess-m0"))
+    _claim_opencode(cb, screened, "oc", oc_route)
+    assert cb("--as", "enki", "group", "create", "rebindhold", "--members", "m0,oc").code == 0
+    real_ring_one = ping_module.ring_one
+    rung_recipients: list[str] = []
+
+    def mark_hold_during_first(ring: Ring, *args: Any, **kwargs: Any) -> Rung:
+        rung_recipients.append(ring.recipient)
+        if ring.recipient == "m0":
+            with closing(open_store(store_path(os.environ), busy_timeout=0)) as other, other:
+                other.execute(
+                    "UPDATE receipts SET ping = 'hold', inline = 0"
+                    " WHERE message_id = ? AND recipient = 'oc'",
+                    (ring.message_id,),
+                )
+        return real_ring_one(ring, *args, **kwargs)
+
+    monkeypatch.setattr(ping_module, "MAX_PARALLEL", 1)
+    monkeypatch.setattr(ping_module, "ring_one", mark_hold_during_first)
+    before = len(screened.calls())
+    message_id = send(cb, "group", "send", "rebindhold", f"@m0 @oc {CANARY}")
+
+    assert rung_recipients == ["m0"]
+    send_calls = [call for call in screened.calls()[before:] if call[0] == "send"]
+    assert len(send_calls) == 1
+    assert all(oc_route not in call and f"{message_id}:oc" not in call for call in send_calls)
+    assert rows(
+        "SELECT ping, ping_state, inline, bellhop_id FROM receipts"
+        " WHERE message_id = ? AND recipient = 'oc'",
+        message_id,
+    ) == [("none", None, 0, None)]
+
+
+def test_in_flight_failed_ring_after_explicit_read_and_deletion_keeps_holder_unknown(
+    cb: Callboard, screened: FakeBellhop, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    real_ring_one = ping_module.ring_one
+    screened.replay("send", "send-expired.json")
+
+    def read_and_delete_during_send(ring: Ring, *args: Any, **kwargs: Any) -> Rung:
+        rung = real_ring_one(ring, *args, **kwargs)
+        if not ring.message_id.startswith("delete:"):
+            assert cb("--as", "nanna", "read", ring.message_id).code == 0
+            with closing(open_store(store_path(os.environ), busy_timeout=0)) as other:
+                delete_message(other, ring.message_id, REASON, CLOCK, sender=None)
+        return rung
+
+    monkeypatch.setattr(ping_module, "ring_one", read_and_delete_during_send)
+    message_id = send(cb, "dm", "nanna", CANARY)
+    assert listed(cb, message_id, "nanna") == ("known", "read", "skipped", "holder_unknown")
+    assert notices(screened) == []
+
+
+@pytest.mark.parametrize(
+    ("settle_state", "settle_detail"),
+    [
+        ("read", "settled before delivery"),
+        ("failed", "expired"),
+    ],
+)
+def test_in_flight_waiting_ring_settled_after_explicit_read_and_deletion_clears_deletion_holder(
+    cb: Callboard,
+    screened: FakeBellhop,
+    monkeypatch: pytest.MonkeyPatch,
+    settle_state: str,
+    settle_detail: str,
+) -> None:
+    real_ring_one = ping_module.ring_one
+    screened.replay("send", "send-pending.json")
+
+    def read_and_delete_during_send(ring: Ring, *args: Any, **kwargs: Any) -> Rung:
+        rung = real_ring_one(ring, *args, **kwargs)
+        if not ring.message_id.startswith("delete:"):
+            assert cb("--as", "nanna", "read", ring.message_id).code == 0
+            with closing(open_store(store_path(os.environ), busy_timeout=0)) as other:
+                delete_message(other, ring.message_id, REASON, CLOCK, sender=None)
+            assert rung.bellhop is not None
+            screened.respond(
+                "settle",
+                {
+                    "schema_version": 1,
+                    "status": "ok",
+                    "warnings": [],
+                    "messages": [
+                        {
+                            "id": rung.bellhop.id,
+                            "state": settle_state,
+                            "urgency": "idle",
+                            "detail": settle_detail,
+                        }
+                    ],
+                },
+            )
+            screened.replay("send", "send-confirmed.json")
+        return rung
+
+    monkeypatch.setattr(ping_module, "ring_one", read_and_delete_during_send)
+    message_id = send(cb, "dm", "nanna", CANARY)
+    assert listed(cb, message_id, "nanna") == ("known", "read", "skipped", "holder_unknown")
+    assert notices(screened) == []
+
+
+def test_bounded_batch_preserves_deterministic_warning_order(
+    cb: Callboard, screened: FakeBellhop, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seed(("m0", "sess-m0"), ("m1", "sess-m1"))
+    assert cb("--as", "enki", "group", "create", "warnorder", "--members", "m0,m1").code == 0
+    m1_done = threading.Event()
+
+    def out_of_order_warnings(ring: Ring, *args: Any, **kwargs: Any) -> Rung:
+        if ring.recipient == "m0":
+            assert m1_done.wait(timeout=5)
+            return Rung(ring, None, False, ("warning-m0",))
+        m1_done.set()
+        return Rung(ring, None, False, ("warning-m1",))
+
+    monkeypatch.setattr(ping_module, "ring_one", out_of_order_warnings)
+    result = cb("--as", "enki", "group", "send", "warnorder", f"@m0 @m1 {CANARY}", "--json")
+    assert result.code == 0, result
+    assert result.json()["warnings"] == ["warning-m0", "warning-m1"]
+
+
+def test_search_inbox_and_admin_summaries_work_on_older_readonly_schema(cb: Callboard) -> None:
+    path = store_path(os.environ)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with closing(connect(path)) as raw:
+        migrate(raw, MIGRATIONS[: DELETION_SCHEMA_VERSION - 1])
+        with raw:
+            raw.executemany(
+                "INSERT INTO participants (handle, kind, route, created_at) VALUES (?, ?, ?, ?)",
+                [("enki", "agent", "enki", CLOCK), ("nanna", "agent", "sess-nanna", CLOCK)],
+            )
+            raw.execute(
+                "INSERT INTO conversations (id, kind, name, created_by, created_at)"
+                " VALUES ('group:ops', 'group', 'ops', 'enki', ?)",
+                (CLOCK,),
+            )
+            raw.executemany(
+                "INSERT INTO members (conversation_id, handle, role, joined_at)"
+                " VALUES ('group:ops', ?, 'member', ?)",
+                [("enki", CLOCK), ("nanna", CLOCK)],
+            )
+            raw.execute(
+                "INSERT INTO messages (id, conversation_id, sender, body, created_at)"
+                " VALUES (?, 'group:ops', 'enki', 'Topic root', ?)",
+                (FIRST, CLOCK),
+            )
+            raw.execute(
+                "INSERT INTO messages (id, conversation_id, sender, body, parent_id, thread_id, created_at)"
+                " VALUES ('cb_000000000002', 'group:ops', 'enki', 'hello older', ?, ?, ?)",
+                (FIRST, FIRST, CLOCK),
+            )
+            raw.execute(
+                "INSERT INTO receipts (message_id, recipient, ping, ping_state)"
+                " VALUES ('cb_000000000002', 'nanna', 'idle', 'pending')"
+            )
+
+    readonly = open_readonly(path)
+    assert readonly is not None
+    with closing(readonly):
+        assert schema_version(readonly) == DELETION_SCHEMA_VERSION - 1
+        hits, more = search_messages(
+            readonly, "nanna", SearchQuery("older", MessageFilter(), None, False, False, 10)
+        )
+        assert not more
+        assert [search_json(hit, "nanna", needle="older")["message_id"] for hit in hits] == [
+            "cb_000000000002"
+        ]
+        assert "deleted" not in search_json(hits[0], "nanna", needle="older")
+
+        entries = inbox_of(readonly, "nanna")
+        assert len(entries) == 1
+        payload = inbox_json(entries[0], "nanna")
+        assert payload["thread"] == {"root": FIRST, "subject": "Topic root"}
+
+    convs = cb("admin", "conversations", "--json")
+    assert convs.code == 0, convs
+    [conv] = convs.json()["conversations"]
+    assert conv["id"] == "group:ops"
+    assert "deleted" not in conv["last"]

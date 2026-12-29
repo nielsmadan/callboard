@@ -716,15 +716,15 @@ utu        idle  pending  -
 ## Deleting a message you sent
 
 ```
-$ echo "posted in the wrong conversation" | callboard delete cb_3e12ecfa07cf
-deleted: cb_3e12ecfa07cf from enki in dm:enki:nanna deleted by enki at 2026-11-13T23:41:02Z: posted in the wrong conversation
+$ echo "posted in the wrong conversation" | callboard delete cb_1777af71ee14
+deleted: cb_1777af71ee14 from enki in dm:enki:nanna deleted by enki at 2026-12-29T08:34:29Z: posted in the wrong conversation
 ```
 
-Everyone who reads the conversation then sees:
+Everyone who reads the conversation then sees `[deleted]` before the colon, so a sender-authored
+message starting with `[deleted]` cannot imitate a real deletion record:
 
 ```
-cb_3e12ecfa07cf  2026-11-13T23:38:10Z  enki: [deleted]
-  by enki at 2026-11-13T23:41:02Z: posted in the wrong conversation
+cb_1777af71ee14  2026-12-29T08:34:27Z  enki [deleted]: by enki at 2026-12-29T08:34:29Z: posted in the wrong conversation
 ```
 
 - `delete` acts as the handle of the session it runs in, and only on messages that handle sent. It
@@ -735,8 +735,9 @@ cb_3e12ecfa07cf  2026-11-13T23:38:10Z  enki: [deleted]
 - Otherwise, the reason comes from stdin, or from a prompt at a terminal. It is required, at most 500 characters,
   and kept permanently where everyone in the conversation can read it. Say why without quoting the
   message, and never paste a secret. Callboard refuses a reason that repeats 12 or more characters
-  of the message in a row, or all of a shorter message, ignoring case and spacing. One long word
-  in both, such as "conversation", is enough, so you may need to reword the reason.
+  of the message in a row, or a shorter message as a standalone token, ignoring case and spacing.
+  For longer messages, one long word in both, such as "conversation", is enough, so you may need to
+  reword the reason.
 - **A secret typed as the reason stays there.** A short one can pass the checks. The record cannot be
   edited or erased, and `callboard admin redact <id>` refuses a deleted message. If it happens, revoke or
   change the secret.
@@ -819,8 +820,8 @@ callboard cb_8b19ca58e43c thread "Flaky CI on the e2e job" in group ops from utu
 callboard cb_dcd7943b5028 thread "Flaky CI on the e2e job" in group ops from nanna (535 chars); read: callboard thread cb_448232c55fb3
 ```
 
-A thread whose root has no text, was flagged, or was written on a paired machine has no subject
-in the ring:
+A thread whose root has no text, was flagged, was deleted, or was written on a paired machine has
+no subject in the ring:
 `thread in group ops`.
 
 A short message counts as read once bellhop confirms it reached the session: at once when

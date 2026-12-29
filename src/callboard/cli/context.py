@@ -218,10 +218,15 @@ def ring(
 
 
 def settle_read(
-    conn: sqlite3.Connection, waiting: Sequence[WaitingRing], bell: Caller, runtime: Runtime
+    conn: sqlite3.Connection,
+    waiting: Sequence[WaitingRing],
+    bell: Caller,
+    runtime: Runtime,
+    *,
+    clear_holder: bool = False,
 ) -> None:
     if not waiting:
         return
     sys.stdout.flush()
     with suppress(KeyboardInterrupt):
-        settle(conn, waiting, bell, runtime.clock(), runtime.trace)
+        settle(conn, waiting, bell, runtime.clock(), runtime.trace, clear_holder=clear_holder)

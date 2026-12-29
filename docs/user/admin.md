@@ -134,7 +134,7 @@ the command warns you with the reason. A notice's state is one of:
   recipient is a muted or away exact OpenCode session whose Bellhop `--session-only` route does not
   support `hold` (`hold_unsupported`). The session
   that held the text is not known (`holder_unknown`): the receipt or message is from before schema 22,
-  or the author sent it with `--as`.
+  or it was sent or read with `--as` or `CALLBOARD_AS`.
 - `uncertain`: it may have been sent. `callboard doctor --reping` retries it with the same key until
   seven days after the deletion (`expired`). A `key_mismatch` is not retried.
 
