@@ -26,8 +26,42 @@ DEFAULT_FLAG_THRESHOLD = 0.5
 DEFAULT_REJECT_THRESHOLD = 0.9
 MAX_MODEL_LENGTH = 256
 MAX_HELPER_LENGTH = 1024
+DEFAULT_AUTOJOIN_TIMEOUT = 18.0
+MIN_AUTOJOIN_TIMEOUT = 0.5
+MAX_AUTOJOIN_TIMEOUT = 30.0
+DEFAULT_AUTOJOIN_WAIT = 6.0
+MAX_AUTOJOIN_WAIT = 30.0
+MIN_AUTOJOIN_POLL = 0.05
+MAX_AUTOJOIN_POLL = 5.0
+DEFAULT_AUTOJOIN_POLL = 0.5
+MAX_SKIP_NOTE_LENGTH = 2000
+MAX_SKIP_REGEX_LENGTH = 256
+AUTOJOIN_HARNESSES = frozenset({"plain", "claude", "codex", "cursor", "antigravity"})
+ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,127}", re.ASCII)
 KEYS = frozenset(
-    {"max_attachment_bytes", "ping_command", "security", "federation", "auto_reclaim_handles"}
+    {
+        "max_attachment_bytes",
+        "ping_command",
+        "security",
+        "federation",
+        "auto_reclaim_handles",
+        "autojoin",
+    }
+)
+AUTOJOIN_KEYS = frozenset(
+    {
+        "enabled",
+        "timeout",
+        "wait_seconds",
+        "poll_interval",
+        "project_group",
+        "exclude_group_paths",
+        "end_away",
+        "skip",
+    }
+)
+AUTOJOIN_SKIP_KEYS = frozenset(
+    {"harnesses", "env", "env_value", "cwd_name_regex", "cwd_paths", "note"}
 )
 SECURITY_KEYS = frozenset(
     {
@@ -78,6 +112,7 @@ _CREDENTIAL_REF = re.compile(r"[0-9a-f]{32}")
 
 type ScreeningMode = Literal["llm", "decisions"]
 type CredentialSource = Literal["environment", "app_key"]
+type AutojoinHarness = Literal["plain", "claude", "codex", "cursor", "antigravity"]
 
 
 @dataclass(frozen=True)
@@ -114,12 +149,35 @@ class Federation:
 
 
 @dataclass(frozen=True)
+class AutojoinSkipRule:
+    harnesses: tuple[AutojoinHarness, ...] = ()
+    env: str | None = None
+    env_value: str | None = None
+    cwd_name_regex: str | None = None
+    cwd_paths: tuple[str, ...] = ()
+    note: str | None = None
+
+
+@dataclass(frozen=True)
+class AutojoinConfig:
+    enabled: bool = True
+    timeout: float = DEFAULT_AUTOJOIN_TIMEOUT
+    wait_seconds: float = DEFAULT_AUTOJOIN_WAIT
+    poll_interval: float = DEFAULT_AUTOJOIN_POLL
+    project_group: bool = True
+    exclude_group_paths: tuple[str, ...] = ()
+    end_away: bool = True
+    skip: tuple[AutojoinSkipRule, ...] = ()
+
+
+@dataclass(frozen=True)
 class Config:
     max_attachment_bytes: int = DEFAULT_MAX_ATTACHMENT_BYTES
     ping_command: tuple[str, ...] = DEFAULT_PING_COMMAND
     security: SecurityConfig = SecurityConfig()
     federation: Federation | None = None
     auto_reclaim_handles: tuple[str, ...] = ()
+    autojoin: AutojoinConfig = AutojoinConfig()
 
 
 @dataclass(frozen=True)
@@ -344,6 +402,138 @@ def _federation(value: object, path: Path) -> Federation:
     )
 
 
+def _float_in_range(value: object, field: str, low: float, high: float) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not low <= value <= high:
+        raise _invalid(field, f"a number from {low:g} to {high:g}")
+    return float(value)
+
+
+def _dir_paths(value: object, field: str, *, allow_empty: bool) -> tuple[str, ...]:
+    if not isinstance(value, list) or (not allow_empty and not value):
+        expected = "a list of paths" if allow_empty else "a non-empty list of paths"
+        raise _invalid(field, expected)
+    paths: list[str] = []
+    for item in value:
+        if (
+            not isinstance(item, str)
+            or not item
+            or not item.isprintable()
+            or item != item.strip()
+            or not (item == "~" or item.startswith("~/") or Path(item).is_absolute())
+        ):
+            raise _invalid(field, "absolute or ~/ paths without control characters")
+        paths.append(item)
+    return tuple(paths)
+
+
+def _skip_harnesses(value: object, field: str) -> tuple[AutojoinHarness, ...]:
+    if (
+        not isinstance(value, list)
+        or not value
+        or any(not isinstance(item, str) or item not in AUTOJOIN_HARNESSES for item in value)
+        or len(value) != len(set(value))
+    ):
+        allowed = ", ".join(sorted(AUTOJOIN_HARNESSES))
+        raise _invalid(field, f"a non-empty list of distinct harnesses ({allowed})")
+    return tuple(cast("AutojoinHarness", item) for item in value)
+
+
+def _skip_rule(raw: object, field: str) -> AutojoinSkipRule:
+    table = _table(raw, field)
+    _unknown_keys(table, AUTOJOIN_SKIP_KEYS, field)
+    harnesses = (
+        _skip_harnesses(table["harnesses"], f"{field}.harnesses") if "harnesses" in table else ()
+    )
+    env = table.get("env")
+    if "env" in table and (not isinstance(env, str) or ENV_NAME.fullmatch(env) is None):
+        raise _invalid(f"{field}.env", "an environment variable name")
+    env_value = table.get("env_value")
+    if "env_value" in table:
+        if env is None:
+            raise CallboardError(f"{field}.env_value requires env", code="invalid_config")
+        if not isinstance(env_value, str):
+            raise _invalid(f"{field}.env_value", "a string")
+    regex = table.get("cwd_name_regex")
+    if "cwd_name_regex" in table:
+        if (
+            not isinstance(regex, str)
+            or not regex
+            or len(regex) > MAX_SKIP_REGEX_LENGTH
+            or not regex.isprintable()
+        ):
+            raise _invalid(f"{field}.cwd_name_regex", "a non-empty regular expression")
+        try:
+            re.compile(regex)
+        except re.error as error:
+            raise CallboardError(
+                f"{field}.cwd_name_regex is not a valid regex: {error}", code="invalid_config"
+            ) from error
+    cwd_paths = (
+        _dir_paths(table["cwd_paths"], f"{field}.cwd_paths", allow_empty=False)
+        if "cwd_paths" in table
+        else ()
+    )
+    note = table.get("note")
+    if "note" in table and (
+        not isinstance(note, str)
+        or not note.strip()
+        or len(note) > MAX_SKIP_NOTE_LENGTH
+        or not note.isprintable()
+    ):
+        raise _invalid(f"{field}.note", "a non-empty single-line string")
+    if not harnesses and env is None and regex is None and not cwd_paths:
+        raise CallboardError(
+            f"{field} must set at least one of harnesses, env, cwd_name_regex or cwd_paths",
+            code="invalid_config",
+        )
+    return AutojoinSkipRule(
+        harnesses=harnesses,
+        env=env if isinstance(env, str) else None,
+        env_value=env_value if isinstance(env_value, str) else None,
+        cwd_name_regex=regex if isinstance(regex, str) else None,
+        cwd_paths=cwd_paths,
+        note=note if isinstance(note, str) else None,
+    )
+
+
+def _autojoin(value: object, path: Path) -> AutojoinConfig:
+    field = f"{path}: autojoin"
+    table = _table(value, field)
+    _unknown_keys(table, AUTOJOIN_KEYS, field)
+    raw_skip = table.get("skip", [])
+    if not isinstance(raw_skip, list):
+        raise _invalid(f"{field}.skip", "a list of tables")
+    return AutojoinConfig(
+        enabled=_boolean(table.get("enabled", True), f"{field}.enabled"),
+        timeout=_float_in_range(
+            table.get("timeout", DEFAULT_AUTOJOIN_TIMEOUT),
+            f"{field}.timeout",
+            MIN_AUTOJOIN_TIMEOUT,
+            MAX_AUTOJOIN_TIMEOUT,
+        ),
+        wait_seconds=_float_in_range(
+            table.get("wait_seconds", DEFAULT_AUTOJOIN_WAIT),
+            f"{field}.wait_seconds",
+            0.0,
+            MAX_AUTOJOIN_WAIT,
+        ),
+        poll_interval=_float_in_range(
+            table.get("poll_interval", DEFAULT_AUTOJOIN_POLL),
+            f"{field}.poll_interval",
+            MIN_AUTOJOIN_POLL,
+            MAX_AUTOJOIN_POLL,
+        ),
+        project_group=_boolean(table.get("project_group", True), f"{field}.project_group"),
+        exclude_group_paths=_dir_paths(
+            table.get("exclude_group_paths", []), f"{field}.exclude_group_paths", allow_empty=True
+        ),
+        end_away=_boolean(table.get("end_away", True), f"{field}.end_away"),
+        skip=tuple(
+            _skip_rule(entry, f"{field}.skip[{index}]") for index, entry in enumerate(raw_skip)
+        ),
+    )
+
+
 def _parse_config(text: str | None, path: Path) -> ConfigDocument:
     try:
         raw: dict[str, object] = tomllib.loads(text or "")
@@ -370,6 +560,7 @@ def _parse_config(text: str | None, path: Path) -> ConfigDocument:
     if not isinstance(security, dict):
         raise _table_error(path, "must be a table")
     federation = _federation(raw["federation"], path) if "federation" in raw else None
+    autojoin = _autojoin(raw["autojoin"], path) if "autojoin" in raw else AutojoinConfig()
     reclaim = raw.get("auto_reclaim_handles", [])
     if (
         not isinstance(reclaim, list)
@@ -389,6 +580,7 @@ def _parse_config(text: str | None, path: Path) -> ConfigDocument:
         security=parse_security(security, path),
         federation=federation,
         auto_reclaim_handles=tuple(reclaim),
+        autojoin=autojoin,
     )
     return ConfigDocument(text, "security" in raw, config)
 

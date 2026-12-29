@@ -20,6 +20,7 @@ LAYERS: tuple[tuple[str, ...], ...] = (
     ("receipts", "attachments", "threads"),
     ("messages",),
     ("deletion", "federation", "groups", "mail", "ping", "observe", "recovery"),
+    ("autojoin",),
     ("cli",),
     ("__main__",),
 )
@@ -46,7 +47,9 @@ IMPORTS_ALLOWED: Mapping[str, frozenset[str]] = {
     "store": frozenset({"errors", "models", "paths", "refs"}),
     "trace": frozenset({"models", "paths"}),
     "security": frozenset({"codes", "config", "errors"}),
-    "identity": frozenset({"bellhop_client", "codes", "errors", "models", "refs", "store"}),
+    "identity": frozenset(
+        {"bellhop_client", "codes", "config", "errors", "mentions", "models", "refs", "store"}
+    ),
     "conversations": frozenset({"errors", "models", "refs", "store"}),
     "transport": frozenset({"config", "models", "refs"}),
     "federation_wire": frozenset({"models", "refs", "transport"}),
@@ -118,9 +121,25 @@ IMPORTS_ALLOWED: Mapping[str, frozenset[str]] = {
         {"attachments", "conversations", "group_store", "messages", "models", "receipts", "store"}
     ),
     "recovery": frozenset({"bellhop_client", "config", "errors", "models", "store"}),
+    "autojoin": frozenset(
+        {
+            "bellhop_client",
+            "config",
+            "errors",
+            "groups",
+            "identity",
+            "mentions",
+            "models",
+            "paths",
+            "ping",
+            "refs",
+            "store",
+        }
+    ),
     "cli": frozenset(
         {
             "attachments",
+            "autojoin",
             "bellhop_client",
             "codes",
             "config",
@@ -164,6 +183,7 @@ SIBLING_IMPORTS_ALLOWED: Mapping[str, Mapping[str, frozenset[str]]] = {
         "rendering": frozenset(),
         "context": frozenset(),
         "commands": frozenset({"context", "presentation", "rendering"}),
+        "autojoin": frozenset({"context", "presentation"}),
         "contacts": frozenset({"context", "presentation"}),
         "deletion": frozenset({"context", "presentation"}),
         "doctor": frozenset({"presentation"}),
@@ -180,6 +200,7 @@ SIBLING_IMPORTS_ALLOWED: Mapping[str, Mapping[str, frozenset[str]]] = {
         "dispatch": frozenset(
             {
                 "admin",
+                "autojoin",
                 "chat",
                 "commands",
                 "contacts",

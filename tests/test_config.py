@@ -4,6 +4,8 @@ from types import SimpleNamespace
 import pytest
 
 from callboard.config import (
+    AutojoinConfig,
+    AutojoinSkipRule,
     Config,
     Federation,
     Peer,
@@ -301,3 +303,94 @@ def test_invalid_auto_reclaim_config_fails(value: str, tmp_path: Path) -> None:
     with pytest.raises(CallboardError) as caught:
         load_config(path)
     assert caught.value.code == "invalid_config"
+
+
+def test_autojoin_config_loads_settings_and_round_trips_through_security_editor(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "config.toml"
+    path.write_text(
+        "[autojoin]\n"
+        "enabled = true\n"
+        "timeout = 15.0\n"
+        "wait_seconds = 4.5\n"
+        "poll_interval = 0.25\n"
+        "project_group = true\n"
+        'exclude_group_paths = ["~/scratch", "/opt/external"]\n'
+        "end_away = false\n\n"
+        "[[autojoin.skip]]\n"
+        'harnesses = ["codex"]\n'
+        'env = "MANUAL_STARTUP"\n'
+        'env_value = "1"\n'
+        'note = "Join manually."\n\n'
+        "[[autojoin.skip]]\n"
+        'cwd_name_regex = "worker-[0-9a-f]{32}"\n'
+        'cwd_paths = ["~/managed"]\n'
+        'note = "Managed externally."\n'
+    )
+    loaded = load_config(path)
+    assert loaded.autojoin == AutojoinConfig(
+        enabled=True,
+        timeout=15.0,
+        wait_seconds=4.5,
+        poll_interval=0.25,
+        project_group=True,
+        exclude_group_paths=("~/scratch", "/opt/external"),
+        end_away=False,
+        skip=(
+            AutojoinSkipRule(
+                harnesses=("codex",),
+                env="MANUAL_STARTUP",
+                env_value="1",
+                note="Join manually.",
+            ),
+            AutojoinSkipRule(
+                cwd_name_regex="worker-[0-9a-f]{32}",
+                cwd_paths=("~/managed",),
+                note="Managed externally.",
+            ),
+        ),
+    )
+    original = read_config(path)
+    write_security(path, original, {"enabled": False})
+    assert load_config(path).autojoin == loaded.autojoin
+
+
+@pytest.mark.parametrize(
+    ("source", "fragment"),
+    [
+        ("autojoin = true\n", "autojoin must be a table"),
+        ("[autojoin]\nunknown = 1\n", "unknown key 'unknown'"),
+        ('[autojoin]\nenabled = "yes"\n', "autojoin.enabled"),
+        ("[autojoin]\ntimeout = 0.1\n", "autojoin.timeout"),
+        ("[autojoin]\ntimeout = 60\n", "autojoin.timeout"),
+        ("[autojoin]\nwait_seconds = -1\n", "autojoin.wait_seconds"),
+        ("[autojoin]\nwait_seconds = true\n", "autojoin.wait_seconds"),
+        ("[autojoin]\npoll_interval = 0.01\n", "autojoin.poll_interval"),
+        ("[autojoin]\nproject_group = 1\n", "autojoin.project_group"),
+        ("[autojoin]\nend_away = 0\n", "autojoin.end_away"),
+        ('[autojoin]\nexclude_group_paths = ["relative/path"]\n', "exclude_group_paths"),
+        ('[autojoin]\nexclude_group_paths = "not-a-list"\n', "exclude_group_paths"),
+        ("[autojoin]\nskip = {}\n", "autojoin.skip"),
+        ("[[autojoin.skip]]\n", "must set at least one"),
+        ('[[autojoin.skip]]\nunknown = "x"\n', "unknown key 'unknown'"),
+        ("[[autojoin.skip]]\nharnesses = []\n", "harnesses"),
+        ('[[autojoin.skip]]\nharnesses = ["unknown"]\n', "harnesses"),
+        ('[[autojoin.skip]]\nharnesses = ["codex", "codex"]\n', "harnesses"),
+        ('[[autojoin.skip]]\nenv = "1BAD"\n', "env"),
+        ('[[autojoin.skip]]\nenv_value = "1"\n', "env_value requires env"),
+        ('[[autojoin.skip]]\nenv = "OK"\nenv_value = 1\n', "env_value"),
+        ('[[autojoin.skip]]\ncwd_name_regex = "[unclosed"\n', "not a valid regex"),
+        ('[[autojoin.skip]]\ncwd_name_regex = ""\n', "cwd_name_regex"),
+        ('[[autojoin.skip]]\ncwd_paths = ["relative"]\n', "cwd_paths"),
+        ('[[autojoin.skip]]\nenv = "OK"\nnote = "line1\\nline2"\n', "note"),
+        ('[[autojoin.skip]]\nenv = "OK"\nnote = "   "\n', "note"),
+    ],
+)
+def test_invalid_autojoin_config_is_rejected(tmp_path: Path, source: str, fragment: str) -> None:
+    path = tmp_path / "config.toml"
+    path.write_text(source)
+    with pytest.raises(CallboardError) as caught:
+        load_config(path)
+    assert (caught.value.code, caught.value.exit_code) == ("invalid_config", 2)
+    assert fragment in str(caught.value)

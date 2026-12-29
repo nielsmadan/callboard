@@ -5,6 +5,7 @@ from collections.abc import Callable, Mapping, Sequence
 from importlib.metadata import PackageNotFoundError, version
 
 from callboard.cli.admin import admin
+from callboard.cli.autojoin import autojoin
 from callboard.cli.chat import dm, group, mail
 from callboard.cli.commands import archive, away, back, join, prune, restore, who
 from callboard.cli.contacts import contacts
@@ -46,6 +47,7 @@ COMMANDS: Mapping[str, Command] = {
     "archive": archive,
     "attachment": attachment,
     "attention": attention,
+    "autojoin": autojoin,
     "away": away,
     "back": back,
     "conversations": conversations,
@@ -76,6 +78,7 @@ COMMANDS: Mapping[str, Command] = {
 DELETIONS = (("delete",), ("admin", "delete"))
 UNTRACED = frozenset(
     {
+        ("autojoin",),
         ("federation", "authorized-key"),
         ("federation", "receive"),
         ("federation", "service"),

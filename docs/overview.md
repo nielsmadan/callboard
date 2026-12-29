@@ -3,8 +3,8 @@
 User guides:
 
 - [README](../README.md): what callboard is and the command list.
-- [Getting started](user/getting-started.md): requirements, joining, humans, the agent skill,
-  permissions and sandboxes, files and configuration.
+- [Getting started](user/getting-started.md): requirements, joining, startup autojoin and hook
+  examples, humans, the agent skill, permissions and sandboxes, files and configuration.
 - [Backup and restore](user/backup.md): SQLite-consistent store copies and rollback.
 - [Chat](user/chat.md): direct messages, groups and their lifecycle, finding groups,
   searching, catching up, threads, attention, reading, receipts, deleting your own message, attachments, pings.
@@ -76,6 +76,10 @@ For builders:
   local, home and remote edits; `federation_store.enqueue_metadata` keeps only the newest
   pending update per peer and group; `conversations.repoint_group` moves the conversation and
   `group_instances.conversation_id` together.
+- [0017 — Built-in startup autojoin](decisions/0017-startup-autojoin.md): why `callboard autojoin`
+  lives in Callboard with generic `[autojoin]` and ordered `[[autojoin.skip]]` settings, a single
+  end-to-end startup deadline, fail-closed hook advisories on malformed config, and shared guarded
+  join semantics.
 - [Live smoke](tests/smoke.md): the end-to-end run against real agents, and its record.
 - [Federation renderer tests](tests/federation.md): interpreter isolation and trust checks.
 - [Screening benchmark](tests/admission.md) compares three models on synthetic messages.

@@ -1,6 +1,9 @@
 import sqlite3
 from collections import defaultdict
 from collections.abc import Callable, Mapping, Sequence
+from contextlib import closing
+from dataclasses import dataclass
+from pathlib import Path
 from time import monotonic
 from uuid import UUID
 
@@ -25,17 +28,42 @@ from callboard.bellhop_client import (
     warnings_of,
 )
 from callboard.codes import USAGE_EXIT
+from callboard.config import Config
 from callboard.errors import CallboardError
-from callboard.models import BellhopSession, ConfiguredAgent, LiveSession, Participant
+from callboard.mentions import BROADCASTS
+from callboard.models import (
+    BellhopSession,
+    ConfiguredAgent,
+    JoinOutcome,
+    LiveSession,
+    Participant,
+    ParticipantKind,
+)
 from callboard.refs import validate_handle, validate_target
-from callboard.store import participant, participants_with_route
+from callboard.store import (
+    BUSY_TIMEOUT_SECONDS,
+    Session,
+    binding_guard,
+    check_route_replacement,
+    join_participant,
+    open_readonly,
+    open_store,
+    participant,
+    participants_with_route,
+    read_transaction,
+    reclaim_binding_is_active,
+    route_binding,
+    route_conflict,
+)
 
 __all__ = [
     "JOIN_HINT",
+    "AgentJoin",
     "caller_session",
     "configured_agent",
     "contact_inventory",
     "identity_source",
+    "join_agent",
     "join_whoami",
     "live_routes",
     "live_sessions",
@@ -68,8 +96,14 @@ def whoami(caller: Caller, *, strict_deadline: bool = False) -> BellhopSession:
     return parse_whoami(_bellhop("whoami", caller))
 
 
-def join_whoami(caller: Caller) -> tuple[BellhopSession, str | None]:
-    reply = call(caller, ["whoami", "--json"])
+def join_whoami(
+    caller: Caller, *, strict_deadline: bool = False
+) -> tuple[BellhopSession, str | None]:
+    reply = (
+        call(caller, ["whoami", "--json"], worst=0)
+        if strict_deadline
+        else call(caller, ["whoami", "--json"])
+    )
     payload = require_ok(reply, "whoami")
     session = parse_whoami(payload)
     row = payload.get("session")
@@ -84,6 +118,110 @@ def join_whoami(caller: Caller) -> tuple[BellhopSession, str | None]:
         and harness in NATIVE_HARNESSES
     )
     return session, harness if verified and isinstance(harness, str) else None
+
+
+type ReclaimCheck = Callable[[Caller, str, str, BellhopSession, str], bool | None]
+
+
+@dataclass(frozen=True)
+class AgentJoin:
+    session: BellhopSession
+    claimant_harness: str | None
+    caller: Caller
+    config: Config
+    now: str
+    replace_route: str | None = None
+    busy_timeout: float = BUSY_TIMEOUT_SECONDS
+    check_reclaim: ReclaimCheck | None = None
+
+
+def _read_join_binding(
+    path: Path, handle: str, *, auto_reclaim: bool, busy_timeout: float
+) -> tuple[tuple[ParticipantKind | None, str | None], bool, int | None, str | None]:
+    try:
+        readonly = open_readonly(path, busy_timeout=busy_timeout)
+    except ValueError as error:
+        raise CallboardError(
+            f"cannot read store {path}: {error}", code="store_unavailable"
+        ) from error
+    if readonly is None:
+        return (None, None), False, None, None
+    with closing(readonly), read_transaction(readonly):
+        binding = route_binding(readonly, handle)
+        if not auto_reclaim:
+            return binding, False, None, None
+        active = reclaim_binding_is_active(readonly, handle)
+        revision, provenance = binding_guard(readonly, handle)
+        return binding, active, revision, provenance
+
+
+def _refresh_route(path: Path, handle: str, *, busy_timeout: float) -> str | None:
+    try:
+        refreshed = open_readonly(path, busy_timeout=busy_timeout)
+    except ValueError as error:
+        raise CallboardError(
+            f"cannot read store {path}: {error}", code="store_unavailable"
+        ) from error
+    if refreshed is None:
+        return None
+    with closing(refreshed):
+        return route_binding(refreshed, handle)[1]
+
+
+def join_agent(path: Path, handle: str, request: AgentJoin) -> JoinOutcome:
+    route = route_of(request.session)
+    in_reclaim = handle in request.config.auto_reclaim_handles
+    binding, active, revision, provenance = _read_join_binding(
+        path, handle, auto_reclaim=in_reclaim, busy_timeout=request.busy_timeout
+    )
+    if binding[0] == "human":
+        raise CallboardError(
+            f"handle '{handle}' is taken by a human; pick another handle", code="handle_taken"
+        )
+    if binding[0] is None and handle in BROADCASTS:
+        raise CallboardError(
+            f"handle '{handle}' is reserved for @{handle} mentions; pick another handle",
+            code="usage",
+        )
+    reclaim_route: str | None = None
+    reclaim_revision: int | None = None
+    eligible = (
+        request.replace_route is None
+        and in_reclaim
+        and active
+        and binding[0] == "agent"
+        and binding[1] is not None
+        and binding[1] != route
+        and revision is not None
+        and provenance == binding[1]
+        and request.claimant_harness is not None
+    )
+    if eligible and binding[1] is not None and request.claimant_harness is not None:
+        check = request.check_reclaim or reclaimable
+        if check(request.caller, handle, binding[1], request.session, request.claimant_harness):
+            reclaim_route = binding[1]
+            reclaim_revision = revision
+        else:
+            raise route_conflict(
+                handle, route, _refresh_route(path, handle, busy_timeout=request.busy_timeout), None
+            )
+    check_route_replacement(handle, "agent", route, binding, reclaim_route or request.replace_route)
+    with closing(open_store(path, busy_timeout=request.busy_timeout)) as conn:
+        previous = participant(conn, handle, include_pruned=True)
+        if previous is None and handle in BROADCASTS:
+            raise CallboardError(
+                f"handle '{handle}' is reserved for @{handle} mentions; pick another handle",
+                code="usage",
+            )
+        checked = Session(
+            session_routes(request.session),
+            session_id=request.session.session_id,
+            replace_route=request.replace_route,
+            reclaim_route=reclaim_route,
+            reclaim_revision=reclaim_revision,
+            native_route=native_route(request.session, request.claimant_harness),
+        )
+        return join_participant(conn, handle, "agent", route, request.now, checked)
 
 
 def live_routes(caller: Caller) -> frozenset[str]:
