@@ -51,6 +51,13 @@ class BellhopDeadlineExpired(CallboardError):
 
 
 @dataclass(frozen=True)
+class AgentInventory:
+    protected: frozenset[str]
+    configured: frozenset[str]
+    live_bindings: dict[str, str]
+
+
+@dataclass(frozen=True)
 class Reply:
     exit_code: int
     payload: dict[str, object]
@@ -355,6 +362,16 @@ def parse_session_inventory(payload: Mapping[str, object]) -> list[BellhopSessio
     return sessions
 
 
+def parse_verified_session_inventory(payload: Mapping[str, object]) -> list[BellhopSession]:
+    sessions = parse_session_inventory(payload)
+    ids = [session.session_id for session in sessions]
+    if len(ids) != len(set(ids)):
+        raise CallboardError(
+            "bellhop sessions returned duplicate session ids", code="bellhop_failed"
+        )
+    return sessions
+
+
 def reclaim_session_harnesses(payload: Mapping[str, object]) -> dict[str, str]:
     sessions = parse_session_inventory(payload)
     rows = _inventory_rows(payload, "sessions")
@@ -410,6 +427,64 @@ def parse_configured_agents(payload: Mapping[str, object]) -> frozenset[str]:
     return frozenset(
         str(row["agent"]) for row in _inventory_rows(payload, "agents") if row["configured"]
     )
+
+
+def parse_verified_agent_inventory(payload: Mapping[str, object]) -> AgentInventory:
+    protected: set[str] = set()
+    configured: set[str] = set()
+    live_bindings: dict[str, str] = {}
+    seen: set[str] = set()
+    for row in _inventory_rows(payload, "agents"):
+        name, is_configured, binding = row.get("agent"), row.get("configured"), row.get("binding")
+        if (
+            not isinstance(name, str)
+            or not name
+            or not isinstance(is_configured, bool)
+            or "binding" not in row
+        ):
+            raise CallboardError("bellhop agents returned an invalid agent", code="bellhop_failed")
+        if name in seen:
+            raise CallboardError("bellhop agents returned duplicate names", code="bellhop_failed")
+        seen.add(name)
+        if is_configured:
+            configured.add(name)
+            protected.add(name)
+        if binding is None:
+            if not is_configured:
+                raise CallboardError(
+                    "bellhop agents returned an unconfigured agent without a binding",
+                    code="bellhop_failed",
+                )
+            continue
+        if not isinstance(binding, dict) or binding.get("state") not in (
+            "starting",
+            "live",
+            "failed",
+        ):
+            raise CallboardError(
+                "bellhop agents returned an invalid binding", code="bellhop_failed"
+            )
+        if "session_id" not in binding:
+            raise CallboardError(
+                "bellhop agents returned a binding without session_id", code="bellhop_failed"
+            )
+        session_id = binding["session_id"]
+        if session_id is not None and (not isinstance(session_id, str) or not session_id):
+            raise CallboardError(
+                "bellhop agents returned an invalid session", code="bellhop_failed"
+            )
+        state = binding["state"]
+        if state == "starting":
+            protected.add(name)
+            if isinstance(session_id, str):
+                protected.add(session_id)
+        elif state == "live":
+            if not isinstance(session_id, str):
+                raise CallboardError(
+                    "bellhop agents returned an invalid session", code="bellhop_failed"
+                )
+            live_bindings[name] = session_id
+    return AgentInventory(frozenset(protected), frozenset(configured), live_bindings)
 
 
 def parse_configured_agent(payload: Mapping[str, object], name: str) -> ConfiguredAgent | None:

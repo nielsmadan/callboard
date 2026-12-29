@@ -135,15 +135,26 @@ def test_only_mentioned_members_ring(cb: Callboard, ops: None) -> None:
 def test_group_delivery_skips_pruned_members_and_resumes_after_rejoin(
     cb: Callboard, ops: None, bellhop_routes: FakeBellhop
 ) -> None:
+    bellhop_routes.respond(
+        "agents",
+        {
+            "schema_version": 1,
+            "status": "ok",
+            "warnings": [],
+            "agents": [{"agent": "enki", "configured": True, "binding": None}],
+        },
+    )
     assert cb("--as", "enki", "group", "send", "ops", "first note").code == 0
-    assert cb("prune", clock=NEXT_WEEK).code == 0
+    assert cb("prune", clock=NEXT_WEEK) == (0, f"pruned 1 participant\nutu  {CLOCK}\n", "")
+    assert cb("--as", "nanna", "read", "group:ops").code == 0
+    assert cb("prune", clock=NEXT_WEEK) == (0, f"pruned 1 participant\nnanna  {CLOCK}\n", "")
     sent = cb("--as", "enki", "group", "send", "ops", "@nanna next note", "--json", clock=NEXT_WEEK)
     assert sent.code == 0
     assert [r["recipient"] for r in sent.json()["message"]["receipts"]] == ["niels"]
 
     bellhop_routes.replay("whoami", "whoami-no-agent.json")
     assert cb("join", "nanna", "--replace-route", "sess-nanna", clock=NEXT_WEEK).code == 0
-    assert cb("inbox", clock=NEXT_WEEK) == (0, "group:ops  1 unread\n", "")
+    assert cb("inbox", clock=NEXT_WEEK) == (0, "no unread messages\n", "")
     history = cb("history", "group:ops", "--json", clock=NEXT_WEEK)
     assert [m["body"] for m in history.json()["messages"]] == ["first note", "@nanna next note"]
     assert cb("--as", "enki", "group", "send", "ops", "@nanna welcome back", clock=NEXT_WEEK) == (

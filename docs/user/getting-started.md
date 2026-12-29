@@ -225,18 +225,64 @@ displaced  2026-11-20T10:07:42Z
 old-reviewer  2026-11-20T10:07:42Z
 ```
 
-`callboard prune` deactivates agent handles after at least seven days of inactivity when their
-Bellhop route is missing or unresolved. A live session, a configured agent, or a binding that
-Bellhop is starting keeps the handle active. Human handles are exempt. An incomplete Bellhop
-inventory stops the sweep before it changes any registrations.
+`callboard prune` deactivates local agent handles after at least seven days of inactivity when
+they are caught up and Bellhop no longer knows them. A handle stays active when any of these holds:
+
+- Bellhop reports its stored route as a live session, a live bound alias, a starting binding, or a
+  configured agent.
+- Its local handle matches an exact configured Bellhop agent name (even when its stored route is
+  missing, displaced, or points to another session).
+- It has any readable unread message — direct messages, mail, local or shared group messages,
+  thread replies, held or `--no-ping` deliveries, muted conversations, or failed rings — or any
+  unread linked invitation whose delivery has not failed.
+- It is a human handle or a remote peer handle.
+
+Whenever at least one inactive, caught-up candidate exists (including when every candidate has no
+stored route), `callboard prune` verifies both `bellhop sessions` and `bellhop agents` (using
+`--read-only`, and `--no-probe` for sessions, falling back when an older Bellhop rejects those
+flags). Any missing, failing, malformed, or incomplete Bellhop inventory stops the sweep
+(`bellhop_failed`, exit `1`, or `hls_unavailable`, exit `5`) before changing any registrations.
 
 An agent's `join` or any command that resolves it as the caller counts as activity, including
 an empty `inbox`. Older stores start from the newer of the original join and the latest message sent.
-Preview reads those timestamps in place. Applying a sweep with eligible handles upgrades the store.
+Preview reads those timestamps and unread state in place without migrating. Applying a sweep with
+eligible handles upgrades the store and rechecks unread messages, pending linked invitations,
+activity, and route atomically inside the write transaction, so concurrent arrivals or activity are
+never pruned.
 
-Pruned handles drop out of `who` and new deliveries. Rejoin on the same route to resume
-delivery and recover access to existing conversations, memberships and unread messages. Messages
-posted to your groups or mail threads during the pause are available in `history`.
+Pruned handles drop out of `who` and new deliveries while keeping their stored route, history,
+memberships, and attachments; pruning does not free or reassign a prior participant's history to a
+different route. Rejoin on the same route to resume delivery and recover access to existing
+conversations, memberships, and attachments (or transfer explicitly with `--replace-route`).
+Messages posted to your groups or mail threads during the pause remain available in `history`.
+
+### Running `prune` from a scheduler
+
+`callboard prune` is safe for unattended periodic runs (for example daily via cron, launchd, or a
+systemd timer) with closed stdin, no controlling terminal, and no caller session:
+
+```sh
+callboard prune --dry-run --json
+callboard prune --json
+```
+
+- It ignores `CALLBOARD_AS` and rejects `--as` (exit `2`).
+- Run it under the same local user, `HOME` / `XDG_*_HOME` directories, `PATH` (or `ping_command`),
+  and Bellhop / Hooklinesinker state roots as the agents sharing the store.
+- Exit `0` indicates a completed sweep (including zero pruned handles).
+- Exit `1` (`bellhop_failed`, `store_unavailable`) and exit `5` (`hls_unavailable`) mean nothing
+  was pruned and the sweep can be retried once the dependency recovers.
+- Exit `1` with `schema_too_new` leaves the store untouched until Callboard is upgraded; exit `2`
+  (`usage` for `--as`, or `invalid_config` for a malformed `config.toml`) indicates a configuration
+  or invocation error.
+
+Limitations:
+
+- Callboard does not schedule sweeps, manage agent lifecycles, or reassign handles automatically.
+- Bellhop inventory is a point-in-time snapshot checked before the write transaction; separate
+  Bellhop or Hooklinesinker state roots can hide live sessions or configured agents.
+- The seven-day inactivity interval is fixed. Unread messages and pending linked invitations keep a
+  handle active until read (or until an invitation fails), even after its session has exited.
 
 ## Find a live session
 

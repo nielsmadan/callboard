@@ -3,15 +3,18 @@ import os
 import sqlite3
 import subprocess
 import sys
-from contextlib import closing
+from collections.abc import Iterator
+from contextlib import closing, contextmanager
+from datetime import datetime
 from pathlib import Path
 
 import pytest
 
 from callboard.bellhop_client import Caller
 from callboard.cli.dispatch import run
+from callboard.identity import VerifiedInventory, verified_inventory
 from callboard.models import RosterEntry
-from callboard.paths import config_path, store_path
+from callboard.paths import attachments_dir, config_path, store_path
 from callboard.store import (
     MIGRATIONS,
     connect,
@@ -891,7 +894,7 @@ def test_prune_refreshes_sessions_when_an_agent_binding_becomes_live_mid_lookup(
         assert command == expected
         return payload
 
-    monkeypatch.setattr("callboard.identity._bellhop", lookup)
+    monkeypatch.setattr("callboard.identity._inventory_query", lookup)
     result = cb("prune", clock=NEXT_WEEK)
     assert result == (0, f"pruned 1 participant\ngone  {CLOCK}\n", "")
 
@@ -907,6 +910,7 @@ def test_prune_on_an_empty_install_creates_no_store(cb: Callboard) -> None:
     assert not store_path(os.environ).exists()
 
 
+@pytest.mark.usefixtures("bellhop_routes")
 def test_prune_uses_legacy_join_and_send_times_before_and_after_migration(cb: Callboard) -> None:
     path = store_path(os.environ)
     path.parent.mkdir(parents=True)
@@ -915,7 +919,7 @@ def test_prune_uses_legacy_join_and_send_times_before_and_after_migration(cb: Ca
         migrate(conn, MIGRATIONS[:3])
         conn.executemany(
             "INSERT INTO participants (handle, kind, created_at) VALUES (?, 'agent', ?)",
-            [("old", CLOCK), ("sender", CLOCK)],
+            [("old", CLOCK), ("sender", CLOCK), ("unread-legacy", CLOCK)],
         )
         conn.execute(
             "INSERT INTO conversations (id, kind, created_by, created_at)"
@@ -923,10 +927,35 @@ def test_prune_uses_legacy_join_and_send_times_before_and_after_migration(cb: Ca
             (CLOCK,),
         )
         conn.execute(
+            "INSERT INTO conversations (id, kind, created_by, created_at)"
+            " VALUES ('dm:sender:unread-legacy', 'dm', 'sender', ?)",
+            (CLOCK,),
+        )
+        conn.executemany(
+            "INSERT INTO members (conversation_id, handle, role, joined_at)"
+            " VALUES (?, ?, 'member', ?)",
+            [
+                ("dm:old:sender", "old", CLOCK),
+                ("dm:old:sender", "sender", CLOCK),
+                ("dm:sender:unread-legacy", "sender", CLOCK),
+                ("dm:sender:unread-legacy", "unread-legacy", CLOCK),
+            ],
+        )
+        conn.execute(
             "INSERT INTO messages (id, conversation_id, sender, body, created_at)"
             " VALUES ('cb_000000000001', 'dm:old:sender', 'sender', 'hello', ?)",
             (recent,),
         )
+        conn.execute(
+            "INSERT INTO messages (id, conversation_id, sender, body, created_at)"
+            " VALUES ('cb_000000000002', 'dm:sender:unread-legacy', 'sender', 'waiting', ?)",
+            (CLOCK,),
+        )
+        conn.execute(
+            "INSERT INTO receipts (message_id, recipient, ping, ping_state, inline, read_at)"
+            " VALUES ('cb_000000000002', 'unread-legacy', 'none', NULL, 0, NULL)"
+        )
+        conn.commit()
 
     preview = cb("prune", "--dry-run", "--json", clock=NEXT_WEEK)
     assert preview.json()["participants"] == [{"handle": "old", "last_active_at": CLOCK}]
@@ -940,15 +969,20 @@ def test_prune_uses_legacy_join_and_send_times_before_and_after_migration(cb: Ca
     assert rows("SELECT handle, last_active_at, pruned_at FROM participants ORDER BY handle") == [
         ("old", CLOCK, NEXT_WEEK),
         ("sender", recent, None),
+        ("unread-legacy", CLOCK, None),
     ]
 
 
-def test_rejoining_as_the_same_handle_restores_direct_history_and_unread_mailbox(
+def test_rejoining_as_the_same_handle_restores_direct_history_and_keeps_unread_before_prune(
     cb: Callboard, bellhop_routes: FakeBellhop
 ) -> None:
     seed(("gone", "old-session"), ("niels", None))
     assert cb("--as", "niels", "dm", "gone", "before pruning", "--no-ping").code == 0
-    assert cb("prune", clock=NEXT_WEEK).code == 0
+    assert cb("prune", "--dry-run", "--json", clock=NEXT_WEEK).json()["participants"] == []
+    assert cb("prune", clock=NEXT_WEEK) == (0, "pruned 0 participants\n", "")
+    assert cb("--as", "gone", "read", "@niels").code == 0
+
+    assert cb("prune", clock=NEXT_WEEK) == (0, f"pruned 1 participant\ngone  {CLOCK}\n", "")
     assert cb("--as", "niels", "dm", "gone", "during pruning") == (
         3,
         "",
@@ -971,14 +1005,16 @@ def test_rejoining_as_the_same_handle_restores_direct_history_and_unread_mailbox
     assert (claim.code, claim.json()["error"]["code"]) == (1, "handle_taken")
 
     bellhop_routes.replay("whoami", "whoami-no-agent.json")
+    different = cb("join", "gone", "--json", clock=NEXT_WEEK)
+    assert (different.code, different.json()["error"]["code"]) == (1, "handle_taken")
+
     rejoin = cb("join", "gone", "--replace-route", "old-session", "--json", clock=NEXT_WEEK)
     assert (rejoin.code, rejoin.json()["participant"]) == (
         0,
         {"handle": "gone", "kind": "agent", "route": UNNAMED_SESSION, "created_at": CLOCK},
     )
-    assert cb("inbox", clock=NEXT_WEEK) == (0, "@niels  1 unread\n", "")
-    received = cb("read", "@niels", "--json", clock=NEXT_WEEK)
-    assert [message["body"] for message in received.json()["messages"]] == ["before pruning"]
+    history = cb("history", "@niels", "--json", clock=NEXT_WEEK)
+    assert [message["body"] for message in history.json()["messages"]] == ["before pruning"]
 
 
 def test_join_under_a_new_handle_transfers_a_pruned_handles_route(
@@ -1188,3 +1224,606 @@ def test_join_reports_nonnumeric_schema_without_changing_store(
     assert result.json()["error"]["message"].startswith(f"cannot read store {path}:")
     with closing(sqlite3.connect(path)) as conn:
         assert list(conn.iterdump()) == before
+
+
+def test_prune_protects_configured_bellhop_names_across_null_different_and_displaced_routes(
+    cb: Callboard, bellhop_routes: FakeBellhop
+) -> None:
+    seed(
+        ("enki", "dead-session"),
+        ("standing", "nanna"),
+        ("nanna-2", "dead-session-2"),
+        ("niels", None),
+    )
+    with closing(open_store(store_path(os.environ))) as conn:
+        join_participant(conn, "nanna", "agent", None, CLOCK)
+        join_participant(conn, "unrouted", "agent", None, CLOCK)
+        join_participant(conn, "boot-sess", "agent", "sess-starting", CLOCK)
+    bellhop_routes.respond(
+        "sessions",
+        {"schema_version": 1, "status": "ok", "warnings": [], "sessions": []},
+    )
+    bellhop_routes.respond(
+        "agents",
+        {
+            "schema_version": 1,
+            "status": "ok",
+            "warnings": [],
+            "agents": [
+                {
+                    "agent": "enki",
+                    "configured": True,
+                    "binding": {"state": "failed", "session_id": "other-dead"},
+                },
+                {"agent": "nanna", "configured": True, "binding": None},
+                {
+                    "agent": "booting",
+                    "configured": False,
+                    "binding": {"state": "starting", "session_id": "sess-starting"},
+                },
+            ],
+        },
+    )
+
+    preview = cb("prune", "--dry-run", "--json", clock=NEXT_WEEK)
+    assert preview.code == 0
+    assert preview.json()["participants"] == [
+        {"handle": "nanna-2", "last_active_at": CLOCK},
+        {"handle": "unrouted", "last_active_at": CLOCK},
+    ]
+
+    applied = cb("prune", "--json", clock=NEXT_WEEK)
+    assert applied.code == 0
+    assert applied.json()["participants"] == preview.json()["participants"]
+
+    second = cb("prune", "--json", clock=NEXT_WEEK)
+    assert (second.code, second.json()["participants"]) == (0, [])
+
+    roster = cb("--as", "niels", "who", "--json", clock=NEXT_WEEK)
+    assert [p["handle"] for p in roster.json()["participants"]] == [
+        "boot-sess",
+        "enki",
+        "nanna",
+        "niels",
+        "standing",
+    ]
+
+
+def test_prune_checks_inventory_when_all_candidate_routes_are_null_and_fails_safely(
+    cb: Callboard, bellhop: FakeBellhop
+) -> None:
+    seed(("niels", None))
+    with closing(open_store(store_path(os.environ))) as conn:
+        join_participant(conn, "nanna", "agent", None, CLOCK)
+        join_participant(conn, "unrouted", "agent", None, CLOCK)
+
+    for flags in (("--dry-run", "--json"), ("--json",)):
+        failed = cb("prune", *flags, clock=NEXT_WEEK)
+        assert (failed.code, failed.json()["error"]["code"]) == (1, "bellhop_failed")
+    assert rows(
+        "SELECT handle, pruned_at FROM participants WHERE kind = 'agent' ORDER BY handle"
+    ) == [
+        ("nanna", None),
+        ("unrouted", None),
+    ]
+
+    bellhop.replay("sessions", "sessions.json")
+    bellhop.respond(
+        "agents",
+        {
+            "schema_version": 1,
+            "status": "error",
+            "exit_code": 5,
+            "error": {"code": "hls_unavailable", "message": "hls timed out"},
+        },
+    )
+    unavailable = cb("prune", "--json", clock=NEXT_WEEK)
+    assert (unavailable.code, unavailable.json()["error"]["code"]) == (5, "hls_unavailable")
+    assert rows(
+        "SELECT handle, pruned_at FROM participants WHERE kind = 'agent' ORDER BY handle"
+    ) == [
+        ("nanna", None),
+        ("unrouted", None),
+    ]
+
+    bellhop.respond(
+        "agents",
+        {
+            "schema_version": 1,
+            "status": "ok",
+            "warnings": [],
+            "agents": [
+                {"agent": "nanna", "configured": True, "binding": None},
+                {"agent": "nanna", "configured": True, "binding": None},
+            ],
+        },
+    )
+    malformed = cb("prune", "--json", clock=NEXT_WEEK)
+    assert (malformed.code, malformed.json()["error"]["code"]) == (1, "bellhop_failed")
+    assert rows(
+        "SELECT handle, pruned_at FROM participants WHERE kind = 'agent' ORDER BY handle"
+    ) == [
+        ("nanna", None),
+        ("unrouted", None),
+    ]
+
+    bellhop.replay("agents", "agents.json")
+    preview = cb("prune", "--dry-run", "--json", clock=NEXT_WEEK)
+    assert (preview.code, preview.json()["participants"]) == (
+        0,
+        [{"handle": "unrouted", "last_active_at": CLOCK}],
+    )
+    applied = cb("prune", "--json", clock=NEXT_WEEK)
+    assert (applied.code, applied.json()["participants"]) == (
+        0,
+        [{"handle": "unrouted", "last_active_at": CLOCK}],
+    )
+    assert rows(
+        "SELECT handle, pruned_at FROM participants WHERE kind = 'agent' ORDER BY handle"
+    ) == [
+        ("nanna", None),
+        ("unrouted", NEXT_WEEK),
+    ]
+
+
+def test_prune_keeps_unread_recipients_across_message_and_invitation_types(
+    cb: Callboard, bellhop_routes: FakeBellhop
+) -> None:
+    bellhop_routes.replay("send", "send-pending.json")
+    bellhop_routes.respond(
+        "sessions",
+        {"schema_version": 1, "status": "ok", "warnings": [], "sessions": []},
+    )
+    bellhop_routes.respond(
+        "agents",
+        {"schema_version": 1, "status": "ok", "warnings": [], "agents": []},
+    )
+    seed(
+        ("sender", None),
+        ("unread-mail", "s-mail"),
+        ("unread-urgent", "s-urgent"),
+        ("unread-dm", "s-dm"),
+        ("unread-noping", "s-noping"),
+        ("unread-held", "s-held"),
+        ("unread-muted", "s-muted"),
+        ("unread-group", "s-group"),
+        ("unread-thread", "s-thread"),
+        ("unread-failed-ring", "s-failed-ring"),
+        ("unread-flagged", "s-flagged"),
+        ("unread-deleted", "s-deleted"),
+        ("unread-invite", "s-invite"),
+        ("read-invite", "s-read-inv"),
+        ("failed-invite", "s-failed-inv"),
+        ("sender-only", "s-sender-only"),
+        ("left-group", "s-left"),
+        ("stale-read", "s-read"),
+    )
+    assert (
+        cb("--as", "sender", "mail", "send", "--to", "unread-mail", "--subject", "S", "m").code == 0
+    )
+    assert (
+        cb(
+            "--as",
+            "sender",
+            "mail",
+            "send",
+            "--to",
+            "unread-urgent",
+            "--subject",
+            "U",
+            "--urgent",
+            "u",
+        ).code
+        == 0
+    )
+    assert cb("--as", "sender", "dm", "unread-dm", "x" * 520).code == 0
+    assert cb("--as", "sender", "dm", "unread-noping", "silent", "--no-ping").code == 0
+    assert cb("--as", "unread-held", "away", "busy").code == 0
+    assert cb("--as", "sender", "dm", "unread-held", "held dm").code == 0
+    assert cb("--as", "unread-muted", "attention", "@sender", "mute").code == 0
+    assert cb("--as", "sender", "dm", "unread-muted", "muted dm").code == 0
+    assert (
+        cb(
+            "--as",
+            "sender",
+            "group",
+            "create",
+            "room",
+            "--members",
+            "unread-group,left-group,stale-read",
+        ).code
+        == 0
+    )
+    assert cb("--as", "sender", "group", "send", "room", "plain group note").code == 0
+    assert cb("--as", "left-group", "group", "leave", "room").code == 0
+    assert cb("--as", "stale-read", "read", "group:room").code == 0
+    assert cb("--as", "sender", "group", "create", "troom", "--members", "unread-thread").code == 0
+    root = cb("--as", "sender", "group", "send", "troom", "--thread", "topic", "root", "--json")
+    assert root.code == 0
+    root_id = root.json()["message"]["id"]
+    assert cb("--as", "unread-thread", "read", "group:troom").code == 0
+    assert (
+        cb(
+            "--as",
+            "sender",
+            "group",
+            "send",
+            "troom",
+            "@unread-thread reply",
+            "--reply-to",
+            root_id,
+        ).code
+        == 0
+    )
+    assert cb("--as", "sender-only", "dm", "unread-dm", "from sender-only", "--no-ping").code == 0
+    assert cb("--as", "sender", "dm", "stale-read", "done", "--no-ping").code == 0
+    assert cb("--as", "stale-read", "read", "@sender").code == 0
+    bellhop_routes.replay("send", "send-no-route.json")
+    assert cb("--as", "sender", "dm", "unread-failed-ring", "no route dm").code == 0
+    bellhop_routes.replay("send", "send-pending.json")
+    flagged = cb("--as", "sender", "dm", "unread-flagged", "flagged dm", "--no-ping", "--json")
+    assert flagged.code == 0
+    flagged_id = flagged.json()["message"]["id"]
+    deleted = cb("--as", "sender", "dm", "unread-deleted", "deleted dm", "--no-ping", "--json")
+    assert deleted.code == 0
+    deleted_id = deleted.json()["message"]["id"]
+
+    with closing(open_store(store_path(os.environ))) as conn, write(conn):
+        conn.execute("UPDATE messages SET flagged = 1 WHERE id = ?", (flagged_id,))
+        conn.execute("UPDATE messages SET deleted_at = ? WHERE id = ?", (CLOCK, deleted_id))
+        conn.executemany(
+            "INSERT INTO invitations (id, sender, session_id, recipient, body, created_at, ping_state, read_at)"
+            " VALUES (?, ?, ?, ?, 'invite', ?, ?, ?)",
+            [
+                ("ci_000000000001", "sender", "s-invite", "unread-invite", CLOCK, "pending", None),
+                (
+                    "ci_000000000002",
+                    "sender",
+                    "s-read-inv",
+                    "read-invite",
+                    CLOCK,
+                    "confirmed",
+                    CLOCK,
+                ),
+                (
+                    "ci_000000000003",
+                    "sender",
+                    "s-failed-inv",
+                    "failed-invite",
+                    CLOCK,
+                    "failed",
+                    None,
+                ),
+                ("ci_000000000004", "sender-only", "s-unlinked", None, CLOCK, "pending", None),
+            ],
+        )
+
+    expected = [
+        {"handle": handle, "last_active_at": CLOCK}
+        for handle in ("failed-invite", "left-group", "read-invite", "sender-only", "stale-read")
+    ]
+    preview = cb("prune", "--dry-run", "--json", clock=NEXT_WEEK)
+    assert (preview.code, preview.json()["participants"]) == (0, expected)
+    applied = cb("prune", "--json", clock=NEXT_WEEK)
+    assert (applied.code, applied.json()["participants"]) == (0, expected)
+    still_active = [
+        row[0]
+        for row in rows(
+            "SELECT handle FROM participants WHERE kind = 'agent' AND pruned_at IS NULL ORDER BY handle"
+        )
+    ]
+    assert still_active == [
+        "unread-deleted",
+        "unread-dm",
+        "unread-failed-ring",
+        "unread-flagged",
+        "unread-group",
+        "unread-held",
+        "unread-invite",
+        "unread-mail",
+        "unread-muted",
+        "unread-noping",
+        "unread-thread",
+        "unread-urgent",
+    ]
+
+
+@pytest.mark.parametrize(
+    "arrival",
+    ["dm_no_ping", "mail", "group", "thread", "linked_invitation", "activity", "route_change"],
+)
+def test_prune_rechecks_concurrent_arrivals_atomically_without_subprocess_in_write_tx(
+    cb: Callboard,
+    bellhop_routes: FakeBellhop,
+    monkeypatch: pytest.MonkeyPatch,
+    arrival: str,
+) -> None:
+    bellhop_routes.replay("send", "send-pending.json")
+    bellhop_routes.respond(
+        "sessions",
+        {"schema_version": 1, "status": "ok", "warnings": [], "sessions": []},
+    )
+    bellhop_routes.respond(
+        "agents",
+        {"schema_version": 1, "status": "ok", "warnings": [], "agents": []},
+    )
+    seed(("sender", None), ("target", "old-target"), ("sibling", "old-sibling"))
+    root_id: str | None = None
+    if arrival in {"group", "thread"}:
+        assert cb("--as", "sender", "group", "create", "ops", "--members", "target").code == 0
+        if arrival == "thread":
+            root = cb("--as", "sender", "group", "send", "ops", "--thread", "t", "root", "--json")
+            assert root.code == 0
+            root_id = root.json()["message"]["id"]
+            assert cb("--as", "target", "read", "group:ops").code == 0
+
+    real_verified = verified_inventory
+    real_write = write
+    real_popen = subprocess.Popen
+    write_depth = 0
+    subprocess_during_write = False
+
+    def tracked_popen(*args: object, **kwargs: object) -> object:
+        nonlocal subprocess_during_write
+        if write_depth > 0:
+            subprocess_during_write = True
+        return real_popen(*args, **kwargs)  # type: ignore[call-overload]
+
+    @contextmanager
+    def tracked_write(conn: sqlite3.Connection) -> Iterator[sqlite3.Connection]:
+        nonlocal write_depth
+        with real_write(conn) as tx:
+            write_depth += 1
+            try:
+                yield tx
+            finally:
+                write_depth -= 1
+
+    def traced_verified(caller: Caller) -> VerifiedInventory:
+        result = real_verified(caller)
+        if arrival == "dm_no_ping":
+            assert (
+                cb("--as", "sender", "dm", "target", "late dm", "--no-ping", clock=NEXT_WEEK).code
+                == 0
+            )
+        elif arrival == "mail":
+            assert (
+                cb(
+                    "--as",
+                    "sender",
+                    "mail",
+                    "send",
+                    "--to",
+                    "target",
+                    "--subject",
+                    "Late",
+                    "body",
+                    clock=NEXT_WEEK,
+                ).code
+                == 0
+            )
+        elif arrival == "group":
+            assert (
+                cb("--as", "sender", "group", "send", "ops", "late note", clock=NEXT_WEEK).code == 0
+            )
+        elif arrival == "thread":
+            assert root_id is not None
+            assert (
+                cb(
+                    "--as",
+                    "sender",
+                    "group",
+                    "send",
+                    "ops",
+                    "@target reply",
+                    "--reply-to",
+                    root_id,
+                    clock=NEXT_WEEK,
+                ).code
+                == 0
+            )
+        elif arrival == "linked_invitation":
+            with closing(open_store(store_path(os.environ))) as other, real_write(other):
+                other.execute(
+                    "INSERT INTO invitations (id, sender, session_id, recipient, body, created_at, ping_state)"
+                    " VALUES ('ci_000000000099', 'sender', 'old-target', 'target', 'hi', ?, 'pending')",
+                    (NEXT_WEEK,),
+                )
+        elif arrival == "activity":
+            assert cb("--as", "target", "inbox", clock=NEXT_WEEK).code == 0
+        elif arrival == "route_change":
+            with closing(open_store(store_path(os.environ))) as other, real_write(other):
+                other.execute(
+                    "UPDATE participants SET route = 'new-target' WHERE handle = 'target'"
+                )
+        return result
+
+    monkeypatch.setattr("callboard.store.write", tracked_write)
+    monkeypatch.setattr("callboard.bellhop_client.subprocess.Popen", tracked_popen)
+    monkeypatch.setattr("callboard.cli.commands.verified_inventory", traced_verified)
+    result = cb("prune", "--json", clock=NEXT_WEEK)
+    assert not subprocess_during_write
+    assert result.code == 0
+    assert result.json()["participants"] == [{"handle": "sibling", "last_active_at": CLOCK}]
+    assert rows(
+        "SELECT handle, pruned_at FROM participants WHERE handle IN ('sibling', 'target') ORDER BY handle"
+    ) == [
+        ("sibling", NEXT_WEEK),
+        ("target", None),
+    ]
+
+
+def test_prune_same_route_rejoin_preserves_history_memberships_attachments_and_blocks_takeover(
+    cb: Callboard, bellhop_routes: FakeBellhop, tmp_path: Path
+) -> None:
+    bellhop_routes.replay("send", "send-confirmed.json")
+    bellhop_routes.respond(
+        "sessions",
+        {"schema_version": 1, "status": "ok", "warnings": [], "sessions": []},
+    )
+    bellhop_routes.respond(
+        "agents",
+        {"schema_version": 1, "status": "ok", "warnings": [], "agents": []},
+    )
+    seed(("sender", None), ("worker", "worker-route"))
+    note = tmp_path / "report.txt"
+    note.write_text("retained payload\n", encoding="utf-8")
+
+    dm = cb(
+        "--as", "sender", "dm", "worker", "see file", "--attach", str(note), "--no-ping", "--json"
+    )
+    assert dm.code == 0
+    attachment_id = dm.json()["message"]["attachments"][0]["id"]
+    mail = cb(
+        "--as",
+        "sender",
+        "mail",
+        "send",
+        "--to",
+        "worker",
+        "--subject",
+        "Subj",
+        "mail body",
+        "--json",
+    )
+    assert mail.code == 0
+    mail_id = mail.json()["message"]["conversation"]
+    mail_msg = mail.json()["message"]["id"]
+    assert cb("--as", "sender", "group", "create", "ops", "--members", "worker").code == 0
+    assert cb("--as", "sender", "group", "send", "ops", "group note").code == 0
+
+    for ref in ("@sender", mail_id, "group:ops"):
+        assert cb("--as", "worker", "read", ref).code == 0
+
+    pruned = cb("prune", "--json", clock=NEXT_WEEK)
+    assert (pruned.code, pruned.json()["participants"]) == (
+        0,
+        [{"handle": "worker", "last_active_at": CLOCK}],
+    )
+    before_messages = rows("SELECT id FROM messages ORDER BY seq")
+    dm_pruned = cb("--as", "sender", "dm", "worker", "while pruned", "--json", clock=NEXT_WEEK)
+    assert (dm_pruned.code, dm_pruned.json()["error"]["code"]) == (3, "unknown_handle")
+    mail_pruned = cb(
+        "--as",
+        "sender",
+        "mail",
+        "send",
+        "--to",
+        "worker",
+        "--subject",
+        "While pruned",
+        "nope",
+        "--json",
+        clock=NEXT_WEEK,
+    )
+    assert (mail_pruned.code, mail_pruned.json()["error"]["code"]) == (3, "unknown_handle")
+    assert rows("SELECT id FROM messages ORDER BY seq") == before_messages
+    old_mtime = datetime.fromisoformat(CLOCK).timestamp()
+    blobs = list(attachments_dir(os.environ).iterdir())
+    assert len(blobs) == 1
+    os.utime(blobs[0], (old_mtime, old_mtime))
+    assert cb("doctor", "--prune", "--json", clock=NEXT_WEEK).json()["pruned"]["blobs"] == 0
+
+    bellhop_routes.replay("whoami", "whoami-no-agent.json")
+    takeover = cb("join", "worker", "--json", clock=NEXT_WEEK)
+    assert (takeover.code, takeover.json()["error"]["code"]) == (1, "handle_taken")
+    native = cb("join", "worker", "--native-session", UNNAMED_SESSION, "--json", clock=NEXT_WEEK)
+    assert (native.code, native.json()["error"]["code"]) == (1, "handle_taken")
+
+    bellhop_routes.respond(
+        "whoami",
+        {
+            "schema_version": 1,
+            "status": "ok",
+            "warnings": [],
+            "session": {"session_id": "worker-route", "agent": None},
+        },
+    )
+    rejoined = cb("join", "worker", "--json", clock=NEXT_WEEK)
+    assert (rejoined.code, rejoined.json()["participant"]["route"]) == (0, "worker-route")
+
+    dm_hist = cb("history", "@sender", "--json", clock=NEXT_WEEK)
+    assert [m["body"] for m in dm_hist.json()["messages"]] == ["see file"]
+    copied = tmp_path / "copied.txt"
+    got = cb("attachment", "get", attachment_id, "--out", str(copied), "--json", clock=NEXT_WEEK)
+    assert got.code == 0
+    assert copied.read_text(encoding="utf-8") == "retained payload\n"
+
+    info = cb("group", "info", "ops", "--json", clock=NEXT_WEEK)
+    assert info.json()["group"]["members"] == ["sender", "worker"]
+    mail_reply = cb(
+        "--as", "sender", "mail", "reply", mail_msg, "after rejoin", "--json", clock=NEXT_WEEK
+    )
+    assert [r["recipient"] for r in mail_reply.json()["message"]["receipts"]] == ["worker"]
+
+
+def test_prune_handles_older_schema_v10_read_only_store_with_shared_group_audience(
+    cb: Callboard, bellhop_routes: FakeBellhop
+) -> None:
+    bellhop_routes.respond(
+        "sessions",
+        {"schema_version": 1, "status": "ok", "warnings": [], "sessions": []},
+    )
+    bellhop_routes.respond(
+        "agents",
+        {"schema_version": 1, "status": "ok", "warnings": [], "agents": []},
+    )
+    path = store_path(os.environ)
+    path.parent.mkdir(parents=True)
+    with closing(connect(path)) as conn:
+        migrate(conn, MIGRATIONS[:10])
+        conn.executemany(
+            "INSERT INTO participants (handle, kind, route, created_at, last_active_at)"
+            " VALUES (?, 'agent', ?, ?, ?)",
+            [
+                ("admitted", "s-adm", CLOCK, CLOCK),
+                ("unadmitted", "s-unadm", CLOCK, CLOCK),
+                ("stale", "s-stale", CLOCK, CLOCK),
+            ],
+        )
+        conn.execute(
+            "INSERT INTO conversations (id, kind, name, created_by, created_at)"
+            " VALUES ('group:home/ops', 'group', 'ops', 'admitted', ?)",
+            (CLOCK,),
+        )
+        conn.execute(
+            "INSERT INTO group_instances (id, conversation_id, home, name, version, shared, remote_open)"
+            " VALUES ('gi_1', 'group:home/ops', 'home', 'ops', 1, 1, 0)"
+        )
+        conn.execute(
+            "INSERT INTO messages (id, conversation_id, sender, body, created_at)"
+            " VALUES ('cb_000000000001', 'group:home/ops', 'admitted', 'shared post', ?)",
+            (CLOCK,),
+        )
+        conn.execute(
+            "INSERT INTO group_posts (message_id, instance_id, position)"
+            " VALUES ('cb_000000000001', 'gi_1', 1)"
+        )
+        conn.execute(
+            "INSERT INTO group_audience (message_id, handle, revision)"
+            " VALUES ('cb_000000000001', 'admitted', 1)"
+        )
+        conn.executemany(
+            "INSERT INTO receipts (message_id, recipient, ping, ping_state, inline, read_at)"
+            " VALUES ('cb_000000000001', ?, 'none', NULL, 0, NULL)",
+            [("admitted",), ("unadmitted",)],
+        )
+        conn.commit()
+
+    preview = cb("prune", "--dry-run", "--json", clock=NEXT_WEEK)
+    assert (preview.code, preview.json()["participants"]) == (
+        0,
+        [
+            {"handle": "stale", "last_active_at": CLOCK},
+            {"handle": "unadmitted", "last_active_at": CLOCK},
+        ],
+    )
+    assert rows("SELECT value FROM meta WHERE key = 'schema_version'") == [("10",)]
+
+    applied = cb("prune", "--json", clock=NEXT_WEEK)
+    assert (applied.code, applied.json()["participants"]) == (0, preview.json()["participants"])
+    assert rows("SELECT handle, pruned_at FROM participants ORDER BY handle") == [
+        ("admitted", None),
+        ("stale", NEXT_WEEK),
+        ("unadmitted", NEXT_WEEK),
+    ]

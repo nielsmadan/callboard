@@ -47,7 +47,7 @@ in this envelope too, whenever `--json` appears on the command line.
 
 - `bellhop_failed`: bellhop is missing from `PATH`, timed out, printed no `schema_version` 1
   JSON, or reported an error that is neither "not in a session" nor "hls unavailable".
-  `prune` also uses this code for an incomplete route inventory.
+  `prune` also uses this code for a malformed or incomplete Bellhop inventory.
 - `not_in_session`: `bellhop whoami` found no session for the caller (`join` fails
   with it).
 - `identity_not_found`: the caller's session has not joined, or Bellhop did not return a usable
@@ -378,9 +378,13 @@ registration, prints the selected harness advisory and exits `0`.
 ```
 
 `cutoff` is seven days before the command's start, in UTC and inclusive. With `--dry-run`,
-`participants` lists eligible handles. An apply run sets `dry_run` to `false` and lists the
-handles it deactivated. Both lists are sorted by handle. An incomplete route inventory gives
-`bellhop_failed` before the sweep is applied.
+`participants` lists eligible local agent handles: inactive at or before `cutoff`, with no readable
+unread messages, no unread non-failed linked invitations, no live, starting, or configured Bellhop
+route, and no exact configured Bellhop agent name. An apply run sets `dry_run` to `false`, rechecks
+unread state, linked invitations, activity, and route atomically at write time, and lists the
+handles it deactivated. Both lists are sorted by handle. Any missing, malformed, or incomplete Bellhop inventory stops
+the sweep before applying (`bellhop_failed`, exit `1`, or `hls_unavailable`, exit `5`), including
+when all candidate routes are `null`.
 
 ## `callboard group create|join|add|remove|leave … --json`
 

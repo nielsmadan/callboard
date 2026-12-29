@@ -8,7 +8,7 @@ from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager, nullcontext, suppress
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Protocol, cast
+from typing import Literal, Protocol, cast
 
 from callboard.errors import CallboardError
 from callboard.models import (
@@ -1698,39 +1698,113 @@ class PruneCandidate:
     last_active_at: str
 
 
-_PRUNE_CANDIDATES = """SELECT handle, route,
-  coalesce(last_active_at, created_at) AS last_active_at
-FROM participants
-WHERE kind = 'agent' AND instr(handle, '/') = 0 AND pruned_at IS NULL
-  AND coalesce(last_active_at, created_at) <= ?
-ORDER BY handle"""
+def _has_schema_object(conn: sqlite3.Connection, kind: Literal["table", "view"], name: str) -> bool:
+    return (
+        conn.execute(
+            "SELECT 1 FROM sqlite_schema WHERE type = ? AND name = ?", (kind, name)
+        ).fetchone()
+        is not None
+    )
 
-_LEGACY_CANDIDATE_FILTER = """SELECT handle, route, last_active_at FROM activity
-WHERE kind = 'agent' AND instr(handle, '/') = 0 AND last_active_at <= ? ORDER BY handle"""
 
-_LEGACY_PRUNE_CANDIDATES = f"{_LEGACY_ACTIVITY}\n{_LEGACY_CANDIDATE_FILTER}"
+_UNREAD_RECEIPTS_LEGACY = (
+    "EXISTS ("
+    "SELECT 1 FROM receipts AS r"
+    " JOIN messages AS m ON m.id = r.message_id"
+    " JOIN members AS mem"
+    " ON mem.conversation_id = m.conversation_id AND mem.handle = p.handle"
+    " WHERE r.recipient = p.handle AND r.read_at IS NULL)"
+)
+
+_UNREAD_RECEIPTS_CURRENT = (
+    "EXISTS ("
+    "SELECT 1 FROM receipts AS r"
+    " JOIN messages AS m ON m.id = r.message_id"
+    " LEFT JOIN group_posts AS g ON g.message_id = m.id"
+    " LEFT JOIN group_instances AS i ON i.id = g.instance_id"
+    " WHERE r.recipient = p.handle AND r.read_at IS NULL"
+    " AND (CASE WHEN i.shared THEN EXISTS ("
+    "SELECT 1 FROM group_post_audience AS ga"
+    " WHERE ga.message_id = m.id AND ga.handle = p.handle"
+    ") ELSE EXISTS ("
+    "SELECT 1 FROM members AS mem"
+    " WHERE mem.conversation_id = m.conversation_id AND mem.handle = p.handle"
+    ") END))"
+)
+
+_UNREAD_RECEIPTS_GROUP_AUDIENCE = _UNREAD_RECEIPTS_CURRENT.replace(
+    "group_post_audience", "group_audience"
+)
+
+_PENDING_INVITED_RECIPIENTS = (
+    "SELECT DISTINCT inv.recipient FROM invitations AS inv"
+    " WHERE inv.recipient IS NOT NULL"
+    " AND inv.read_at IS NULL"
+    " AND inv.ping_state != 'failed'"
+)
+
+_PRUNE_CANDIDATES_BASE = (
+    "SELECT p.handle, p.route,"
+    " coalesce(p.last_active_at, p.created_at) AS last_active_at"
+    " FROM participants AS p"
+    " WHERE p.kind = 'agent' AND instr(p.handle, '/') = 0 AND p.pruned_at IS NULL"
+    " AND coalesce(p.last_active_at, p.created_at) <= ?"
+)
+
+_LEGACY_PRUNE_CANDIDATES_BASE = (
+    _LEGACY_ACTIVITY
+    + "\nSELECT p.handle, p.route, p.last_active_at FROM activity AS p"
+    + " WHERE p.kind = 'agent' AND instr(p.handle, '/') = 0 AND p.last_active_at <= ?"
+)
+
+_PRUNE_UPDATE_BASE = (
+    "UPDATE participants AS p SET pruned_at = ?"
+    " WHERE p.handle = ? AND p.kind = 'agent' AND p.peer IS NULL AND p.pruned_at IS NULL"
+    " AND p.route IS ? AND coalesce(p.last_active_at, p.created_at) = ?"
+)
+
+
+def _prune_unread_receipt_guard(conn: sqlite3.Connection) -> str:
+    if _has_schema_object(conn, "view", "group_post_audience"):
+        return _UNREAD_RECEIPTS_CURRENT
+    if (
+        _has_schema_object(conn, "table", "group_posts")
+        and _has_schema_object(conn, "table", "group_instances")
+        and _has_schema_object(conn, "table", "group_audience")
+    ):
+        return _UNREAD_RECEIPTS_GROUP_AUDIENCE
+    return _UNREAD_RECEIPTS_LEGACY
 
 
 def prune_candidates(conn: sqlite3.Connection, cutoff: str) -> list[PruneCandidate]:
     with read_transaction(conn):
-        query = _PRUNE_CANDIDATES if _has_participant_activity(conn) else _LEGACY_PRUNE_CANDIDATES
-        rows = conn.execute(query, (cutoff,)).fetchall()
+        base = (
+            _PRUNE_CANDIDATES_BASE
+            if _has_participant_activity(conn)
+            else _LEGACY_PRUNE_CANDIDATES_BASE
+        )
+        clause = " AND NOT " + _prune_unread_receipt_guard(conn)
+        if _has_schema_object(conn, "table", "invitations"):
+            clause += " AND p.handle NOT IN (" + _PENDING_INVITED_RECIPIENTS + ")"
+        rows = conn.execute(base + clause + " ORDER BY p.handle", (cutoff,)).fetchall()
     return [PruneCandidate(row["handle"], row["route"], row["last_active_at"]) for row in rows]
 
 
 def prune_participants(
     conn: sqlite3.Connection, candidates: Sequence[PruneCandidate], now: str
 ) -> list[PruneCandidate]:
-    sql = (
-        "UPDATE participants SET pruned_at = ?"
-        " WHERE handle = ? AND kind = 'agent' AND peer IS NULL AND pruned_at IS NULL AND route IS ?"
-        " AND coalesce(last_active_at, created_at) = ?"
-    )
     with write(conn):
+        pending_invited = (
+            frozenset(row[0] for row in conn.execute(_PENDING_INVITED_RECIPIENTS))
+            if _has_schema_object(conn, "table", "invitations")
+            else frozenset()
+        )
+        sql = _PRUNE_UPDATE_BASE + " AND NOT " + _prune_unread_receipt_guard(conn)
         return [
             candidate
             for candidate in candidates
-            if conn.execute(
+            if candidate.handle not in pending_invited
+            and conn.execute(
                 sql, (now, candidate.handle, candidate.route, candidate.last_active_at)
             ).rowcount
             == 1
