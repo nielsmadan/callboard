@@ -11,7 +11,8 @@
       "session_id": "<session-id>",
       "cause": "ci failed",
       "detail": null
-    }
+    },
+    "waiting": 0
   },
   "message": null
 }

@@ -1,10 +1,11 @@
 # Live smoke
 
 `just smoke` runs `tests/smoke/test_live.py` against two real agents. It unpacks a `git archive`
-of the bellhop commit named in the Justfile (`bellhop_commit`, repo `$BELLHOP_REPO`, default
-`../../bellhop/dev1`) into `.cache/bellhop-<commit>/` and runs pytest with that copy installed
-next to callboard (`uv run --with`). Nothing is installed globally, and bellhop's working tree is
-never imported. `bellhop_commit` is a full hash; a missing repo or commit stops the recipe with
+of the bellhop commit named in the Justfile (`bellhop_commit`, currently bellhop **v0.6.1** at
+`f6eef6e157de96eca5bbd52c9bb0538da08504ce`, repo `$BELLHOP_REPO`, default `../../bellhop/dev1`)
+into `.cache/bellhop-<commit>/` and runs pytest with that copy installed next to callboard
+(`uv run --with`). Nothing is installed globally, and bellhop's working tree is never imported.
+`bellhop_commit` is a full hash; a missing repo or commit stops the recipe with
 `just smoke: no bellhop git repo at …; set BELLHOP_REPO` or `just smoke: bellhop commit … not
 found in …`. The test asserts that the `callboard` and `bellhop` the agents run are the scripts
 of that environment: callboard from this checkout's `src`, bellhop installed from the archive.

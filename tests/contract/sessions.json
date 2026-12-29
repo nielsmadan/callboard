@@ -12,7 +12,9 @@
       "observed_at": "2026-11-14T09:00:00Z",
       "agent": "enki",
       "reachable": true,
+      "reachability_checked": true,
       "route": "fake",
+      "reason": null,
       "pending": 1
     },
     {
@@ -24,7 +26,9 @@
       "observed_at": "2026-11-14T09:00:00Z",
       "agent": null,
       "reachable": false,
+      "reachability_checked": true,
       "route": null,
+      "reason": "bellhop has no route for codex sessions",
       "pending": 0
     },
     {
@@ -36,7 +40,9 @@
       "observed_at": "2026-11-14T09:00:00Z",
       "agent": null,
       "reachable": true,
+      "reachability_checked": true,
       "route": "fake",
+      "reason": null,
       "pending": 0
     },
     {
@@ -48,7 +54,9 @@
       "observed_at": "2026-11-14T09:00:00Z",
       "agent": null,
       "reachable": true,
+      "reachability_checked": true,
       "route": "fake",
+      "reason": null,
       "pending": 0
     }
   ]

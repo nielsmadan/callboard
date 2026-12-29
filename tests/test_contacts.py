@@ -47,7 +47,7 @@ def test_contacts_are_scoped_read_only_and_bounded(cb: Callboard, bellhop: FakeB
     assert [row["handle"] for row in found] == ["human", "other"]
     assert [(row["unread_by_them"], row["unread_by_me"]) for row in found] == [(1, 1), (1, 1)]
     assert found[1]["presence"] == "running"
-    assert found[1]["ring"] == "unknown"
+    assert found[1]["ring"] == "reachable"
     assert found[0]["ring"] == "no route"
     assert history_rows() == before
     assert bellhop.calls() == [
@@ -560,3 +560,33 @@ def test_implicit_caller_errors_do_not_expose_bellhop_details(
     }
     assert result.err == ""
     assert bellhop.calls() == [["whoami", "--json"]]
+
+
+def test_unchecked_running_session_reports_unknown_ring(
+    cb: Callboard, bellhop: FakeBellhop
+) -> None:
+    seed(("me", "me"), ("other", "enki"))
+    _dm("other")
+    bellhop.respond(
+        "sessions",
+        {
+            "schema_version": 1,
+            "status": "ok",
+            "warnings": [],
+            "sessions": [
+                {
+                    "session_id": "2e2042a9-937c-4e03-ba25-74b5ba14a58f",
+                    "agent": "enki",
+                    "reachable": False,
+                    "reachability_checked": False,
+                    "phase": "idle",
+                    "observed_at": CLOCK,
+                }
+            ],
+        },
+    )
+    bellhop.replay("agents", "agents.json")
+    result = cb("--as", "me", "contacts", "--no-probe", "--json")
+    assert result.code == 0, result.err
+    row = result.json()["contacts"][0]
+    assert (row["presence"], row["ring"], row["route_checked"]) == ("running", "unknown", False)

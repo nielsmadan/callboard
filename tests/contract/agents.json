@@ -12,13 +12,15 @@
         "session_id": "2e2042a9-937c-4e03-ba25-74b5ba14a58f",
         "cause": "bind",
         "detail": null
-      }
+      },
+      "waiting": 0
     },
     {
       "agent": "nanna",
       "harness": "codex",
       "configured": true,
-      "binding": null
+      "binding": null,
+      "waiting": 0
     },
     {
       "agent": "scribe",
@@ -29,7 +31,8 @@
         "session_id": "2e2042a9-937c-4e03-ba25-74b5ba14a58f",
         "cause": "bind",
         "detail": null
-      }
+      },
+      "waiting": 0
     }
   ]
 }

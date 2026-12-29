@@ -11,7 +11,8 @@
       "session_id": "<session-id>",
       "cause": "launch",
       "detail": null
-    }
+    },
+    "waiting": 0
   },
   "message": {
     "id": "bh_000000000001",
