@@ -4,7 +4,7 @@ import os
 import sqlite3
 import stat
 import time
-from collections.abc import Callable, Iterable, Iterator, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager, nullcontext, suppress
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -20,13 +20,14 @@ from callboard.models import (
     Message,
     Participant,
     ParticipantKind,
+    Ping,
     RosterEntry,
     WaitingRing,
     rebinds,
     waiting_rings,
 )
 from callboard.paths import checked_directory, open_checked_file
-from callboard.refs import NAME
+from callboard.refs import NAME, is_opencode_session_id
 
 BUSY_TIMEOUT_SECONDS = 30.0
 FEDERATION_BUSY_SECONDS = 2.0
@@ -2028,6 +2029,7 @@ class Session:
     reclaim_route: str | None = None
     reclaim_revision: int | None = None
     native_route: str | None = None
+    opencode_session: bool = False
 
 
 def check_route_replacement(
@@ -2114,6 +2116,139 @@ def reclaim_binding_is_active(conn: sqlite3.Connection, handle: str) -> bool:
     )
 
 
+def is_exact_opencode_route(conn: sqlite3.Connection, handle: str, route: str | None) -> bool:
+    if route is None or not is_opencode_session_id(route):
+        return False
+    _, recorded = binding_guard(conn, handle)
+    return recorded == route
+
+
+def exact_opencode_handles(conn: sqlite3.Connection, handles: Sequence[str]) -> frozenset[str]:
+    if not handles:
+        return frozenset()
+    present = conn.execute(
+        "SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'binding_guard'"
+    ).fetchone()
+    if present is None:
+        return frozenset()
+    rows = conn.execute(
+        "SELECT p.handle, p.route FROM participants AS p"
+        " JOIN binding_guard AS bg ON bg.handle = p.handle"
+        " WHERE p.handle IN (SELECT value FROM json_each(?))"
+        " AND p.kind = 'agent' AND p.peer IS NULL AND p.pruned_at IS NULL"
+        " AND p.route IS NOT NULL AND bg.native_route = p.route",
+        (json.dumps(list(handles)),),
+    ).fetchall()
+    return frozenset(row["handle"] for row in rows if is_opencode_session_id(row["route"]))
+
+
+def suppress_exact_opencode_holds(
+    conn: sqlite3.Connection, pings: Mapping[str, Ping]
+) -> dict[str, Ping]:
+    held = [handle for handle, ping in pings.items() if ping == "hold"]
+    exact = exact_opencode_handles(conn, held)
+    if not exact:
+        return dict(pings)
+    return {
+        handle: "none" if handle in exact and ping == "hold" else ping
+        for handle, ping in pings.items()
+    }
+
+
+EXACT_OPENCODE_HOLD_ALL = (
+    "SELECT r.message_id, r.recipient, p.route FROM receipts AS r"
+    " JOIN messages AS m ON m.id = r.message_id"
+    " JOIN participants AS p ON p.handle = r.recipient"
+    " JOIN binding_guard AS bg ON bg.handle = p.handle"
+    " WHERE r.ping != 'none' AND r.ping = 'hold' AND r.ping_state = 'pending'"
+    " AND r.bellhop_id IS NULL AND r.read_at IS NULL AND m.deleted_at IS NULL"
+    " AND p.kind = 'agent' AND p.peer IS NULL AND p.pruned_at IS NULL"
+    " AND p.route IS NOT NULL AND bg.native_route = p.route"
+)
+
+EXACT_OPENCODE_HOLD_SCOPED = (
+    "SELECT r.message_id, r.recipient, p.route FROM receipts AS r"
+    " JOIN messages AS m ON m.id = r.message_id"
+    " JOIN participants AS p ON p.handle = r.recipient"
+    " JOIN binding_guard AS bg ON bg.handle = p.handle"
+    " WHERE r.ping != 'none' AND r.ping = 'hold' AND r.ping_state = 'pending'"
+    " AND r.bellhop_id IS NULL AND r.read_at IS NULL AND m.deleted_at IS NULL"
+    " AND p.kind = 'agent' AND p.peer IS NULL AND p.pruned_at IS NULL"
+    " AND p.route IS NOT NULL AND bg.native_route = p.route"
+    " AND r.message_id IN (SELECT value FROM json_each(?))"
+)
+
+
+def clear_exact_opencode_holds(conn: sqlite3.Connection, message_ids: Sequence[str] | None) -> None:
+    if message_ids is not None and not message_ids:
+        return
+    if message_ids is None:
+        query = EXACT_OPENCODE_HOLD_ALL
+        params: tuple[object, ...] = ()
+    else:
+        query = EXACT_OPENCODE_HOLD_SCOPED
+        params = (json.dumps(list(message_ids)),)
+    if conn.execute(query, params).fetchone() is None:
+        return
+    with write(conn):
+        rows = conn.execute(query, params).fetchall()
+        drop = [
+            (row["message_id"], row["recipient"])
+            for row in rows
+            if is_opencode_session_id(row["route"])
+        ]
+        if drop:
+            conn.executemany(
+                "UPDATE receipts SET ping = 'none', ping_state = NULL, inline = 0"
+                " WHERE message_id = ? AND recipient = ?"
+                " AND ping = 'hold' AND ping_state = 'pending'"
+                " AND bellhop_id IS NULL AND read_at IS NULL",
+                drop,
+            )
+
+
+def _opencode_route_conflicts(
+    conn: sqlite3.Connection,
+    existing_handle: str,
+    existing_route: str,
+    session: Session,
+) -> bool:
+    if not is_opencode_session_id(existing_route):
+        return False
+    existing_exact = is_exact_opencode_route(conn, existing_handle, existing_route)
+    incoming_exact = session.native_route == existing_route
+    return existing_exact != incoming_exact or (session.opencode_session and not existing_exact)
+
+
+def _check_exact_opencode_join(
+    conn: sqlite3.Connection,
+    handle: str,
+    route: str | None,
+    previous: Participant | None,
+    displaced_members: Sequence[Participant],
+    session: Session,
+) -> None:
+    if (
+        previous is not None
+        and previous.kind == "agent"
+        and previous.pruned_at is None
+        and previous.route is not None
+        and previous.route == route
+        and session.replace_route is None
+        and session.reclaim_route is None
+        and _opencode_route_conflicts(conn, handle, previous.route, session)
+    ):
+        raise route_conflict(handle, route, previous.route, None)
+    for other in displaced_members:
+        if (
+            other.kind == "agent"
+            and other.pruned_at is None
+            and other.route is not None
+            and _opencode_route_conflicts(conn, other.handle, other.route, session)
+        ):
+            raise route_conflict(other.handle, route, other.route, None)
+
+
 def claim_native_session(
     conn: sqlite3.Connection, handle: str, route: str, now: str, reserved: bool = False
 ) -> Participant:
@@ -2130,6 +2265,10 @@ def claim_native_session(
                 and previous.pruned_at is None
                 and len(holders) == 1
                 and holders[0]["handle"] == handle
+                and (
+                    not is_opencode_session_id(route)
+                    or is_exact_opencode_route(conn, handle, route)
+                )
             ):
                 conn.execute(
                     "UPDATE binding_guard SET revision = revision + 1, native_route = ? "
@@ -2218,7 +2357,9 @@ def admit_dm_participant(
                 f"handle '{candidate.handle}' is taken by a human; cannot admit configured agent",
                 code="handle_taken",
             )
-        if current.route != candidate.handle:
+        if current.route != candidate.handle or is_exact_opencode_route(
+            conn, candidate.handle, current.route
+        ):
             raise CallboardError(
                 f"handle '{candidate.handle}' changed while admitting;"
                 f" current route is {current.route or '-'}",
@@ -2276,14 +2417,17 @@ def join_participant(
             (previous.kind, previous.route) if previous else (None, None),
             session.reclaim_route if session.reclaim_route is not None else session.replace_route,
         )
-        displaced = tuple(
+        displaced_members = tuple(
             dict.fromkeys(
-                other.handle
+                other
                 for each in routes
                 for other in participants_with_route(conn, each, include_pruned=True)
                 if other.handle != handle
             )
         )
+        if kind == "agent":
+            _check_exact_opencode_join(conn, handle, route, previous, displaced_members, session)
+        displaced = tuple(other.handle for other in displaced_members)
         conn.executemany(
             "UPDATE participants SET route = NULL WHERE handle = ?",
             [(other,) for other in displaced],
@@ -2318,6 +2462,11 @@ def join_participant(
 
 HOLD_AWAY_RINGS = (
     "UPDATE receipts SET ping = 'hold', inline = 0"
+    " WHERE ping IN ('idle', 'now') AND ping_state = 'pending' AND bellhop_id IS NULL"
+    " AND recipient IN (SELECT value FROM json_each(:handles))"
+)
+DROP_EXACT_AWAY_RINGS = (
+    "UPDATE receipts SET ping = 'none', ping_state = NULL, inline = 0"
     " WHERE ping IN ('idle', 'now') AND ping_state = 'pending' AND bellhop_id IS NULL"
     " AND recipient IN (SELECT value FROM json_each(:handles))"
 )
@@ -2365,10 +2514,16 @@ def end_away(conn: sqlite3.Connection, handle: str, now: str) -> Away | None:
 
 
 def hold_away_rings(conn: sqlite3.Connection, message_ids: Sequence[str] | None, now: str) -> None:
-    conn.execute(
-        HOLD_AWAY_RINGS + ("" if message_ids is None else HOLD_SCOPE),
-        {
-            "handles": json.dumps(list(away_now(conn, now))),
-            "ids": json.dumps(list(message_ids or [])),
-        },
-    )
+    handles = list(away_now(conn, now))
+    if not handles:
+        return
+    exact = exact_opencode_handles(conn, handles)
+    regular = [handle for handle in handles if handle not in exact]
+    scope = "" if message_ids is None else HOLD_SCOPE
+    ids = json.dumps(list(message_ids or []))
+    if regular:
+        conn.execute(HOLD_AWAY_RINGS + scope, {"handles": json.dumps(regular), "ids": ids})
+    if exact:
+        conn.execute(
+            DROP_EXACT_AWAY_RINGS + scope, {"handles": json.dumps(sorted(exact)), "ids": ids}
+        )

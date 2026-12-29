@@ -81,6 +81,7 @@ For builders:
   end-to-end startup deadline, fail-closed hook advisories on malformed config, and shared guarded
   join semantics.
 - [Live smoke](tests/smoke.md): the end-to-end run against real agents, and its record.
+- [Isolated OpenCode QA](tests/opencode.md): credential-free multi-root OpenCode exact-claim and delivery verification.
 - [Federation renderer tests](tests/federation.md): interpreter isolation and trust checks.
 - [Screening benchmark](tests/admission.md) compares three models on synthetic messages.
 - [bellhop fixtures](../tests/contract/SOURCE.md): bellhop's golden JSON that the tests replay,

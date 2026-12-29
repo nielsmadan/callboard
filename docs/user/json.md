@@ -339,8 +339,11 @@ stored delivery state and the latest saved `recipient` and `read_at`.
 for a new one. `displaced` lists other handles this session held, which lose their route.
 `warnings` repeats what the text mode prints on stderr about them. A route conflict returns
 `handle_taken` with `handle`, `current_route`, `requested_route`, and `expected_route`; the
-last three can be null when no route exists or was expected. For `--native-session`, both creation
-and retry return `previous: null` and an empty `displaced` list. A reservation conflict returns
+last three can be null when no route exists or was expected. For `--native-session`, `<id>` must be
+a canonical lowercase UUID (Claude, Codex, Pi or Antigravity) or an OpenCode root ID matching
+`^ses[A-Za-z0-9_-]+$`; both creation and retry return `previous: null` and an empty `displaced` list.
+For OpenCode, retry requires verified native provenance on the active pair so an existing named
+participant with the same route string is never promoted. A reservation conflict returns
 `handle_taken` with `handle` and `requested_route`.
 
 ## `callboard autojoin --json`

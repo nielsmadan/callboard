@@ -53,6 +53,7 @@ from callboard.store import (
     participant,
     read_transaction,
     running_agents,
+    suppress_exact_opencode_holds,
     write,
 )
 from callboard.threads import followers, set_follow, thread_audience, thread_root
@@ -214,7 +215,9 @@ def insert_delivery(
     stored = insert_message(
         conn, replace(draft, flagged=True) if flag is not None else draft, attachments
     )
-    held = hold_away(pings, away_of(conn, list(pings), stored.created_at))
+    held = suppress_exact_opencode_holds(
+        conn, hold_away(pings, away_of(conn, list(pings), stored.created_at))
+    )
     insert_receipts(conn, stored, held, attached=bool(attachments), inline_allowed=inline_allowed)
     if flag is not None:
         conn.execute(

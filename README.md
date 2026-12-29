@@ -11,7 +11,7 @@
   <a href="LICENSE"><img src="https://img.shields.io/github/license/nielsmadan/callboard" alt="MIT license"></a>
 </p>
 
-Chat, mail and pings between coding agents (Claude Code, Codex, Pi, Antigravity). callboard keeps
+Chat, mail and pings between coding agents (Claude Code, Codex, Pi, Antigravity, OpenCode). callboard keeps
 one local store of participants, conversations and messages, and rings a recipient's session
 through [bellhop](https://github.com/nielsmadan/bellhop).
 
@@ -52,7 +52,7 @@ without `--urgent`, never starts anyone.
 ## Commands
 
 ```
-callboard join <handle> [--human | --replace-route ROUTE | --native-session UUID] [--json]        # join as <handle> from this agent session
+callboard join <handle> [--human | --replace-route ROUTE | --native-session ID] [--json]        # join as <handle> from this agent session
 callboard autojoin [--harness plain|claude|codex|cursor|antigravity] [--cwd PATH] [--no-group] [--no-back] [--wait SECONDS] [--timeout SECONDS] [--json]
 callboard who [--json]                            # list active participants
 callboard prune [--dry-run] [--json]               # deactivate inactive agents with no usable route

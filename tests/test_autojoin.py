@@ -1294,14 +1294,20 @@ def test_autojoin_reclaims_with_unrelated_new_harness_session(
 
 
 @pytest.mark.parametrize(
-    ("claimant_harness", "extra_rows"),
+    ("claimant_harness", "claimant_id", "extra_rows"),
     [
         (
             "codex",
+            UNNAMED_SESSION,
             [{"session_id": OLD_NATIVE, "agent": None, "harness": "opencode", "reachable": False}],
         ),
-        ("codex", [{"session_id": "ses_bad", "agent": None, "harness": "", "reachable": True}]),
-        ("opencode", []),
+        (
+            "codex",
+            UNNAMED_SESSION,
+            [{"session_id": "ses_bad", "agent": None, "harness": "", "reachable": True}],
+        ),
+        ("opencode", "ses_example", []),
+        ("future-harness", UNNAMED_SESSION, []),
     ],
 )
 def test_autojoin_does_not_reclaim_on_new_harness_collision_malformed_or_unsupported_claimant(
@@ -1309,12 +1315,16 @@ def test_autojoin_does_not_reclaim_on_new_harness_collision_malformed_or_unsuppo
     bellhop: FakeBellhop,
     cb: Callboard,
     claimant_harness: str,
+    claimant_id: str,
     extra_rows: list[dict[str, Any]],
 ) -> None:
     sessions = json.loads((Path(__file__).parent / "contract" / "sessions.json").read_text())
-    for row in sessions["sessions"]:
-        if row["session_id"] == UNNAMED_SESSION:
-            row["harness"] = claimant_harness
+    sessions["sessions"] = [
+        row for row in sessions["sessions"] if row["session_id"] != UNNAMED_SESSION
+    ]
+    sessions["sessions"].append(
+        {"session_id": claimant_id, "agent": None, "harness": claimant_harness, "reachable": True}
+    )
     sessions["sessions"].extend(extra_rows)
     bellhop.respond(
         "whoami",
@@ -1322,7 +1332,7 @@ def test_autojoin_does_not_reclaim_on_new_harness_collision_malformed_or_unsuppo
             "schema_version": 1,
             "status": "ok",
             "warnings": [],
-            "session": {"session_id": UNNAMED_SESSION, "agent": None, "harness": claimant_harness},
+            "session": {"session_id": claimant_id, "agent": None, "harness": claimant_harness},
         },
     )
     bellhop.respond("sessions", sessions)
@@ -1335,5 +1345,182 @@ def test_autojoin_does_not_reclaim_on_new_harness_collision_malformed_or_unsuppo
     assert result.code == 0
     assert result.json()["outcome"] == "joined"
     assert result.json()["handle"] == "app-2"
-    assert result.json()["route"] == UNNAMED_SESSION
+    assert result.json()["route"] == claimant_id
     assert rows("SELECT route FROM participants WHERE handle = 'app'") == [(OLD_NATIVE,)]
+
+
+def test_opencode_autojoin_skip_both_orders_and_preserves_existing_binding(
+    tmp_path: Path, cb: Callboard, bellhop: FakeBellhop
+) -> None:
+    opencode_a = "ses_d3f46b477ffeeADQSrdcZDDo7w"
+    opencode_b = "ses_d3f46b46dffe3el0gT0Qja9v6z"
+    cfg = config_path(os.environ)
+    cfg.parent.mkdir(parents=True, exist_ok=True)
+    cfg.write_text(
+        "[autojoin]\n"
+        "[[autojoin.skip]]\n"
+        'cwd_name_regex = "worker-[0-9a-f]{8}"\n'
+        'note = "Dispatcher owns registration."\n',
+        encoding="utf-8",
+    )
+    worker_dir = _init_repo(tmp_path / "worker-deadbeef", "https://example.org/demo.git")
+    normal_dir = _init_repo(tmp_path / "demo", "https://example.org/demo.git")
+
+    before = cb("autojoin", "--cwd", str(worker_dir), "--wait", "0", "--json")
+    assert before.code == 0
+    assert (before.json()["outcome"], before.json()["reason"]) == ("skipped", "skip_rule")
+    assert bellhop.calls() == []
+    assert not store_path(os.environ).exists()
+
+    bellhop.respond(
+        "whoami",
+        {
+            "schema_version": 1,
+            "status": "ok",
+            "warnings": [],
+            "session": {
+                "session_id": opencode_a,
+                "harness": "opencode",
+                "title": None,
+                "agent": None,
+            },
+        },
+    )
+    claimed = cb("join", "assigned-a", "--native-session", opencode_a, "--json")
+    assert claimed.code == 0
+
+    after = cb("autojoin", "--cwd", str(worker_dir), "--wait", "0", "--json")
+    assert after.code == 0
+    assert (after.json()["outcome"], after.json()["reason"]) == ("skipped", "skip_rule")
+    assert rows("SELECT handle, route FROM participants") == [("assigned-a", opencode_a)]
+
+    unskipped_existing = cb("autojoin", "--cwd", str(normal_dir), "--wait", "0", "--json")
+    assert unskipped_existing.code == 0
+    assert unskipped_existing.json()["outcome"] == "already_joined"
+    assert unskipped_existing.json()["handle"] == "assigned-a"
+    assert unskipped_existing.json()["route"] == opencode_a
+    assert unskipped_existing.json()["existing"] is True
+    assert rows("SELECT handle, route FROM participants") == [("assigned-a", opencode_a)]
+
+    bellhop.respond(
+        "whoami",
+        {
+            "schema_version": 1,
+            "status": "ok",
+            "warnings": [],
+            "session": {
+                "session_id": opencode_b,
+                "harness": "opencode",
+                "title": None,
+                "agent": None,
+            },
+        },
+    )
+    unskipped_new = cb("autojoin", "--cwd", str(normal_dir), "--wait", "0", "--json")
+    assert unskipped_new.code == 0
+    assert unskipped_new.json()["outcome"] == "joined"
+    assert unskipped_new.json()["handle"] == "demo"
+    assert unskipped_new.json()["route"] == opencode_b
+    assert rows("SELECT handle, route FROM participants ORDER BY handle") == [
+        ("assigned-a", opencode_a),
+        ("demo", opencode_b),
+    ]
+    assert rows("SELECT native_route FROM binding_guard WHERE handle = 'demo'") == [(opencode_b,)]
+
+
+def test_opencode_autojoin_does_not_resolve_or_displace_existing_named_participant(
+    tmp_path: Path, cb: Callboard, bellhop: FakeBellhop
+) -> None:
+    shared = "sesabc123"
+    named_whoami = {
+        "schema_version": 1,
+        "status": "ok",
+        "warnings": [],
+        "session": {
+            "session_id": UNNAMED_SESSION,
+            "harness": "codex",
+            "title": None,
+            "agent": shared,
+        },
+    }
+    bellhop.respond("whoami", named_whoami)
+    assert cb("join", shared, "--json").code == 0
+
+    repo = _init_repo(tmp_path / "demo", "https://example.org/demo.git")
+    bellhop.respond(
+        "whoami",
+        {
+            "schema_version": 1,
+            "status": "ok",
+            "warnings": [],
+            "session": {
+                "session_id": shared,
+                "harness": "opencode",
+                "title": None,
+                "agent": None,
+            },
+        },
+    )
+    started = time.monotonic()
+    res = cb("autojoin", "--cwd", str(repo), "--wait", "0", "--json")
+    elapsed = time.monotonic() - started
+    assert res.code == 0
+    assert elapsed < 3.0
+    assert res.json()["outcome"] == "conflict"
+    assert res.json()["reason"] == "handle_taken"
+    assert shared in res.json()["note"]
+    assert rows("SELECT handle, route FROM participants") == [(shared, shared)]
+    assert rows("SELECT handle, native_route FROM binding_guard WHERE handle = ?", shared) == [
+        (shared, None)
+    ]
+
+
+def test_opencode_autojoin_fails_closed_on_warning_whoami_and_ends_away_on_existing(
+    tmp_path: Path, cb: Callboard, bellhop: FakeBellhop
+) -> None:
+    opencode_id = "ses_d3f46b477ffeeADQSrdcZDDo7w"
+    repo = _init_repo(tmp_path / "demo", "https://example.org/demo.git")
+    bellhop.respond(
+        "whoami",
+        {
+            "schema_version": 1,
+            "status": "ok",
+            "warnings": ["incomplete discovery"],
+            "session": {
+                "session_id": opencode_id,
+                "harness": "opencode",
+                "title": None,
+                "agent": None,
+            },
+        },
+    )
+    warned = cb("autojoin", "--cwd", str(repo), "--wait", "0", "--json")
+    assert warned.code == 0
+    assert (warned.json()["outcome"], warned.json()["reason"]) == ("failed", "identity_not_found")
+    assert not store_path(os.environ).exists()
+
+    bellhop.respond(
+        "whoami",
+        {
+            "schema_version": 1,
+            "status": "ok",
+            "warnings": [],
+            "session": {
+                "session_id": opencode_id,
+                "harness": "opencode",
+                "title": None,
+                "agent": None,
+            },
+        },
+    )
+    assert cb("join", "worker-a", "--native-session", opencode_id, "--json").code == 0
+    assert cb("away", "restarting", "--json").code == 0
+    returned = cb("autojoin", "--cwd", str(repo), "--wait", "0", "--json")
+    assert returned.code == 0
+    assert (
+        returned.json()["outcome"],
+        returned.json()["handle"],
+        returned.json()["existing"],
+        returned.json()["away_ended"],
+    ) == ("already_joined", "worker-a", True, True)
+    assert rows("SELECT count(*) FROM away") == [(0,)]

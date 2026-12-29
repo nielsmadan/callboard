@@ -1,10 +1,12 @@
 import re
 from dataclasses import dataclass
+from uuid import UUID
 
 from callboard.errors import CallboardError
 
 MESSAGE_ID = re.compile(r"cb_[0-9a-f]{12}")
 INVITATION_ID = re.compile(r"ci_[0-9a-f]{12}")
+OPENCODE_SESSION_ID = re.compile(r"ses[A-Za-z0-9_-]+", re.ASCII)
 NAME_LIMIT = 64
 NAME = re.compile(rf"[a-z0-9][a-z0-9_-]{{0,{NAME_LIMIT - 1}}}")
 TARGET = rf"{NAME.pattern}(?:/{NAME.pattern})?"
@@ -33,6 +35,17 @@ def split_qualified_name(text: str) -> tuple[str, str] | None:
 
 def is_target_name(text: str) -> bool:
     return NAME.fullmatch(text) is not None or split_qualified_name(text) is not None
+
+
+def is_uuid_session_id(value: str) -> bool:
+    try:
+        return str(UUID(value)) == value
+    except ValueError:
+        return False
+
+
+def is_opencode_session_id(value: str) -> bool:
+    return OPENCODE_SESSION_ID.fullmatch(value) is not None
 
 
 def validate_handle(handle: str, source: str = "handle") -> str:

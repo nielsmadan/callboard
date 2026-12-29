@@ -259,6 +259,7 @@ def parse_whoami(payload: Mapping[str, object]) -> BellhopSession:
     return BellhopSession(
         session_id=session["session_id"],
         agent=_text(session.get("agent")),
+        reported_harness=_text(session.get("harness")),
     )
 
 

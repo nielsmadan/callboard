@@ -16,6 +16,7 @@ import pytest
 
 from callboard import bellhop_client
 from callboard.bellhop_client import caller_for
+from callboard.config import Federation, Peer
 from callboard.mail import mail_level
 from callboard.messages import send_direct
 from callboard.models import (
@@ -27,9 +28,17 @@ from callboard.models import (
     PingState,
 )
 from callboard.paths import store_path
-from callboard.ping import Ring, Rung, record, ring_notices, ring_one, send_worst
+from callboard.ping import (
+    Ring,
+    Rung,
+    record,
+    ring_notices,
+    ring_one,
+    ring_remote_messages,
+    send_worst,
+)
 from callboard.receipts import attended, ring_level
-from callboard.store import open_store
+from callboard.store import open_store, pin_machine
 from helpers import FAKES, Callboard, FakeBellhop, rows, seed
 
 SESSION = "sess-nanna"
@@ -1420,3 +1429,350 @@ def test_deletion_notice_key_mismatch_still_records_key_mismatch(
     )
     with closing(open_store(store_path(os.environ))) as conn:
         assert ring_notices(conn, caller, "2026-11-14T09:05:00Z", "cb_000000000001") == (0, [])
+
+
+OPENCODE_ROUTE = "ses_d3f46b477ffeeADQSrdcZDDo7w"
+
+
+def _opencode_claim(cb: Callboard, bellhop: FakeBellhop, handle: str, route: str) -> None:
+    bellhop.respond(
+        "whoami",
+        {
+            "schema_version": 1,
+            "status": "ok",
+            "warnings": [],
+            "session": {"session_id": route, "harness": "opencode", "title": None, "agent": None},
+        },
+    )
+    assert cb("join", handle, "--native-session", route, "--json").code == 0
+
+
+def _opencode_send_reply(
+    route: str,
+    *,
+    state: str = "confirmed",
+    target_kind: str = "session",
+    target_id: str | None = None,
+    target_harness: str = "opencode",
+    target_agent: str | None = None,
+) -> dict[str, object]:
+    return {
+        "schema_version": 1,
+        "status": "ok",
+        "warnings": [],
+        "message": {
+            "id": "bh_000000000001",
+            "key": None,
+            "sender": "enki",
+            "urgency": "idle",
+            "state": state,
+            "degraded_from": None,
+            "route": "opencode-plugin",
+            "detail": None,
+            "created_at": "2026-11-14T09:00:00Z",
+            "sent_at": "2026-11-14T09:00:00Z",
+            "confirmed_at": "2026-11-14T09:00:00Z" if state == "confirmed" else None,
+            "target": {
+                "kind": target_kind,
+                "agent": route if target_kind == "agent" else target_agent,
+                "session_id": target_id if target_id is not None else route,
+                "harness": target_harness,
+                "title": None,
+            },
+        },
+    }
+
+
+def test_verified_opencode_outbound_dm_uses_session_only_without_wake_or_hold(
+    cb: Callboard, bellhop: FakeBellhop
+) -> None:
+    _opencode_claim(cb, bellhop, "oc", OPENCODE_ROUTE)
+    bellhop.respond("send", _opencode_send_reply(OPENCODE_ROUTE))
+    dm_idle = cb("--as", "enki", "dm", "oc", "hello idle", "--json")
+    assert dm_idle.code == 0
+    msg_idle = dm_idle.json()["message"]["id"]
+
+    dm_now = cb("--as", "enki", "dm", "oc", "hello now", "--now", "--json")
+    assert dm_now.code == 0
+    msg_now = dm_now.json()["message"]["id"]
+
+    send_calls = [call for call in bellhop.calls() if call[0] == "send"]
+    assert send_calls == [
+        [
+            "send",
+            "--session-only",
+            "--urgency",
+            "idle",
+            "--from",
+            "enki",
+            "--key",
+            f"{msg_idle}:oc",
+            "--confirm",
+            "5",
+            "--json",
+            "--",
+            OPENCODE_ROUTE,
+        ],
+        [
+            "send",
+            "--session-only",
+            "--urgency",
+            "now",
+            "--from",
+            "enki",
+            "--key",
+            f"{msg_now}:oc",
+            "--confirm",
+            "5",
+            "--json",
+            "--",
+            OPENCODE_ROUTE,
+        ],
+    ]
+    assert _receipt(msg_idle, "oc") == ("bh_000000000001", "confirmed", "2026-11-14T09:00:00Z", 1)
+
+
+def test_unverified_ses_named_agent_keeps_legacy_send_arguments(
+    cb: Callboard, bellhop: FakeBellhop
+) -> None:
+    seed(("sesagent", "sesagent"))
+    bellhop.replay("send", "send-pending.json")
+    res = cb("--as", "enki", "dm", "sesagent", "hello named", "--json")
+    assert res.code == 0
+    msg_id = res.json()["message"]["id"]
+    send_calls = [call for call in bellhop.calls() if call[0] == "send"]
+    assert send_calls == [_send_argv("sesagent", "idle", "enki", f"{msg_id}:sesagent")]
+
+
+def test_opencode_fails_closed_on_old_bellhop_stale_and_mismatched_target(
+    cb: Callboard, bellhop: FakeBellhop
+) -> None:
+    _opencode_claim(cb, bellhop, "oc", OPENCODE_ROUTE)
+
+    bellhop.replay("send", "send-usage.json")
+    old_res = cb("--as", "enki", "dm", "oc", "needs new bellhop", "--json")
+    assert old_res.code == 0
+    msg_old = old_res.json()["message"]["id"]
+    assert len([c for c in bellhop.calls() if c[0] == "send"]) == 1
+    assert _receipt(msg_old, "oc") == (None, "pending", None, 1)
+
+    bellhop.respond("send", _opencode_send_reply(OPENCODE_ROUTE))
+    reping = cb("doctor", "--reping", "--json")
+    assert reping.code == 0 and reping.json()["repinged"] == 1
+    assert _receipt(msg_old, "oc") == ("bh_000000000001", "confirmed", "2026-11-14T09:00:00Z", 1)
+
+    bellhop.replay("send", "send-target-not-found.json")
+    stale_res = cb("--as", "enki", "dm", "oc", "stale root", "--json")
+    assert stale_res.code == 0
+    msg_stale = stale_res.json()["message"]["id"]
+    assert _receipt(msg_stale, "oc") == (None, "failed", None, 1)
+    recovery = cb("admin", "recovery-candidates", "--json")
+    assert recovery.code == 0
+    assert [c["id"] for c in recovery.json()["candidates"]] == [msg_stale]
+
+    for bad_reply in (
+        _opencode_send_reply(OPENCODE_ROUTE, target_kind="agent"),
+        _opencode_send_reply(OPENCODE_ROUTE, target_harness="codex"),
+        _opencode_send_reply(OPENCODE_ROUTE, target_agent="oc"),
+    ):
+        bellhop.respond("send", bad_reply)
+        mismatch_res = cb("--as", "enki", "dm", "oc", "wrong target", "--json")
+        assert mismatch_res.code == 0
+        msg_mismatch = mismatch_res.json()["message"]["id"]
+        assert _receipt(msg_mismatch, "oc") == (None, "failed", None, 1)
+
+
+def test_opencode_hold_retains_unread_in_callboard_with_truthful_no_ring_receipt(
+    cb: Callboard, bellhop: FakeBellhop
+) -> None:
+    _opencode_claim(cb, bellhop, "oc", OPENCODE_ROUTE)
+    calls_before = len(bellhop.calls())
+
+    mail_res = cb(
+        "--as", "enki", "mail", "send", "--to", "oc", "--subject", "FYI", "mail body", "--json"
+    )
+    assert mail_res.code == 0
+    mail_id = mail_res.json()["message"]["id"]
+    assert rows(
+        "SELECT ping, ping_state, bellhop_id, inline, read_at FROM receipts WHERE message_id = ?",
+        mail_id,
+    ) == [("none", None, None, 0, None)]
+
+    assert cb("--as", "oc", "away", "busy", "--json").code == 0
+    dm_res = cb("--as", "enki", "dm", "oc", "while away", "--json")
+    assert dm_res.code == 0
+    dm_id = dm_res.json()["message"]["id"]
+    assert rows(
+        "SELECT ping, ping_state, bellhop_id, inline, read_at FROM receipts WHERE message_id = ?",
+        dm_id,
+    ) == [("none", None, None, 0, None)]
+    assert [c for c in bellhop.calls()[calls_before:] if c[0] == "send"] == []
+
+    assert cb("doctor", "--reping", "--json").json()["repinged"] == 0
+    assert cb("admin", "recovery-candidates", "--json").json()["candidates"] == []
+
+    inbox_res = cb("--as", "oc", "inbox", "--json")
+    assert inbox_res.code == 0
+    assert {entry["unread"] for entry in inbox_res.json()["conversations"]} == {1}
+    assert len(inbox_res.json()["conversations"]) == 2
+    read_dm = cb("--as", "oc", "read", "@enki", "--json")
+    assert [m["body"] for m in read_dm.json()["messages"]] == ["while away"]
+
+    with closing(open_store(store_path(os.environ))) as conn:
+        conn.execute(
+            "INSERT INTO messages (id, conversation_id, sender, body, created_at)"
+            " VALUES ('cb_000000000099', 'dm:enki:oc', 'enki', 'raced', '2026-11-14T09:01:00Z')"
+        )
+        conn.execute(
+            "INSERT INTO receipts (message_id, recipient, ping, ping_state, inline)"
+            " VALUES ('cb_000000000099', 'oc', 'idle', 'pending', 1)"
+        )
+        conn.execute(
+            "INSERT INTO messages (id, conversation_id, sender, body, created_at)"
+            " VALUES ('cb_000000000098', 'dm:enki:oc', 'enki', 'prehold', '2026-11-14T09:01:00Z')"
+        )
+        conn.execute(
+            "INSERT INTO receipts (message_id, recipient, ping, ping_state, inline)"
+            " VALUES ('cb_000000000098', 'oc', 'hold', 'pending', 0)"
+        )
+        conn.commit()
+    assert cb("doctor", "--reping", "--json").json()["repinged"] == 0
+    assert rows(
+        "SELECT message_id, ping, ping_state, inline FROM receipts"
+        " WHERE message_id IN ('cb_000000000098', 'cb_000000000099') ORDER BY message_id"
+    ) == [
+        ("cb_000000000098", "none", None, 0),
+        ("cb_000000000099", "none", None, 0),
+    ]
+
+    caller = caller_for([str(FAKES / "bellhop")], os.environ, budget=5.0)
+    rung = ring_one(
+        Ring("cb_1", "oc", OPENCODE_ROUTE, "hold", "enki", "text", exact_session=True), caller
+    )
+    assert (rung.failed, rung.attempted, rung.bellhop) == (True, False, None)
+
+
+def test_opencode_deletion_notice_uses_exact_session_and_skips_muted_or_away(
+    cb: Callboard, bellhop: FakeBellhop
+) -> None:
+    _opencode_claim(cb, bellhop, "oc", OPENCODE_ROUTE)
+    bellhop.respond("send", _opencode_send_reply(OPENCODE_ROUTE))
+    first = cb("--as", "enki", "dm", "oc", "delete active", "--json")
+    first_id = first.json()["message"]["id"]
+    second = cb("--as", "enki", "dm", "oc", "delete away", "--json")
+    second_id = second.json()["message"]["id"]
+    third = cb("--as", "enki", "dm", "oc", "delete muted", "--json")
+    third_id = third.json()["message"]["id"]
+
+    bellhop.replay("whoami", "whoami.json")
+    bellhop.respond("send", _opencode_send_reply(OPENCODE_ROUTE))
+    calls_before = len(bellhop.calls())
+    assert cb("delete", first_id, "--no-reason", "--json").code == 0
+    notice_calls = [c for c in bellhop.calls()[calls_before:] if c[0] == "send"]
+    assert notice_calls == [
+        [
+            "send",
+            "--session-only",
+            "--urgency",
+            "idle",
+            "--from",
+            "callboard",
+            "--key",
+            f"delete:{first_id}:oc",
+            "--confirm",
+            "5",
+            "--json",
+            "--",
+            OPENCODE_ROUTE,
+        ]
+    ]
+
+    assert cb("--as", "oc", "attention", "@enki", "mute", "--json").code == 0
+    calls_before = len(bellhop.calls())
+    assert cb("delete", third_id, "--no-reason", "--json").code == 0
+    assert [c for c in bellhop.calls()[calls_before:] if c[0] == "send"] == []
+    assert rows(
+        "SELECT notice, notice_detail FROM deletion_recipients"
+        " WHERE message_id = ? AND recipient = 'oc'",
+        third_id,
+    ) == [("skipped", "hold_unsupported")]
+
+    assert cb("--as", "oc", "attention", "@enki", "all", "--json").code == 0
+    assert cb("--as", "oc", "away", "offline", "--json").code == 0
+    calls_before = len(bellhop.calls())
+    assert cb("delete", second_id, "--no-reason", "--json").code == 0
+    assert [c for c in bellhop.calls()[calls_before:] if c[0] == "send"] == []
+    assert rows(
+        "SELECT notice, notice_detail FROM deletion_recipients"
+        " WHERE message_id = ? AND recipient = 'oc'",
+        second_id,
+    ) == [("skipped", "hold_unsupported")]
+
+
+def test_opencode_remote_ring_uses_exact_session_and_clears_hold(
+    cb: Callboard, bellhop: FakeBellhop
+) -> None:
+    _opencode_claim(cb, bellhop, "oc", OPENCODE_ROUTE)
+    peer = Peer("laptop", "u", ("127.0.0.1",), 22, Path("/id"), Path("/kh"), allow_wake=True)
+    federation = Federation("studio", (peer,))
+    with closing(open_store(store_path(os.environ), check_same_thread=False)) as conn:
+        pin_machine(conn, "studio")
+        conn.execute(
+            "INSERT INTO participants (handle, kind, route, created_at, peer)"
+            " VALUES ('laptop/alex', 'agent', NULL, '2026-11-14T09:00:00Z', 'laptop')"
+        )
+        conn.execute(
+            "INSERT INTO conversations (id, kind, created_by, created_at)"
+            " VALUES ('dm:laptop/alex:oc', 'dm', 'laptop/alex', '2026-11-14T09:00:00Z')"
+        )
+        conn.execute(
+            "INSERT INTO messages (id, conversation_id, sender, body, created_at)"
+            " VALUES ('cb_000000000077', 'dm:laptop/alex:oc', 'laptop/alex', 'remote hi', '2026-11-14T09:00:00Z')"
+        )
+        conn.execute(
+            "INSERT INTO message_origins (machine, wire_id, message_id, fingerprint, relay_peer)"
+            " VALUES ('laptop', 'cb_000000000077', 'cb_000000000077', 'fp1', 'laptop')"
+        )
+        conn.execute(
+            "INSERT INTO receipts (message_id, recipient, ping, ping_state, inline)"
+            " VALUES ('cb_000000000077', 'oc', 'idle', 'pending', 0)"
+        )
+        conn.execute(
+            "INSERT INTO messages (id, conversation_id, sender, body, created_at)"
+            " VALUES ('cb_000000000078', 'dm:laptop/alex:oc', 'laptop/alex', 'remote held', '2026-11-14T09:00:01Z')"
+        )
+        conn.execute(
+            "INSERT INTO message_origins (machine, wire_id, message_id, fingerprint, relay_peer)"
+            " VALUES ('laptop', 'cb_000000000078', 'cb_000000000078', 'fp2', 'laptop')"
+        )
+        conn.execute(
+            "INSERT INTO receipts (message_id, recipient, ping, ping_state, inline)"
+            " VALUES ('cb_000000000078', 'oc', 'hold', 'pending', 0)"
+        )
+        conn.commit()
+        bellhop.respond("send", _opencode_send_reply(OPENCODE_ROUTE))
+        calls_before = len(bellhop.calls())
+        caller = caller_for([str(FAKES / "bellhop")], os.environ, budget=10.0)
+        count, warnings = ring_remote_messages(conn, federation, caller, "2026-11-14T09:00:02Z")
+    assert (count, warnings) == (1, [])
+    sent = [c for c in bellhop.calls()[calls_before:] if c[0] == "send"]
+    assert sent == [
+        [
+            "send",
+            "--session-only",
+            "--urgency",
+            "idle",
+            "--from",
+            "callboard-federation",
+            "--key",
+            "cb_000000000077:oc",
+            "--confirm",
+            "0",
+            "--json",
+            "--",
+            OPENCODE_ROUTE,
+        ]
+    ]
+    assert rows(
+        "SELECT ping, ping_state FROM receipts WHERE message_id = 'cb_000000000078' AND recipient = 'oc'"
+    ) == [("none", None)]

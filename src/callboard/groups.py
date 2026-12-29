@@ -126,6 +126,7 @@ from callboard.store import (
     durable_write,
     participant,
     pin_machine,
+    suppress_exact_opencode_holds,
 )
 from callboard.threads import (
     adopt_parent_thread,
@@ -1527,7 +1528,9 @@ def _replica_receipt(
         )
     if recipient not in audience.receivers:
         return
-    held = hold_away({recipient: ping}, away_of(conn, [recipient], stored.created_at))
+    held = suppress_exact_opencode_holds(
+        conn, hold_away({recipient: ping}, away_of(conn, [recipient], stored.created_at))
+    )
     insert_receipts(conn, stored, held, attached=False, inline_allowed=False)
     if stored.flagged:
         conn.execute(

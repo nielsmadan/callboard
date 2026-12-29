@@ -25,6 +25,7 @@ from helpers import CLOCK, Callboard, FakeBellhop, rows, seed
 OLD = "11111111-1111-4111-8111-111111111111"
 NEW = "2e20ffff-0000-4000-8000-000000000002"
 AGY = "ec6cd418-25bd-4bc1-a160-3e884ed7664b"
+OPENCODE = "ses_d3f46b477ffeeADQSrdcZDDo7w"
 
 
 def configure(text: str = 'auto_reclaim_handles = ["desk"]\n') -> None:
@@ -701,11 +702,18 @@ def test_new_harness_collisions_and_malformed_rows_refuse_reclaim(
 
 
 @pytest.mark.parametrize(
-    ("session_id", "harness"),
-    [(NEW, "opencode"), ("ses_example", "opencode"), (NEW, "future-harness")],
+    ("session_id", "harness", "expected_join_error"),
+    [
+        (NEW, "opencode", (3, "identity_not_found")),
+        (NEW, "future-harness", (1, "handle_taken")),
+    ],
 )
 def test_unsupported_claimant_harness_cannot_reclaim_or_claim_native(
-    cb: Callboard, inventory: FakeBellhop, session_id: str, harness: str
+    cb: Callboard,
+    inventory: FakeBellhop,
+    session_id: str,
+    harness: str,
+    expected_join_error: tuple[int, str],
 ) -> None:
     configure()
     enroll("desk", OLD)
@@ -725,7 +733,7 @@ def test_unsupported_claimant_harness_cannot_reclaim_or_claim_native(
     )
     inventory.respond("sessions", sessions)
     result = cb("join", "desk", "--json")
-    assert (result.code, result.json()["error"]["code"]) == (1, "handle_taken")
+    assert (result.code, result.json()["error"]["code"]) == expected_join_error
     assert rows("SELECT route FROM participants WHERE handle = 'desk'") == [(OLD,)]
 
     native = cb("join", "other", "--native-session", session_id, "--json")
@@ -740,4 +748,77 @@ def test_reclaimable_rejects_unsupported_claimant_harness_directly(
     claimant = BellhopSession(NEW, None)
     assert identity.reclaimable(caller, "desk", OLD, claimant, "opencode") is False
     assert identity.reclaimable(caller, "desk", OLD, claimant, "future-harness") is False
+    assert inventory.calls() == []
+
+
+def test_opencode_cannot_reclaim_enrolled_uuid_handle(
+    cb: Callboard, inventory: FakeBellhop
+) -> None:
+    configure()
+    enroll("desk", OLD)
+    inventory.respond(
+        "whoami",
+        {
+            "schema_version": 1,
+            "status": "ok",
+            "warnings": [],
+            "session": {
+                "session_id": OPENCODE,
+                "harness": "opencode",
+                "title": None,
+                "agent": None,
+            },
+        },
+    )
+    result = cb("join", "desk", "--json")
+    assert (result.code, result.json()["error"]["code"]) == (1, "handle_taken")
+    assert rows("SELECT handle, route FROM participants") == [("desk", OLD)]
+    assert inventory.calls() == [["whoami", "--json"]]
+
+
+def test_opencode_ordinary_join_records_provenance_without_reclaim_eligibility(
+    cb: Callboard, inventory: FakeBellhop
+) -> None:
+    configure()
+    inventory.respond(
+        "whoami",
+        {
+            "schema_version": 1,
+            "status": "ok",
+            "warnings": [],
+            "session": {
+                "session_id": OPENCODE,
+                "harness": "opencode",
+                "title": None,
+                "agent": None,
+            },
+        },
+    )
+    result = cb("join", "desk", "--json")
+    assert (result.code, result.json()["participant"]["route"]) == (0, OPENCODE)
+    assert rows("SELECT native_route FROM binding_guard WHERE handle = 'desk'") == [(OPENCODE,)]
+    diagnosis = cb("doctor", "--reclaim-handle", "desk", "--json").json()["reclaim"]
+    assert (diagnosis["designated"], diagnosis["provenance"], diagnosis["eligibility"]) == (
+        True,
+        "unverified",
+        "ineligible",
+    )
+
+    inventory.replay("whoami", "whoami-no-agent.json")
+    calls_before = len(inventory.calls())
+    reclaim_attempt = cb("join", "desk", "--json")
+    assert (reclaim_attempt.code, reclaim_attempt.json()["error"]["code"]) == (1, "handle_taken")
+    assert rows("SELECT route FROM participants WHERE handle = 'desk'") == [(OPENCODE,)]
+    assert inventory.calls()[calls_before:] == [["whoami", "--json"]]
+
+
+def test_reclaimable_rejects_opencode_harness_and_route(inventory: FakeBellhop) -> None:
+    caller = bellhop_client.caller_for(("bellhop",), os.environ, 10.0)
+    assert (
+        identity.reclaimable(caller, "desk", OLD, BellhopSession(OPENCODE, None), "opencode")
+        is False
+    )
+    assert (
+        identity.reclaimable(caller, "desk", OPENCODE, BellhopSession(NEW, None), "codex") is False
+    )
     assert inventory.calls() == []

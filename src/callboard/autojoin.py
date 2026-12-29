@@ -737,6 +737,16 @@ def _join_new_session(
                 return _failure_result(
                     "conflict", "handle_taken", f"{held} Callboard said: {detail}"
                 )
+            conflict_handle = (
+                error.extra.get("handle") if isinstance(error, CallboardError) else None
+            )
+            if conflict_handle not in (None, handle):
+                return _failure_result(
+                    "conflict",
+                    "handle_taken",
+                    f"This session's route conflicts with `{conflict_handle}`, so it did not join"
+                    f" callboard. Callboard said: {detail}",
+                )
             continue
         member = outcome.current
         if target.group_project is not None:

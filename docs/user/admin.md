@@ -129,8 +129,10 @@ the command warns you with the reason. A notice's state is one of:
   does not start the agent.
 - `refused`: Bellhop refused it.
 - `skipped`: nothing was sent. The handle has no local agent (`no_local_agent`), now belongs to
-  another session (`handle_rebound`), has left or been removed from the group (`not_a_member`), or the
-  whole group was deleted (`group_deleted`), so membership can no longer be checked. The session
+  another session (`handle_rebound`), has left or been removed from the group (`not_a_member`), the
+  whole group was deleted (`group_deleted`), so membership can no longer be checked, or the
+  recipient is a muted or away exact OpenCode session whose Bellhop `--session-only` route does not
+  support `hold` (`hold_unsupported`). The session
   that held the text is not known (`holder_unknown`): the receipt or message is from before schema 22,
   or the author sent it with `--as`.
 - `uncertain`: it may have been sent. `callboard doctor --reping` retries it with the same key until

@@ -74,7 +74,9 @@ verifying the intended session and current binding, an operator can transfer it 
 unchanged. A named route can rejoin after restart without replacement. A conflict is not permission
 for an unattended agent to replace a route.
 
-For an unattended startup that must claim an exact handle, `join <handle> --native-session <uuid> --json` matches the UUID to the unnamed session reported by Bellhop. The UUID must be the canonical native session ID of a Claude, Codex, Pi or Antigravity session. Bellhop may identify the session from an environment hint; its response does not prove process attribution. The claim creates a free handle and route pair or succeeds again for the same active pair. Any other reservation, including a pruned handle or route, causes a conflict without changing bindings or invitations. This option cannot be combined with `--human` or `--replace-route`.
+For an unattended startup that must claim an exact handle, `join <handle> --native-session <id> --json` matches `<id>` to the unnamed session reported by Bellhop. Supported native session IDs are a canonical lowercase UUID for Claude, Codex, Pi or Antigravity, or an OpenCode root ID matching `^ses[A-Za-z0-9_-]+$` (reported by Bellhop after the root's first native prompt, with `OPENCODE_SESSION_ID` disambiguating multiple roots that share one server PID). Bellhop may identify the session from an environment hint; its response does not prove process attribution. The claim creates a free handle and route pair or succeeds again for the same active pair (for OpenCode, only when that binding already has verified native provenance, never promoting an existing named participant with the same route string). Any other reservation, including a pruned handle or route, causes a conflict without changing bindings or invitations. This option cannot be combined with `--human` or `--replace-route`.
+
+Verified unnamed OpenCode joins (`--native-session`, ordinary `join`, and `autojoin`) record native provenance so outbound `idle` and `now` pings address that exact session through `bellhop send --session-only` without `--wake` or `--or-hold`. Outbound rings fail closed on an older Bellhop without `--session-only`, a stale root, or a mismatched target, and subsequent joins cannot silently downgrade or hijack the binding via a same-string named agent in either order. Because Bellhop `--session-only` does not combine with `hold`, messages that would be held for an OpenCode session (such as DMs while `away` or non-urgent mail) stay unread in Callboard alone with a no-ring receipt (`ping: "none"`, `ping_state: null`), and muted or away deletion notices are marked `skipped` (`hold_unsupported`). When pairing exact claims with `callboard autojoin`, configure a generic `[[autojoin.skip]]` rule so startup hooks stand down in either order; a non-skipped `autojoin` keeps an existing binding without moving it.
 
 A handle is up to 64 lowercase letters, digits, `_` and `-`, other than `all` and `here`
 (they mention group members), and `join` takes no `--as`.
@@ -325,10 +327,12 @@ auto_reclaim_handles = []         # exact local handles eligible for automatic r
 
 `auto_reclaim_handles` defaults to an empty list. An operator may list exact nonreserved local
 handles for their own sessions. Before automatic reclaim, the current binding must be enrolled
-with verified native-route provenance. An unnamed session with a full native UUID can reclaim an
+with verified canonical-UUID native-route provenance (Claude, Codex, Pi or Antigravity). An unnamed
+session on one of those four harnesses with a full native UUID can reclaim an
 enrolled agent binding to a different full native UUID only if complete read-only
 Bellhop inventories list the claimant, do not list the old ID, and identify no relevant configured
-agent. A listed but unreachable old session still blocks reclaim. Partial, unavailable or unsupported
+agent. OpenCode bindings are not eligible for automatic reclaim (`doctor --reclaim-handle` reports
+them as `unverified` and `ineligible`). A listed but unreachable old session still blocks reclaim. Partial, unavailable or unsupported
 inventories and ambiguous identities refuse the join; any binding change during the check is refused,
 even if the earlier route is restored.
 The absence of a session does not authenticate continuity. Explicit `--replace-route` remains available
