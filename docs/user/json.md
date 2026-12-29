@@ -55,7 +55,9 @@ in this envelope too, whenever `--json` appears on the command line.
   message includes a join hint.
 - `identity_ambiguous`: more than one handle is routed to the caller's session, or bellhop places
   the caller in more than one live session; pass `--as`.
-- `unknown_handle`: `--as`, `$CALLBOARD_AS`, a recipient or a group member names no active participant,
+- `unknown_handle`: `--as`, `$CALLBOARD_AS`, a recipient or a group member names no active participant
+  (for a missing local DM recipient, also when `bellhop agents --json --read-only` does not show an
+  exact unambiguous `configured: true` agent or returns unusable evidence),
   or `federation sync` or `federation authorized-key` names an unconfigured peer.
 - `no_active_recipients`: a mail reply has zero other active thread members.
 - `session_not_found`: a command required one live session and the filters matched none.
@@ -75,7 +77,8 @@ in this envelope too, whenever `--json` appears on the command line.
   retrying the command.
 - `handle_taken`: `join --human` named an agent's handle whose route still resolves in bellhop
   (a live session or a configured agent; also when bellhop cannot say), or an agent join conflicts with an existing route or a stale `--replace-route`, or `join` from an agent
-  session named a human's handle.
+  session named a human's handle, or first-contact DM admission for a configured agent hits a route
+  or concurrent join conflict.
 - `attachment_missing`: an attachment row exists but its file is gone from `attachments/`.
 - `screening_rejected`: the score reached the rejection threshold.
 - `screening_unavailable`: screening could not complete. `screening_failure` identifies the

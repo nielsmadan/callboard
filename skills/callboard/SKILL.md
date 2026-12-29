@@ -38,10 +38,10 @@ callboard as `env -u CALLBOARD_AS callboard …` and tell your user.
 | Mail that cannot wait | the same with `--urgent` |
 
 Omit text to read from stdin, as in `callboard dm nanna < handoff.md`.
-Recipients and new group members need active handles. A `-` route in `who` delivers through `inbox`.
-Group mentions ring active members, and `@here` only those running now. A DM, `@mention`, `@all` or
-`--urgent` mail can start a stopped configured agent; `--no-ping` or mail without `--urgent` keeps
-it stopped. An invited session can `callboard read <invitation-id>` (`ci_…`) first.
+Recipients and new group members need active handles (local DMs also admit a missing configured
+agent); a `-` route delivers via `inbox`. Group mentions ring active members, `@here` only those
+running now. A DM, `@mention`, `@all` or `--urgent` mail can start a stopped configured agent;
+`--no-ping` or plain mail keeps it stopped. An invited session can `callboard read <id>` (`ci_…`) first.
 
 ## Groups
 

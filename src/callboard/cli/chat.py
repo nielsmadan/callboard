@@ -66,14 +66,21 @@ from callboard.groups import (
     start_group,
     start_screening_target,
 )
-from callboard.identity import require_human, running_routes, validate_handle, validate_target
+from callboard.identity import (
+    configured_agent,
+    require_human,
+    running_routes,
+    validate_handle,
+    validate_target,
+)
 from callboard.jsonout import ok_payload
 from callboard.mail import MailEnvelope, addressees, reply_mail, require_mail_thread, send_mail
-from callboard.mentions import Broadcast, broadcast
+from callboard.mentions import BROADCASTS, Broadcast, broadcast
 from callboard.messages import check_parent, send_direct, visible_thread_of
 from callboard.models import (
     SCREENING_WARNING,
     Attachment,
+    ConfiguredAgent,
     Delivered,
     Message,
     NewGroup,
@@ -86,7 +93,13 @@ from callboard.paths import store_path
 from callboard.receipts import receipts as receipts_of
 from callboard.receipts import ring_level
 from callboard.refs import MESSAGE_ID, dm_id, ref_of, split_qualified_name
-from callboard.store import check_machine, open_store, read_transaction
+from callboard.store import (
+    check_dm_admission,
+    check_machine,
+    open_store,
+    participant,
+    read_transaction,
+)
 from callboard.text import one_line
 from callboard.transport import ExchangeError, exchange
 
@@ -219,6 +232,26 @@ def _with_subject(subject: str | None, body: str) -> str:
     return f"{line}\n\n{body}" if body.strip() else line
 
 
+def _dm_recipient(
+    conn: sqlite3.Connection, recipient: str, *, remote: bool, bell: Caller
+) -> ConfiguredAgent | None:
+    if remote:
+        require_participants(conn, [recipient])
+        return None
+    existing = participant(conn, recipient, include_pruned=True)
+    if existing is not None:
+        if existing.pruned_at is not None:
+            raise CallboardError(f"no participant '{recipient}'", code="unknown_handle")
+        return None
+    if recipient in BROADCASTS:
+        raise CallboardError(f"no participant '{recipient}'", code="unknown_handle")
+    candidate = configured_agent(bell, recipient)
+    if candidate is None:
+        raise CallboardError(f"no participant '{recipient}'", code="unknown_handle")
+    check_dm_admission(conn, candidate)
+    return candidate
+
+
 def dm(args: argparse.Namespace, runtime: Runtime) -> int:
     recipient = validate_target(args.to.removeprefix("@"))
     remote = split_qualified_name(recipient)
@@ -233,10 +266,10 @@ def dm(args: argparse.Namespace, runtime: Runtime) -> int:
         raise CallboardError(f"unknown federation peer '{remote[0]}'", code="unknown_handle")
     bell = bellhop(runtime, config)
     with as_caller(args, runtime, bell) as (conn, caller):
-        paused = time.monotonic()
         if recipient == caller.handle:
             raise CallboardError("cannot send a direct message to yourself", code="usage")
-        require_participants(conn, [recipient])
+        admit_recipient = _dm_recipient(conn, recipient, remote=remote is not None, bell=bell)
+        paused = time.monotonic()
         draft = draft_of(
             dm_id(caller.handle, recipient),
             caller.handle,
@@ -263,7 +296,7 @@ def dm(args: argparse.Namespace, runtime: Runtime) -> int:
             delivered = send_direct(
                 conn,
                 draft,
-                recipient,
+                admit_recipient or recipient,
                 admitted.files,
                 ringing=Ringing(now=args.now, silenced=args.no_ping),
                 flag=admitted.flag,

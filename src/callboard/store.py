@@ -14,6 +14,7 @@ from callboard.errors import CallboardError
 from callboard.models import (
     AuditOutcome,
     Away,
+    ConfiguredAgent,
     Invitation,
     JoinOutcome,
     Message,
@@ -2164,6 +2165,71 @@ def claim_native_session(
             (handle, route),
         )
     return Participant(handle, "agent", route, now)
+
+
+def _dm_route_conflict(
+    conn: sqlite3.Connection, candidate: ConfiguredAgent
+) -> CallboardError | None:
+    routes = dict.fromkeys(
+        route
+        for route in (candidate.handle, candidate.session_id, *candidate.aliases)
+        if route is not None
+    )
+    for route in routes:
+        holders = [
+            other.handle
+            for other in participants_with_route(conn, route, include_pruned=True)
+            if other.handle != candidate.handle
+        ]
+        if holders:
+            joined = ", ".join(holders)
+            return CallboardError(
+                f"route '{route}' is already held by {joined}; cannot admit '{candidate.handle}'",
+                code="handle_taken",
+            )
+    return None
+
+
+def check_dm_admission(conn: sqlite3.Connection, candidate: ConfiguredAgent) -> None:
+    conflict = _dm_route_conflict(conn, candidate)
+    if conflict is not None:
+        raise conflict
+
+
+def admit_dm_participant(
+    conn: sqlite3.Connection,
+    candidate: ConfiguredAgent,
+    now: str,
+    *,
+    reserved: bool = False,
+) -> None:
+    if NAME.fullmatch(candidate.handle) is None:
+        raise CallboardError("direct admission requires a local handle", code="usage")
+    if reserved:
+        raise CallboardError(f"no participant '{candidate.handle}'", code="unknown_handle")
+    current = participant(conn, candidate.handle, include_pruned=True)
+    if current is not None:
+        if current.pruned_at is not None:
+            raise CallboardError(f"no participant '{candidate.handle}'", code="unknown_handle")
+        if current.kind != "agent":
+            raise CallboardError(
+                f"handle '{candidate.handle}' is taken by a human; cannot admit configured agent",
+                code="handle_taken",
+            )
+        if current.route != candidate.handle:
+            raise CallboardError(
+                f"handle '{candidate.handle}' changed while admitting;"
+                f" current route is {current.route or '-'}",
+                code="handle_taken",
+            )
+        check_dm_admission(conn, candidate)
+        return
+    check_dm_admission(conn, candidate)
+    conn.execute(
+        "INSERT INTO participants (handle, kind, route, created_at, last_active_at)"
+        " VALUES (?, 'agent', ?, ?, ?)",
+        (candidate.handle, candidate.handle, now, now),
+    )
 
 
 def join_participant(

@@ -100,6 +100,13 @@ class BellhopSession:
 
 
 @dataclass(frozen=True)
+class ConfiguredAgent:
+    handle: str
+    session_id: str | None = None
+    aliases: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
 class LiveSession(BellhopSession):
     harness: str
     title: str | None
