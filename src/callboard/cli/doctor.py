@@ -24,6 +24,7 @@ from callboard.ping import (
     ring_notices,
     ring_remote_messages,
 )
+from callboard.refs import is_uuid_session_id
 from callboard.store import (
     MIGRATIONS,
     binding_guard,
@@ -231,6 +232,7 @@ def reclaim_diagnosis(args: argparse.Namespace, runtime: Runtime) -> int:
                     and binding[1] is not None
                     and revision is not None
                     and recorded == binding[1]
+                    and is_uuid_session_id(recorded)
                     else "unverified"
                 )
                 if not designated:

@@ -1,11 +1,10 @@
 import sqlite3
 from collections import defaultdict
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
 from time import monotonic
-from uuid import UUID
 
 from callboard.bellhop_client import (
     NATIVE_HARNESSES,
@@ -39,12 +38,18 @@ from callboard.models import (
     Participant,
     ParticipantKind,
 )
-from callboard.refs import validate_handle, validate_target
+from callboard.refs import (
+    is_opencode_session_id,
+    is_uuid_session_id,
+    validate_handle,
+    validate_target,
+)
 from callboard.store import (
     BUSY_TIMEOUT_SECONDS,
     Session,
     binding_guard,
     check_route_replacement,
+    is_exact_opencode_route,
     join_participant,
     open_readonly,
     open_store,
@@ -84,6 +89,8 @@ __all__ = [
 ]
 
 JOIN_HINT = "run: callboard join <handle>"
+OPENCODE_HARNESS = "opencode"
+NATIVE_CLAIM_HARNESSES = NATIVE_HARNESSES | frozenset({OPENCODE_HARNESS})
 
 
 def _bellhop(name: str, caller: Caller) -> dict[str, object]:
@@ -115,7 +122,7 @@ def join_whoami(
         and "agent" in row
         and row["agent"] is None
         and isinstance(harness, str)
-        and harness in NATIVE_HARNESSES
+        and harness in NATIVE_CLAIM_HARNESSES
     )
     return session, harness if verified and isinstance(harness, str) else None
 
@@ -169,6 +176,15 @@ def _refresh_route(path: Path, handle: str, *, busy_timeout: float) -> str | Non
 
 
 def join_agent(path: Path, handle: str, request: AgentJoin) -> JoinOutcome:
+    opencode_session = (
+        request.session.agent is None and _session_harness(request.session) == OPENCODE_HARNESS
+    )
+    verified_native = native_route(request.session, request.claimant_harness)
+    if opencode_session and verified_native is None:
+        raise CallboardError(
+            "bellhop did not return a usable report for this unnamed opencode session",
+            code="identity_not_found",
+        )
     route = route_of(request.session)
     in_reclaim = handle in request.config.auto_reclaim_handles
     binding, active, revision, provenance = _read_join_binding(
@@ -194,7 +210,8 @@ def join_agent(path: Path, handle: str, request: AgentJoin) -> JoinOutcome:
         and binding[1] != route
         and revision is not None
         and provenance == binding[1]
-        and request.claimant_harness is not None
+        and is_uuid_session_id(provenance)
+        and request.claimant_harness in NATIVE_HARNESSES
     )
     if eligible and binding[1] is not None and request.claimant_harness is not None:
         check = request.check_reclaim or reclaimable
@@ -219,7 +236,8 @@ def join_agent(path: Path, handle: str, request: AgentJoin) -> JoinOutcome:
             replace_route=request.replace_route,
             reclaim_route=reclaim_route,
             reclaim_revision=reclaim_revision,
-            native_route=native_route(request.session, request.claimant_harness),
+            native_route=verified_native,
+            opencode_session=opencode_session,
         )
         return join_participant(conn, handle, "agent", route, request.now, checked)
 
@@ -335,27 +353,24 @@ def contact_inventory(
         return [], False, [f"bellhop {name} inventory unavailable"]
 
 
-def _native_id(value: str) -> bool:
-    try:
-        return str(UUID(value)) == value
-    except ValueError:
-        return False
-
-
 def native_route(session: BellhopSession | None, harness: str | None) -> str | None:
     if session is None or harness is None or session.agent is not None:
         return None
-    return session.session_id if _native_id(session.session_id) else None
+    if harness in NATIVE_HARNESSES:
+        return session.session_id if is_uuid_session_id(session.session_id) else None
+    if harness == OPENCODE_HARNESS:
+        return session.session_id if is_opencode_session_id(session.session_id) else None
+    return None
 
 
 def reclaimable(
     caller: Caller, handle: str, old_route: str, claimant: BellhopSession, harness: str
 ) -> bool | None:
     if (
-        claimant.agent is not None
-        or harness not in NATIVE_HARNESSES
-        or not _native_id(old_route)
-        or not _native_id(claimant.session_id)
+        harness not in NATIVE_HARNESSES
+        or claimant.agent is not None
+        or not is_uuid_session_id(old_route)
+        or not is_uuid_session_id(claimant.session_id)
     ):
         return False
     try:
@@ -494,14 +509,46 @@ def _participant_for(
     return None
 
 
+def _session_harness(session: BellhopSession) -> str | None:
+    if isinstance(session, LiveSession):
+        return session.harness
+    return session.reported_harness
+
+
+def _route_matches_session(
+    session: BellhopSession,
+    route: str,
+    member: Participant,
+    exact_opencode: Collection[str],
+) -> bool:
+    is_exact = member.handle in exact_opencode
+    if session.agent is not None and route == session.agent:
+        return not is_exact
+    if _session_harness(session) == OPENCODE_HARNESS:
+        return is_exact if session.agent is None else False
+    return not is_exact
+
+
 def participant_for_session(
     conn: sqlite3.Connection, session: BellhopSession
 ) -> Participant | None:
-    return _participant_for(session, lambda route: participants_with_route(conn, route))
+    def lookup(route: str) -> Sequence[Participant]:
+        matches = participants_with_route(conn, route)
+        if not matches or not is_opencode_session_id(route):
+            return matches
+        exact = {
+            match.handle for match in matches if is_exact_opencode_route(conn, match.handle, route)
+        }
+        return [match for match in matches if _route_matches_session(session, route, match, exact)]
+
+    return _participant_for(session, lookup)
 
 
 def session_handles(
-    sessions: Sequence[LiveSession], members: Sequence[Participant]
+    sessions: Sequence[LiveSession],
+    members: Sequence[Participant],
+    *,
+    exact_opencode: Collection[str] = frozenset(),
 ) -> tuple[dict[str, str], list[str]]:
     by_route: dict[str, list[Participant]] = defaultdict(list)
     for participant_row in members:
@@ -510,8 +557,17 @@ def session_handles(
     handles: dict[str, str] = {}
     warnings: list[str] = []
     for session in sessions:
+
+        def lookup(route: str, current: LiveSession = session) -> Sequence[Participant]:
+            return [
+                match
+                for match in by_route.get(route, ())
+                if not is_opencode_session_id(route)
+                or _route_matches_session(current, route, match, exact_opencode)
+            ]
+
         try:
-            member = _participant_for(session, lambda route: by_route.get(route, ()))
+            member = _participant_for(session, lookup)
         except CallboardError as error:
             warnings.append(f"{session.session_id}: {error}")
         else:

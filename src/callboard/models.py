@@ -97,6 +97,7 @@ class Away:
 class BellhopSession:
     session_id: str
     agent: str | None
+    reported_harness: str | None = field(default=None, kw_only=True, compare=False)
 
 
 @dataclass(frozen=True)

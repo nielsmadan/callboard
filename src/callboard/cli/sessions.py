@@ -11,7 +11,12 @@ from callboard.identity import live_sessions, session_handles
 from callboard.jsonout import ok_payload
 from callboard.models import LiveSession, Runtime
 from callboard.paths import store_path
-from callboard.store import open_readonly, participants
+from callboard.store import (
+    exact_opencode_handles,
+    open_readonly,
+    participants,
+    read_transaction,
+)
 from callboard.text import one_line
 
 
@@ -116,10 +121,12 @@ def sessions(args: argparse.Namespace, runtime: Runtime) -> int:
     conn = open_readonly(store_path(runtime.env))
     if conn is None:
         members = []
+        exact_opencode: frozenset[str] = frozenset()
     else:
-        with closing(conn):
+        with closing(conn), read_transaction(conn):
             members = participants(conn)
-    handles, ambiguous = session_handles(matches, members)
+            exact_opencode = exact_opencode_handles(conn, [member.handle for member in members])
+    handles, ambiguous = session_handles(matches, members, exact_opencode=exact_opencode)
     warnings.extend(one_line(warning) for warning in ambiguous)
     if args.field == "handle":
         return _print_field(args.field, handles.get(matches[0].session_id), warnings)

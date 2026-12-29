@@ -41,10 +41,11 @@ from callboard.models import (
     WaitingRing,
     quiet,
 )
-from callboard.refs import INVITATION_ID
+from callboard.refs import INVITATION_ID, is_opencode_session_id
 from callboard.store import (
     away_now,
     busy_at_most,
+    clear_exact_opencode_holds,
     hold_away_rings,
     invitation_with_current_receipt,
     pinned_machine,
@@ -103,12 +104,14 @@ RING_THREAD = f"""m.thread_id,
 LOCAL_ROOT_BODY = """CASE WHEN t.flagged = 0 AND NOT EXISTS (
     SELECT 1 FROM message_origins AS ro WHERE ro.message_id = t.id AND ro.relay_peer IS NOT NULL
   ) THEN t.body END AS root_body"""
-REMOTE_PENDING = f"""SELECT r.message_id, r.recipient, r.ping, p.route, m.sender,
+REMOTE_PENDING = f"""SELECT r.message_id, r.recipient, r.ping, p.route,
+  bg.native_route AS guard_native_route, m.sender,
   m.flagged, c.kind, c.name, CASE WHEN c.subject_flagged = 0 THEN c.subject END AS subject,
   o.relay_peer, o.machine AS author_machine, {RING_THREAD}, NULL AS root_body
 FROM receipts AS r
 CROSS JOIN message_origins AS o ON o.message_id = r.message_id
 CROSS JOIN participants AS p ON p.handle = r.recipient
+LEFT JOIN binding_guard AS bg ON bg.handle = p.handle
 CROSS JOIN messages AS m ON m.id = r.message_id
 CROSS JOIN conversations AS c ON c.id = m.conversation_id
 WHERE {PENDING_RING}
@@ -126,6 +129,7 @@ class Ring:
     sender: str
     text: str
     session_only: bool = False
+    exact_session: bool = False
     allow_wake: bool = True
     remote: bool = False
 
@@ -195,7 +199,12 @@ def _warning_ping(message_id: str) -> str:
 
 
 def wakes(ring: Ring) -> bool:
-    return not ring.session_only and ring.allow_wake and ring.level in {"idle", "now"}
+    return (
+        not ring.session_only
+        and not ring.exact_session
+        and ring.allow_wake
+        and ring.level in {"idle", "now"}
+    )
 
 
 def confirm_seconds(remaining: float) -> float:
@@ -207,6 +216,22 @@ def send_worst(ring: Ring, confirm: float) -> float:
 
 
 def send_arguments(ring: Ring, confirm: float = CONFIRM_SECONDS) -> list[str]:
+    if ring.exact_session:
+        return [
+            "send",
+            "--session-only",
+            "--urgency",
+            ring.level,
+            "--from",
+            "callboard-federation" if ring.remote else ring.sender,
+            "--key",
+            f"{ring.message_id}:{ring.recipient}",
+            "--confirm",
+            f"{confirm:g}",
+            "--json",
+            "--",
+            ring.route,
+        ]
     wake = ["--wake"] if wakes(ring) else []
     return [
         "send",
@@ -226,9 +251,19 @@ def send_arguments(ring: Ring, confirm: float = CONFIRM_SECONDS) -> list[str]:
     ]
 
 
+def _is_exact_opencode(row: sqlite3.Row) -> bool:
+    route = row["route"]
+    return (
+        isinstance(route, str)
+        and row["guard_native_route"] == route
+        and is_opencode_session_id(route)
+    )
+
+
 def _pending_rows(conn: sqlite3.Connection, message_ids: Sequence[str] | None) -> sqlite3.Cursor:
     return conn.execute(
-        f"""SELECT r.message_id, r.recipient, r.ping, r.inline, p.route, m.sender, m.body,
+        f"""SELECT r.message_id, r.recipient, r.ping, r.inline, p.route,
+  bg.native_route AS guard_native_route, m.sender, m.body,
   m.flagged, c.kind, c.name, CASE WHEN c.subject_flagged = 0 THEN c.subject END AS subject,
   {RING_THREAD}, {LOCAL_ROOT_BODY},
   (SELECT count(*) FROM attachments a WHERE a.message_id = m.id) AS attachments
@@ -237,6 +272,7 @@ JOIN messages m ON m.id = r.message_id
 JOIN conversations c ON c.id = m.conversation_id
 LEFT JOIN messages AS t ON t.id = m.thread_id
 JOIN participants p ON p.handle = r.recipient
+LEFT JOIN binding_guard AS bg ON bg.handle = p.handle
 LEFT JOIN message_origins o ON o.message_id = m.id
 WHERE {PENDING_RING} AND o.relay_peer IS NULL
   AND p.route IS NOT NULL AND p.peer IS NULL AND p.pruned_at IS NULL
@@ -265,6 +301,7 @@ def _pending_messages(conn: sqlite3.Connection, message_ids: Sequence[str] | Non
                 row["attachments"],
                 inline=bool(row["inline"]),
             ),
+            exact_session=_is_exact_opencode(row),
         )
         for row in _pending_rows(conn, message_ids)
     ]
@@ -337,6 +374,7 @@ def _remote_ring(row: sqlite3.Row, peer: Peer) -> Ring:
             f"callboard {message_id} remote {place.label} from {sender}{warning};"
             f" read: {place.read_command}"
         ),
+        exact_session=_is_exact_opencode(row),
         allow_wake=peer.allow_wake,
         remote=True,
     )
@@ -352,6 +390,16 @@ def _same_session(message: object, identifier: str) -> bool:
         isinstance(target, dict)
         and target.get("kind") == "session"
         and target.get("session_id") == identifier
+    )
+
+
+def _same_opencode_session(message: object, identifier: str) -> bool:
+    target = message.get("target") if isinstance(message, dict) else None
+    return (
+        _same_session(message, identifier)
+        and isinstance(target, dict)
+        and target.get("harness") == "opencode"
+        and target.get("agent") is None
     )
 
 
@@ -445,7 +493,10 @@ def _from_reply(ring: Ring, reply: Reply) -> Rung:
     raw_warnings = tuple(
         item for item in warnings_of(reply.payload) if not item.startswith(ROUTINE_WARNINGS)
     )
-    if ring.session_only and stored is not None and not _same_session(message, ring.route):
+    if stored is not None and (
+        (ring.session_only and not _same_session(message, ring.route))
+        or (ring.exact_session and not _same_opencode_session(message, ring.route))
+    ):
         return Rung(
             ring,
             None,
@@ -500,6 +551,21 @@ def ring_one(
     cancel: threading.Event | None = None,
     now: Callable[[], float] = time.monotonic,
 ) -> Rung:
+    if ring.exact_session and ring.level == "hold":
+        return Rung(
+            ring,
+            None,
+            True,
+            (
+                _ring_line(
+                    "ring failed",
+                    ring,
+                    "exact session routes do not support hold",
+                    note_stored=True,
+                ),
+            ),
+            attempted=False,
+        )
     confirm = confirm_seconds(caller.deadline - now())
     try:
         reply = call(
@@ -633,6 +699,7 @@ def _hold_away(conn: sqlite3.Connection, message_ids: Sequence[str] | None, now:
 
 def _due_rings(conn: sqlite3.Connection, message_ids: Sequence[str] | None, now: str) -> list[Ring]:
     _hold_away(conn, message_ids, now)
+    clear_exact_opencode_holds(conn, message_ids)
     return pending_rings(conn, message_ids)
 
 
@@ -778,6 +845,7 @@ def ring_remote_messages(
     if not policies or pinned_machine(conn) != federation.machine:
         return 0, []
     _hold_away(conn, None, now)
+    clear_exact_opencode_holds(conn, None)
     rows = conn.execute(
         REMOTE_PENDING + " AND o.relay_peer IN (SELECT value FROM json_each(?))"
         " ORDER BY r.remote_ring_deferrals, r.rowid LIMIT ?",
@@ -838,12 +906,14 @@ NOTICE_SENDER = "callboard"
 KEY_MISMATCH = "is already stored for"
 NOTICE_ROWS = """SELECT d.message_id, d.recipient, d.holder_route, d.notice, d.notice_detail,
   m.deleted_at,
-  p.route, p.kind = 'agent' AND p.peer IS NULL AND p.pruned_at IS NULL AS reachable,
+  p.route, bg.native_route AS guard_native_route,
+  p.kind = 'agent' AND p.peer IS NULL AND p.pruned_at IS NULL AS reachable,
   a.attention = 'mute' AS muted, live.id IS NULL AS gone,
   c.kind = 'group' AND a.handle IS NULL AS left_group
 FROM deletion_recipients AS d
 JOIN message_deletions AS m ON m.message_id = d.message_id
 LEFT JOIN participants AS p ON p.handle = d.recipient
+LEFT JOIN binding_guard AS bg ON bg.handle = p.handle
 LEFT JOIN messages AS live ON live.id = d.message_id
 LEFT JOIN conversations AS c ON c.id = live.conversation_id
 LEFT JOIN members AS a ON a.conversation_id = c.id AND a.handle = d.recipient
@@ -857,7 +927,7 @@ def notice_text(message_id: str) -> str:
     return f"Callboard message {message_id} was deleted. Please check your local copies."
 
 
-def _notice_obstacle(row: sqlite3.Row, oldest: str) -> str | None:
+def _notice_obstacle(row: sqlite3.Row, oldest: str, away: Mapping[str, object]) -> str | None:
     if not row["reachable"] or row["route"] is None:
         return "no_local_agent"
     if row["holder_route"] is None:
@@ -868,7 +938,11 @@ def _notice_obstacle(row: sqlite3.Row, oldest: str) -> str | None:
         return "group_deleted"
     if row["left_group"]:
         return "not_a_member"
-    return "expired" if row["notice"] == "uncertain" and row["deleted_at"] < oldest else None
+    if row["notice"] == "uncertain" and row["deleted_at"] < oldest:
+        return "expired"
+    if _is_exact_opencode(row) and (row["muted"] or row["recipient"] in away):
+        return "hold_unsupported"
+    return None
 
 
 def _due_notices(
@@ -880,7 +954,8 @@ def _due_notices(
     oldest = (datetime.fromisoformat(now) - NOTICE_WINDOW).strftime(STAMP)
     with write(conn):
         rows = conn.execute(NOTICE_ROWS, scope).fetchall()
-        judged = [(row, _notice_obstacle(row, oldest)) for row in rows]
+        away = away_now(conn, now)
+        judged = [(row, _notice_obstacle(row, oldest, away)) for row in rows]
         conn.executemany(
             "UPDATE deletion_recipients SET notice_detail = ?,"
             " notice = CASE notice WHEN 'pending' THEN 'skipped' ELSE notice END"
@@ -896,7 +971,6 @@ def _due_notices(
             " WHERE message_id = ? AND recipient = ?",
             [(row["message_id"], row["recipient"]) for row, obstacle in judged if obstacle is None],
         )
-        away = away_now(conn, now)
     return [
         (
             row,
@@ -907,6 +981,7 @@ def _due_notices(
                 "hold" if row["muted"] or row["recipient"] in away else "idle",
                 NOTICE_SENDER,
                 notice_text(row["message_id"]),
+                exact_session=_is_exact_opencode(row),
                 allow_wake=False,
             ),
         )
