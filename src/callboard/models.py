@@ -198,6 +198,7 @@ class ThreadRef:
     root: str
     subject: str | None
     subject_flagged: bool = False
+    root_deleted: bool = False
 
 
 @dataclass(frozen=True)

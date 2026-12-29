@@ -49,6 +49,7 @@ from callboard.store import (
     admit_dm_participant,
     away_of,
     durable_write,
+    has_deletions,
     insert_audit,
     participant,
     read_transaction,
@@ -502,14 +503,26 @@ def follow_thread(conn: sqlite3.Connection, message_id: str, caller: str, *, fol
 
 
 def read_thread(
-    conn: sqlite3.Connection, message_id: str, caller: str, now: str, *, peek: bool
+    conn: sqlite3.Connection,
+    message_id: str,
+    caller: str,
+    now: str,
+    *,
+    peek: bool,
+    holder_route: str | None = None,
 ) -> ThreadView:
     with read_transaction(conn) if peek else durable_write(conn):
         where, found = require_message(conn, message_id, caller)
         root = _shown_root(conn, found, caller)
         params = {"root": root, "conversation_id": where.id, "caller": caller}
         items = [message_of(row) for row in conn.execute(_THREAD, params)]
-        waiting_rings = [] if peek else mark_read(conn, [item.id for item in items], caller, now)
+        waiting_rings = (
+            []
+            if peek
+            else mark_read(
+                conn, [item.id for item in items], caller, now, holder_route=holder_route
+            )
+        )
         following = (
             caller in followers(conn, root, [caller], follow_by_default=where.kind == "dm")
             if where.kind in _THREADED_KINDS and _sees_root(conn, found, root)
@@ -531,7 +544,13 @@ def thread_summaries(
 
 
 def read_conversation(
-    conn: sqlite3.Connection, conversation_id: str, caller: str, now: str, *, peek: bool
+    conn: sqlite3.Connection,
+    conversation_id: str,
+    caller: str,
+    now: str,
+    *,
+    peek: bool,
+    holder_route: str | None = None,
 ) -> tuple[Conversation, list[Message], list[WaitingRing]]:
     with read_transaction(conn) if peek else durable_write(conn):
         current = canonical_id(conn, conversation_id)
@@ -548,22 +567,36 @@ def read_conversation(
             {"conversation": current, "caller": caller},
         )
         unread = [message_of(row) for row in reversed(rows.fetchall())]
-        waiting_rings = [] if peek else mark_read(conn, [item.id for item in unread], caller, now)
+        waiting_rings = (
+            []
+            if peek
+            else mark_read(
+                conn, [item.id for item in unread], caller, now, holder_route=holder_route
+            )
+        )
     return found, unread, waiting_rings
 
 
 def read_message(
-    conn: sqlite3.Connection, message_id: str, caller: str, now: str, *, peek: bool
+    conn: sqlite3.Connection,
+    message_id: str,
+    caller: str,
+    now: str,
+    *,
+    peek: bool,
+    holder_route: str | None = None,
 ) -> tuple[Conversation, Message, list[WaitingRing]]:
     with read_transaction(conn) if peek else durable_write(conn):
         where, found = require_message(conn, message_id, caller)
-        waiting_rings = [] if peek else mark_read(conn, [found.id], caller, now)
+        waiting_rings = (
+            [] if peek else mark_read(conn, [found.id], caller, now, holder_route=holder_route)
+        )
     return where, found, waiting_rings
 
 
 _SEARCH = (
     """SELECT c.*, m.seq AS message_seq, m.id AS message_id, m.sender AS message_sender,
-  m.body AS message_body, m.created_at AS message_created_at,
+  m.body AS message_body, m.created_at AS message_created_at, {deleted} AS message_deleted_at,
   CASE WHEN i.shared IS NOT 1 OR EXISTS (
     SELECT 1 FROM group_post_audience WHERE message_id = m.parent_id AND handle = :caller
   ) THEN m.parent_id END AS message_parent_id
@@ -582,8 +615,12 @@ _MINE = """
   AND (+m.conversation_id IN (SELECT conversation_id FROM members WHERE handle = :caller)
     OR i.shared = 1)
   AND (:include_archived OR c.archived = 0)"""
-_SEARCH_ALL = _ordered(_SEARCH + _MINE)
-_SEARCH_IN = _ordered(_SEARCH + "\n  AND m.conversation_id = :conversation_id")
+
+
+def _search_sql(conn: sqlite3.Connection, *, scoped: bool) -> Mapping[bool, str]:
+    deleted = "m.deleted_at" if has_deletions(conn) else "NULL"
+    tail = "\n  AND m.conversation_id = :conversation_id" if scoped else _MINE
+    return _ordered(_SEARCH.format(deleted=deleted) + tail)
 
 
 def _hit(row: sqlite3.Row) -> SearchHit:
@@ -594,6 +631,7 @@ def _hit(row: sqlite3.Row) -> SearchHit:
         row["message_body"],
         row["message_parent_id"],
         row["message_created_at"],
+        deleted=row["message_deleted_at"] is not None,
     )
     return SearchHit(Sequenced(row["message_seq"], found), conversation_of(row))
 
@@ -603,7 +641,7 @@ def search_messages(
 ) -> tuple[list[SearchHit], bool]:
     rows, more = _fetch(
         conn,
-        _SEARCH_ALL if query.conversation_id is None else _SEARCH_IN,
+        _search_sql(conn, scoped=query.conversation_id is not None),
         {
             "caller": caller,
             "text": None if query.text is None else query.text.casefold(),

@@ -1,7 +1,9 @@
 import json
 import sqlite3
+import unicodedata
 from collections.abc import Sequence
 from contextlib import suppress
+from typing import Literal
 
 from callboard.errors import CallboardError
 from callboard.federation_store import CanceledPayloads, cancel_message_work
@@ -35,15 +37,36 @@ def _folded(text: str) -> str:
     return " ".join(text.split()).casefold()
 
 
-def _shares_run(reason: str, body: str) -> bool:
+def _needs_boundary(char: str) -> bool:
+    return char.isalnum() and unicodedata.east_asian_width(char) not in ("W", "F")
+
+
+def _bounded_match(reason: str, body: str) -> bool:
+    if not body:
+        return False
+    check_left = _needs_boundary(body[0])
+    check_right = _needs_boundary(body[-1])
+    start = 0
+    while (at := reason.find(body, start)) != -1:
+        end = at + len(body)
+        left_ok = not check_left or at == 0 or not _needs_boundary(reason[at - 1])
+        right_ok = not check_right or end == len(reason) or not _needs_boundary(reason[end])
+        if left_ok and right_ok:
+            return True
+        start = at + 1
+    return False
+
+
+def _shares_run(reason: str, body: str) -> Literal["full", "part"] | None:
     if len(body) < QUOTED_RUN:
-        return bool(body) and body in reason
-    return any(
+        return "full" if _bounded_match(reason, body) else None
+    matched = any(
         reason[start : start + QUOTED_RUN] in body for start in range(len(reason) - QUOTED_RUN + 1)
     )
+    return "part" if matched else None
 
 
-def quotes_original(reason: str, body: str) -> bool:
+def quote_match(reason: str, body: str) -> Literal["full", "part"] | None:
     return _shares_run(reason, body.strip()) or _shares_run(_folded(reason), _folded(body))
 
 
@@ -235,8 +258,8 @@ def delete_message(
             if existing is not None:
                 return existing, False
             conversation_id, original_sender, body = original_body(conn, message_id, sender=sender)
-            if reason is not None and quotes_original(reason, body):
-                raise reason_quotes_message()
+            if reason is not None and (matched := quote_match(reason, body)) is not None:
+                raise reason_quotes_message(matched)
             canceled = cancel_message_work(conn, message_id)
             peers, complete = _peers(conn, message_id, canceled, body)
             deletion = Deletion(
@@ -298,10 +321,15 @@ def clean_store(conn: sqlite3.Connection) -> bool:
     return vacuumed and checkpointed
 
 
-def reason_quotes_message() -> CallboardError:
+def reason_quotes_message(match: Literal["full", "part"] = "part") -> CallboardError:
+    if match == "full":
+        return CallboardError(
+            "the reason repeats the message; describe why without quoting it, or pass --no-reason",
+            code="usage",
+        )
     return CallboardError(
         "the reason repeats part of the message; describe why without quoting it"
-        " (one long word in both is enough)",
+        " (12 shared characters, such as one long word, is enough)",
         code="usage",
     )
 

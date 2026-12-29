@@ -11,7 +11,7 @@ from typing import Literal, NamedTuple
 from callboard.attachments import attachment as attachment_of
 from callboard.attachments import attachments_of
 from callboard.bellhop_client import Caller
-from callboard.cli.context import as_caller, bellhop, settings, settle_read
+from callboard.cli.context import as_caller, bellhop, session_route, settings, settle_read
 from callboard.cli.invitations import invitation_receipts, read_invitation
 from callboard.cli.presentation import diagnostic, emit
 from callboard.cli.rendering import (
@@ -304,13 +304,24 @@ def read(args: argparse.Namespace, runtime: Runtime) -> int:
         ref = parse_ref(args.ref, caller.handle)
         now = runtime.clock()
         whole = isinstance(ref, ConversationRef)
+        holder = session_route(args, runtime, caller)
         if isinstance(ref, ConversationRef):
             conversation, items, waiting_rings = read_conversation(
-                conn, ref.conversation_id, caller.handle, now, peek=args.peek
+                conn,
+                ref.conversation_id,
+                caller.handle,
+                now,
+                peek=args.peek,
+                holder_route=holder,
             )
         else:
             conversation, found, waiting_rings = read_message(
-                conn, ref.message_id, caller.handle, now, peek=args.peek
+                conn,
+                ref.message_id,
+                caller.handle,
+                now,
+                peek=args.peek,
+                holder_route=holder,
             )
             items = [found]
         with read_transaction(conn):
@@ -334,7 +345,7 @@ def read(args: argparse.Namespace, runtime: Runtime) -> int:
         listing = Listing(items, files, fields, footer, threads)
         directory = attachments_dir(runtime.env)
         code = _show_messages(args, conversation, caller.handle, listing, directory)
-        settle_read(conn, waiting_rings, bell, runtime)
+        settle_read(conn, waiting_rings, bell, runtime, clear_holder=holder is None)
     return code
 
 
@@ -364,7 +375,15 @@ def thread(args: argparse.Namespace, runtime: Runtime) -> int:
     with as_caller(args, runtime, bell) as (conn, caller):
         if args.follow or args.unfollow:
             follow_thread(conn, args.message_id, caller.handle, follows=args.follow)
-        view = read_thread(conn, args.message_id, caller.handle, runtime.clock(), peek=args.peek)
+        holder = session_route(args, runtime, caller)
+        view = read_thread(
+            conn,
+            args.message_id,
+            caller.handle,
+            runtime.clock(),
+            peek=args.peek,
+            holder_route=holder,
+        )
         with read_transaction(conn):
             files = attachments_of(conn, [item.id for item in view.messages])
         root = view.root
@@ -380,7 +399,7 @@ def thread(args: argparse.Namespace, runtime: Runtime) -> int:
         listing = Listing(view.messages, files, fields, state)
         directory = attachments_dir(runtime.env)
         code = _show_messages(args, view.conversation, caller.handle, listing, directory)
-        settle_read(conn, view.waiting_rings, bell, runtime)
+        settle_read(conn, view.waiting_rings, bell, runtime, clear_holder=holder is None)
     return code
 
 

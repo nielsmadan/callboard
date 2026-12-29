@@ -17,7 +17,7 @@ from callboard.deletion import (
     deletion_recipients,
     find_deletion,
     original_body,
-    quotes_original,
+    quote_match,
     reason_quotes_message,
     recent_deletions,
     waiting_replies,
@@ -192,8 +192,8 @@ def _delete(
         reason: str | None = None
     else:
         reason = _reason(runtime)
-        if quotes_original(reason, body):
-            raise reason_quotes_message()
+        if (matched := quote_match(reason, body)) is not None:
+            raise reason_quotes_message(matched)
         _screen_reason(conn, message_id, reason, sender or OPERATOR, config, runtime)
     bell = bellhop(runtime, config)
     observed = _observed_handle(conn, bell) if sender is None else None

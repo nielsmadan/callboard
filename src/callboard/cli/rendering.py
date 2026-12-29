@@ -1,6 +1,7 @@
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 
+from callboard.deletion import TOMBSTONE
 from callboard.models import (
     ADMIN_BODY_LIMIT,
     SCREENING_SUBJECT_WARNING,
@@ -147,6 +148,17 @@ def _thread_tail(summary: ThreadSummary | None) -> str:
     return f" [thread: {summary.count} {noun}, latest {summary.latest_sender} {summary.latest_at}]"
 
 
+def _deleted_tag(item: Message) -> str:
+    return f" {TOMBSTONE}" if item.deleted else ""
+
+
+def _deleted_body(item: Message) -> str:
+    prefix = f"{TOMBSTONE}\n"
+    if item.deleted and item.body.startswith(prefix):
+        return item.body.removeprefix(prefix)
+    return item.body
+
+
 def message_lines(
     item: Message,
     files: Sequence[Attachment],
@@ -154,14 +166,15 @@ def message_lines(
     summary: ThreadSummary | None = None,
 ) -> list[str]:
     reply = f" (reply to {item.parent_id})" if item.parent_id else ""
-    body = visible(item.body).split("\n")
+    body = visible(_deleted_body(item)).split("\n")
     if item.flagged:
         body.insert(0, SCREENING_WARNING)
     first, *rest = body
     status = f" [{submission_line(item.submission)}]" if item.submission is not None else ""
     tail = _thread_tail(summary)
+    deleted = _deleted_tag(item)
     return [
-        f"{item.id}  {item.created_at}  {item.sender}{reply}{status}{tail}: {first}",
+        f"{item.id}  {item.created_at}  {item.sender}{reply}{status}{tail}{deleted}: {first}",
         *(f"  {line}" for line in rest),
         *(attachment_line(file, directory) for file in files),
     ]
@@ -216,7 +229,8 @@ def inbox_json(entry: InboxEntry, caller: str) -> dict[str, object]:
 
 def thread_ref_json(thread: ThreadRef) -> dict[str, object]:
     flag = {"subject_flagged": True} if thread.subject_flagged else {}
-    return {"root": thread.root, "subject": thread.subject, **flag}
+    deleted = {"deleted": True} if thread.root_deleted else {}
+    return {"root": thread.root, "subject": thread.subject, **flag, **deleted}
 
 
 def thread_unread_json(entry: InboxEntry, thread: ThreadRef) -> dict[str, object]:
@@ -231,6 +245,8 @@ def thread_unread_json(entry: InboxEntry, thread: ThreadRef) -> dict[str, object
 def _thread_hint(thread: ThreadRef | None) -> str:
     if thread is None:
         return ""
+    if thread.root_deleted:
+        return f" in thread {thread.root} {TOMBSTONE}"
     subject = "" if thread.subject is None else f" {quoted(thread.subject, THREAD_SUBJECT_LIMIT)}"
     return f" in thread {thread.root}{subject}"
 
@@ -337,6 +353,7 @@ def last_json(item: Sequenced) -> dict[str, object]:
         "created_at": item.message.created_at,
         "preview": _preview(item.message),
         **({"flagged": True} if item.message.flagged else {}),
+        **({"deleted": True} if item.message.deleted else {}),
         **_status_json(item.status),
     }
     if item.message.submission is not None:
@@ -371,8 +388,10 @@ def message_update_json(item: MessageUpdate) -> dict[str, object]:
     }
 
 
-def _preview(item: Message) -> str:
-    return SCREENING_WARNING if item.flagged else shortened(item.body, PREVIEW_LIMIT)
+def _preview(item: Message, *, body: str | None = None) -> str:
+    if item.flagged:
+        return SCREENING_WARNING
+    return shortened(item.body if body is None else body, PREVIEW_LIMIT)
 
 
 def _subject_fields(found: Conversation) -> dict[str, object]:
@@ -437,8 +456,9 @@ def summary_line(summary: ConversationSummary, widths: tuple[int, int]) -> str:
     last = summary.last
     if last is None:
         return head.rstrip()
-    preview = _preview(last.message)
-    return f"{head}  {last.message.created_at} {last.message.sender}: {preview}"
+    message = last.message
+    preview = _preview(message, body=_deleted_body(message))
+    return f"{head}  {message.created_at} {message.sender}{_deleted_tag(message)}: {preview}"
 
 
 def summary_lines(summaries: Sequence[ConversationSummary]) -> list[str]:
@@ -472,10 +492,10 @@ def watch_snapshot_line(store: Path, found: Snapshot) -> str:
 
 def watch_message_line(item: Sequenced) -> str:
     message = item.message
-    head = f"#{item.seq}  {message.conversation_id}  {message.sender}"
+    head = f"#{item.seq}  {message.conversation_id}  {message.sender}{_deleted_tag(message)}"
     if message.flagged:
         return f"{head}  {message.id}  {SCREENING_WARNING}"
-    first = visible(message.body).split("\n")[0]
+    first = visible(_deleted_body(message)).split("\n")[0]
     return f"{head}: {first}"
 
 
@@ -633,10 +653,10 @@ def _match_start(text: str, needle: str) -> int:
     return folded[at][0] if at >= 0 else 0
 
 
-def _match_preview(message: Message, needle: str | None) -> str:
+def _match_preview(message: Message, needle: str | None, *, body: str | None = None) -> str:
     if message.flagged:
         return SCREENING_WARNING
-    flat = one_line(message.body)
+    flat = one_line(message.body if body is None else body)
     if len(flat) <= PREVIEW_LIMIT:
         return flat
     match = 0 if needle is None else _match_start(flat, needle.casefold())
@@ -653,6 +673,7 @@ def search_json(hit: SearchHit, caller: str, *, needle: str | None) -> dict[str,
         "conversation_id": found.id,
         "ref": ref_of(found.id, caller),
         "sender": message.sender,
+        **({"deleted": True} if message.deleted else {}),
         "created_at": message.created_at,
         **_subject_fields(found),
         "preview": _match_preview(message, needle),
@@ -666,7 +687,8 @@ def _search_line(hit: SearchHit, caller: str, *, needle: str | None) -> str:
     label = _listed_label(found, caller)
     subject = _shown_subject(found)
     where = f"{label} ({subject})" if subject else label
-    return f"{message.id}  {message.created_at}  {where}  {message.sender}: {_match_preview(message, needle)}"
+    preview = _match_preview(message, needle, body=_deleted_body(message))
+    return f"{message.id}  {message.created_at}{_deleted_tag(message)}  {where}  {message.sender}: {preview}"
 
 
 def search_lines(hits: Sequence[SearchHit], caller: str, *, needle: str | None) -> list[str]:

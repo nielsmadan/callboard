@@ -2179,15 +2179,19 @@ EXACT_OPENCODE_HOLD_SCOPED = (
 )
 
 
-def clear_exact_opencode_holds(conn: sqlite3.Connection, message_ids: Sequence[str] | None) -> None:
-    if message_ids is not None and not message_ids:
+def clear_exact_opencode_holds(
+    conn: sqlite3.Connection,
+    message_ids: Sequence[str] | None,
+    *,
+    recipients: Sequence[str] | None = None,
+) -> None:
+    if (message_ids is not None and not message_ids) or (recipients is not None and not recipients):
         return
-    if message_ids is None:
-        query = EXACT_OPENCODE_HOLD_ALL
-        params: tuple[object, ...] = ()
-    else:
-        query = EXACT_OPENCODE_HOLD_SCOPED
-        params = (json.dumps(list(message_ids)),)
+    query = EXACT_OPENCODE_HOLD_ALL if message_ids is None else EXACT_OPENCODE_HOLD_SCOPED
+    params: list[object] = [] if message_ids is None else [json.dumps(list(message_ids))]
+    if recipients is not None:
+        query += " AND r.recipient IN (SELECT value FROM json_each(?))"
+        params.append(json.dumps(list(recipients)))
     if conn.execute(query, params).fetchone() is None:
         return
     with write(conn):
@@ -2513,8 +2517,14 @@ def end_away(conn: sqlite3.Connection, handle: str, now: str) -> Away | None:
         return _end_away(conn, handle, now)
 
 
-def hold_away_rings(conn: sqlite3.Connection, message_ids: Sequence[str] | None, now: str) -> None:
-    handles = list(away_now(conn, now))
+def hold_away_rings(
+    conn: sqlite3.Connection,
+    message_ids: Sequence[str] | None,
+    now: str,
+    *,
+    recipients: Sequence[str] | None = None,
+) -> None:
+    handles = list(away_now(conn, now) if recipients is None else away_of(conn, recipients, now))
     if not handles:
         return
     exact = exact_opencode_handles(conn, handles)

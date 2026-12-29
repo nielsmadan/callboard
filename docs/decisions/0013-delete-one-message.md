@@ -17,8 +17,12 @@ readable, say who withdrew what and why, and be honest about copies that already
 
 - **A tombstone in place.** The message row keeps its ID, sender, sequence, links, receipts and
   attachments. Its body becomes `[deleted]` and a line naming who deleted it, when and why, so every
-  view that prints a body shows the deletion. `messages.deleted_at` marks it for JSON and for
-  replay, and an observer trigger publishes the change.
+  view that prints a body shows the deletion. `messages.deleted_at` marks it for JSON, text views
+  and replay, and an observer trigger publishes the change. Text views place `[deleted]` in the
+  message header before `:` (and in `search` right after the timestamp, ahead of any mail subject;
+  dropping the leading `[deleted]` line in presentation while keeping the stored body unchanged),
+  and inbox thread hints mark a deleted root unquoted while thread reply rings omit its subject, so
+  sender-authored text cannot imitate a real deletion record.
 - **Two authorities.** `callboard delete` resolves the handle from the running session and accepts
   only that handle's own messages. It takes neither `--as` nor `CALLBOARD_AS`. A message that is
   missing and one sent by somebody else give the same error. `callboard admin delete` covers any one
@@ -26,7 +30,10 @@ readable, say who withdrew what and why, and be honest about copies that already
   proves. The handle of the session it ran in is kept as an observation when Bellhop can tell.
 - **A screened reason, off the command line.** The reason comes from stdin or a prompt, since
   arguments appear in process lists and shell history. It is at most 500 characters. Callboard
-  refuses one that repeats 12 characters of the original in a row, or all of a shorter one. It checks
+  refuses one that repeats 12 characters of the original in a row, or a shorter one on alphanumeric
+  boundaries (so an incidental substring inside another word, such as `ok` in `took`, is allowed
+  while standalone or punctuated quotations are still refused), and tailors the error message to
+  which rule matched. It checks
   before screening and again in the transaction. It then screens the reason alone. Anything but an
   allow, including disabled screening, refuses the deletion. Errors and audit events never repeat
   the reason or the message.
@@ -50,7 +57,9 @@ readable, say who withdrew what and why, and be honest about copies that already
 - **Notices outside receipts.** A known local recipient gets one Bellhop message with the ID only.
   Its state lives in `deletion_recipients`, so code that looks for unread receipts to ring cannot
   find it. It is sent `idle`, or `hold` for an away or muted recipient, and never with `--wake`. It
-  goes only to the route that held the original; a handle now bound elsewhere is skipped. For a group
+  goes only to the route that held the original; a handle now bound elsewhere is skipped, and a
+  read through `--as` or `CALLBOARD_AS` leaves `holder_route` unset (`holder_unknown`) so the
+  bound session is not notified for text it did not read. For a group
   message, current membership is checked just before sending: someone no longer in the group is skipped
   as `not_a_member`. If the group itself is gone nobody can be checked, so nobody is notified. Every
   command that can raise the class also sends notices that were never tried, and so does the
@@ -60,8 +69,9 @@ readable, say who withdrew what and why, and be honest about copies that already
   seven days after the deletion, inside the time Bellhop keeps finished messages. A notice that was
   never tried does not expire, because it cannot be a duplicate. After that, or when Bellhop reports the
   key belongs to other text, the state stays `uncertain` and nothing more is sent.
-- **Rings are switched off.** Deleting sets an unread receipt's `ping` to `none`, and no pending or
-  repair path selects a deleted message, read or not.
+- **Rings are switched off.** Deleting sets an unread receipt's `ping` to `none`, no pending or
+  repair path selects a deleted message, read or not, and queued rings in a batch are rechecked
+  immediately before submission (rings already in flight remain tracked via late-evidence triggers).
 - **Queued copies are canceled by identity.** Every federated send claims its queue row first. A
   delivery never claimed is `message_deleted`; one that was claimed, and every group submission, is
   `message_deleted_unconfirmed` until an acknowledgement arrives. A reply below a canceled
