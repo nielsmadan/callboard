@@ -40,9 +40,17 @@ selectors can combine and must identify one session. Use `callboard sessions` to
 For example, run `callboard invite --title alpha "crew invite from @lead. Run crew join lead."`.
 If you omit the text or pass `-`, the command reads it from stdin.
 
-Callboard stores the text and rings the session at `idle` with a pointer to a `ci_…` invitation.
-The targeted session can read it before joining Callboard. After joining, it can also read
-with its own handle through `--as` or `CALLBOARD_AS`. The sender can read it by ID.
+Callboard stores the text and rings the exact live session through `bellhop send --session-only`
+at `idle` (without `--wake` or `--or-hold`), both on initial send and on `callboard doctor --reping`
+retries, with a pointer to a `ci_…` invitation. Invitations require Bellhop 0.4.0 or newer (tested
+with 0.6.1) and never fall back to ordinary target resolution. If the session disappeared before
+send, has no usable live route, or Bellhop reports a different target, Callboard keeps the
+invitation stored and marks its ring `failed` instead of matching a title, ID prefix, or same-name
+agent or holding the ring. If Bellhop is too old to recognize `--session-only` or hits a transient
+error (such as unavailable session discovery), the invitation stays stored with ring state
+`pending` so `callboard doctor --reping` can deliver it once Bellhop matches or recovers. The
+targeted session can read it before joining Callboard. After joining, it can also read with its own
+handle through `--as` or `CALLBOARD_AS`. The sender can read it by ID.
 
 ```
 $ callboard read ci_8f9ff3e593ae
@@ -840,7 +848,8 @@ the state bellhop answered.
 
 The message is still stored and the command exits 0. Each routed recipient that could not be rung
 adds a warning (here nanna is an agent with a route). Once bellhop is back on `PATH`,
-`doctor --reping` retries pending rings to active handles with routes, for messages still unread.
+`doctor --reping` retries pending rings to active handles with routes (and pending unread
+invitations), for messages still unread.
 
 ```
 $ callboard --as enki dm nanna "are you there?"

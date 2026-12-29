@@ -128,10 +128,18 @@ class Ring:
     level: str
     sender: str
     text: str
-    session_only: bool = False
     exact_session: bool = False
+    invitation: bool = False
     allow_wake: bool = True
     remote: bool = False
+
+    def __post_init__(self) -> None:
+        if self.invitation and not self.exact_session:
+            raise ValueError("invitation rings require exact_session=True")
+        if self.invitation and self.remote:
+            raise ValueError("invitation rings cannot be remote")
+        if self.invitation and self.level == "hold":
+            raise ValueError("invitation rings do not support hold")
 
 
 @dataclass(frozen=True)
@@ -199,12 +207,7 @@ def _warning_ping(message_id: str) -> str:
 
 
 def wakes(ring: Ring) -> bool:
-    return (
-        not ring.session_only
-        and not ring.exact_session
-        and ring.allow_wake
-        and ring.level in {"idle", "now"}
-    )
+    return not ring.exact_session and ring.allow_wake and ring.level in {"idle", "now"}
 
 
 def confirm_seconds(remaining: float) -> float:
@@ -216,30 +219,7 @@ def send_worst(ring: Ring, confirm: float) -> float:
 
 
 def send_arguments(ring: Ring, confirm: float = CONFIRM_SECONDS) -> list[str]:
-    if ring.exact_session:
-        return [
-            "send",
-            "--session-only",
-            "--urgency",
-            ring.level,
-            "--from",
-            "callboard-federation" if ring.remote else ring.sender,
-            "--key",
-            f"{ring.message_id}:{ring.recipient}",
-            "--confirm",
-            f"{confirm:g}",
-            "--json",
-            "--",
-            ring.route,
-        ]
-    wake = ["--wake"] if wakes(ring) else []
-    return [
-        "send",
-        *([] if ring.session_only else [ring.route]),
-        "--urgency",
-        ring.level,
-        *wake,
-        "--or-hold",
+    common = [
         "--from",
         "callboard-federation" if ring.remote else ring.sender,
         "--key",
@@ -247,8 +227,13 @@ def send_arguments(ring: Ring, confirm: float = CONFIRM_SECONDS) -> list[str]:
         "--confirm",
         f"{confirm:g}",
         "--json",
-        *(["--", ring.route] if ring.session_only else []),
     ]
+    if ring.exact_session:
+        if ring.level == "hold":
+            raise ValueError("exact_session rings do not support hold")
+        return ["send", "--session-only", "--urgency", ring.level, *common, "--", ring.route]
+    wake = ["--wake"] if wakes(ring) else []
+    return ["send", ring.route, "--urgency", ring.level, *wake, "--or-hold", *common]
 
 
 def _is_exact_opencode(row: sqlite3.Row) -> bool:
@@ -334,7 +319,8 @@ def _pending_invitations(conn: sqlite3.Connection, ids: list[str] | None = None)
                 0,
                 inline=False,
             ),
-            session_only=True,
+            exact_session=True,
+            invitation=True,
         )
         for row in rows
     ]
@@ -410,7 +396,7 @@ def _ring_subject(ring: Ring) -> str:
 def _stored_note(ring: Ring) -> str:
     if ring.message_id.startswith("delete:"):
         return ""
-    return "; invitation stored" if ring.session_only else "; message stored"
+    return "; invitation stored" if ring.invitation else "; message stored"
 
 
 def _ring_line(status: str, ring: Ring, detail: str, *, note_stored: bool = False) -> str:
@@ -487,16 +473,21 @@ def _from_error_reply(
     )
 
 
+def _expected_target(ring: Ring, message: object) -> bool:
+    if ring.invitation:
+        return _same_session(message, ring.route)
+    if ring.exact_session:
+        return _same_opencode_session(message, ring.route)
+    return True
+
+
 def _from_reply(ring: Ring, reply: Reply) -> Rung:
     message = reply.payload.get("message")
     stored = parse_message(message)
     raw_warnings = tuple(
         item for item in warnings_of(reply.payload) if not item.startswith(ROUTINE_WARNINGS)
     )
-    if stored is not None and (
-        (ring.session_only and not _same_session(message, ring.route))
-        or (ring.exact_session and not _same_opencode_session(message, ring.route))
-    ):
+    if stored is not None and not _expected_target(ring, message):
         return Rung(
             ring,
             None,
@@ -634,12 +625,19 @@ UPDATE_INVITATION = (
     " WHERE id = :message_id"
     f" AND {NOT_BACKWARDS}"
 )
+UPDATE_INVITATION_RECORD = (
+    "UPDATE invitations SET bellhop_id = :bellhop_id, ping_state = :state,"
+    " effective_ping = coalesce(:effective_ping, effective_ping)"
+    " WHERE id = :message_id"
+    " AND ((bellhop_id IS NULL AND :bellhop_id IS NOT NULL)"
+    f" OR (bellhop_id IS :bellhop_id AND {NOT_BACKWARDS}))"
+)
 
 
 def record(conn: sqlite3.Connection, rungs: Sequence[Rung], now: str) -> None:
     updates = [
         (
-            rung.ring.session_only,
+            rung.ring.invitation,
             {
                 "bellhop_id": rung.bellhop.id if rung.bellhop else None,
                 "effective_ping": _effective_ping(rung.bellhop),
@@ -681,7 +679,8 @@ def record(conn: sqlite3.Connection, rungs: Sequence[Rung], now: str) -> None:
             [params for is_invitation, params in updates if not is_invitation],
         )
         conn.executemany(
-            UPDATE_INVITATION, [params for is_invitation, params in updates if is_invitation]
+            UPDATE_INVITATION_RECORD,
+            [params for is_invitation, params in updates if is_invitation],
         )
         conn.executemany(
             "UPDATE receipts SET remote_ring_deferrals = remote_ring_deferrals + 1"
