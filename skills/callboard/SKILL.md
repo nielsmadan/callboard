@@ -85,8 +85,8 @@ callboard cb_c26523f1a44d dm from enki (600 chars); read: callboard read cb_c265
 ```
 
 A group ping names the group the same way: `group release from enki`. When a ping ends with
-`(bellhop: N more waiting; run bellhop inbox)`, run `bellhop inbox`. Read each `callboard cb_…` or
-`callboard ci_…` it points to unless you already read it. Mail doorbells stay until bellhop inbox.
+`(bellhop: N more waiting; run bellhop inbox)`, run `bellhop inbox`. Read each `callboard cb_…`
+it points to unless you already read it. Mail doorbells stay until bellhop inbox.
 
 Check `callboard inbox` at natural stopping points: after finishing a task and before going idle.
 

@@ -1,6 +1,7 @@
 import json
 import os
 import sqlite3
+import sys
 from contextlib import closing
 from pathlib import Path
 
@@ -55,11 +56,21 @@ def test_invite_can_be_read_before_join_and_links_to_the_joining_handle(
     }
     [listing, sent] = directory.entries()
     assert listing["argv"] == ["sessions", "--json", f"--session={ALPHA}", "--no-probe"]
-    assert sent["argv"][0] == "send"
-    urgency = sent["argv"].index("--urgency")
-    assert sent["argv"][urgency + 1] == "idle"
-    assert sent["argv"][-2:] == ["--", ALPHA]
-    assert "--wake" not in sent["argv"]
+    assert sent["argv"] == [
+        "send",
+        "--session-only",
+        "--urgency",
+        "idle",
+        "--from",
+        "lead",
+        "--key",
+        f"{identifier}:{ALPHA}",
+        "--confirm",
+        "5",
+        "--json",
+        "--",
+        ALPHA,
+    ]
     assert sent["stdin"] == (
         f"callboard {identifier} invite from lead ({len(BODY)} chars);"
         f" read: callboard read {identifier}"
@@ -335,10 +346,319 @@ def test_doctor_repings_an_unaccepted_invitation_with_the_same_key(
     doctor = cb("doctor", "--reping", "--json")
     assert doctor.code == 0
     assert doctor.json()["repinged"] == 1
-    keys = [call[call.index("--key") + 1] for call in bellhop.calls() if call[0] == "send"]
-    assert keys == [f"{identifier}:{ALPHA}", f"{held_id}:{ALPHA}", f"{identifier}:{ALPHA}"]
+    sends = [call for call in bellhop.calls() if call[0] == "send"]
+    assert sends == [
+        [
+            "send",
+            "--session-only",
+            "--urgency",
+            "idle",
+            "--from",
+            "lead",
+            "--key",
+            key,
+            "--confirm",
+            "5",
+            "--json",
+            "--",
+            ALPHA,
+        ]
+        for key in (f"{identifier}:{ALPHA}", f"{held_id}:{ALPHA}", f"{identifier}:{ALPHA}")
+    ]
     receipt = cb("receipts", identifier, "--as", "lead", "--json").json()["receipts"][0]
     assert receipt["ping_state"] == "confirmed"
+
+
+def _write_fake_bellhop(tmp_path: Path, body: str) -> Path:
+    script = tmp_path / "bellhop-custom"
+    script.write_text(body, encoding="utf-8")
+    config = Path(os.environ["XDG_CONFIG_HOME"]) / "callboard" / "config.toml"
+    config.parent.mkdir(parents=True, exist_ok=True)
+    config.write_text(
+        f"ping_command = {json.dumps([sys.executable, str(script)])}\n", encoding="utf-8"
+    )
+    return script
+
+
+def test_invite_does_not_fallback_on_old_bellhop_cli_and_repings_after_upgrade(
+    cb: Callboard, tmp_path: Path
+) -> None:
+    seed(("lead", None))
+    log = tmp_path / "calls.jsonl"
+    mode = tmp_path / "mode"
+    mode.write_text("old-json", encoding="utf-8")
+    sessions_fixture = (Path(__file__).with_name("contract") / "sessions.json").read_text(
+        encoding="utf-8"
+    )
+    confirmed_fixture = (Path(__file__).with_name("contract") / "send-confirmed.json").read_text(
+        encoding="utf-8"
+    )
+    whoami_fixture = (Path(__file__).with_name("contract") / "whoami.json").read_text(
+        encoding="utf-8"
+    )
+    _write_fake_bellhop(
+        tmp_path,
+        f"""
+import json, pathlib, sys
+args = sys.argv[1:]
+with pathlib.Path({str(log)!r}).open("a", encoding="utf-8") as handle:
+    handle.write(json.dumps(args) + "\\n")
+cmd = args[0] if args else ""
+if cmd == "sessions":
+    print({sessions_fixture!r})
+    sys.exit(0)
+if cmd == "whoami":
+    print({whoami_fixture!r})
+    sys.exit(0)
+current = pathlib.Path({str(mode)!r}).read_text(encoding="utf-8").strip()
+if cmd == "send" and "--session-only" in args and current == "old-json":
+    print(json.dumps({{
+        "schema_version": 1,
+        "status": "error",
+        "exit_code": 2,
+        "error": {{"code": "usage", "message": "unrecognized arguments: --session-only"}},
+    }}))
+    sys.exit(2)
+if cmd == "send" and "--session-only" in args and current == "old-plain":
+    print("bellhop: error: unrecognized arguments: --session-only", file=sys.stderr)
+    sys.exit(2)
+if cmd == "send" and "--session-only" in args and current == "upgraded":
+    print({confirmed_fixture!r})
+    sys.exit(0)
+print(json.dumps({{
+    "schema_version": 1,
+    "status": "error",
+    "exit_code": 1,
+    "error": {{"code": "internal_error", "message": f"unexpected call: {{args}}"}},
+}}))
+sys.exit(1)
+""",
+    )
+
+    old_json = _invite(cb, "--session", ALPHA)
+    assert old_json.code == 0
+    payload = old_json.json()
+    identifier = payload["invitation"]["id"]
+    assert payload["receipts"] == [
+        {
+            "recipient": None,
+            "ping": "idle",
+            "effective_ping": None,
+            "ping_state": "pending",
+            "bellhop_id": None,
+            "inline": False,
+            "read_at": None,
+        }
+    ]
+    assert payload["warnings"] == [
+        (
+            f"ring not sent for {ALPHA} ({identifier}); invitation stored:"
+            " bellhop send: unrecognized arguments: --session-only;"
+            " callboard and bellhop may not match;"
+            " callboard doctor --reping rings it again once they do"
+        )
+    ]
+    calls = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()]
+    sends = [call for call in calls if call[0] == "send"]
+    assert sends == [
+        [
+            "send",
+            "--session-only",
+            "--urgency",
+            "idle",
+            "--from",
+            "lead",
+            "--key",
+            f"{identifier}:{ALPHA}",
+            "--confirm",
+            "5",
+            "--json",
+            "--",
+            ALPHA,
+        ]
+    ]
+
+    preview = cb("read", identifier, "--peek", "--json")
+    assert (preview.code, preview.json()["invitation"]["body"]) == (0, BODY)
+
+    mode.write_text("old-plain", encoding="utf-8")
+    still_old = cb("doctor", "--reping", "--json")
+    assert still_old.code == 0
+    assert still_old.json()["repinged"] == 0
+    assert still_old.json()["warnings"] == [
+        (
+            f"ring outcome unclear for {ALPHA} ({identifier}); invitation stored:"
+            " bellhop send printed no schema_version 1 JSON (exit 2):"
+            " bellhop: error: unrecognized arguments: --session-only"
+        )
+    ]
+
+    mode.write_text("upgraded", encoding="utf-8")
+    reping = cb("doctor", "--reping", "--json")
+    assert (reping.code, reping.json()["repinged"], reping.json()["warnings"]) == (0, 1, [])
+    all_sends = [
+        json.loads(line)
+        for line in log.read_text(encoding="utf-8").splitlines()
+        if json.loads(line)[0] == "send"
+    ]
+    assert all_sends == [sends[0], sends[0], sends[0]]
+    receipt = cb("receipts", identifier, "--as", "lead", "--json").json()["receipts"][0]
+    assert (receipt["ping_state"], receipt["effective_ping"], receipt["bellhop_id"]) == (
+        "confirmed",
+        "idle",
+        "bh_000000000001",
+    )
+
+
+@pytest.mark.parametrize(
+    ("fixture", "state", "warning_prefix", "repings"),
+    [
+        ("send-target-not-found.json", "failed", "ring failed", 0),
+        ("send-no-route.json", "failed", "ring failed", 0),
+        ("send-target-ambiguous.json", "failed", "ring failed", 0),
+        ("send-hls-unavailable.json", "pending", "ring outcome unclear", 1),
+    ],
+)
+def test_invite_does_not_fallback_on_stale_unavailable_or_transient_errors(
+    cb: Callboard,
+    directory: FakeBellhop,
+    fixture: str,
+    state: str,
+    warning_prefix: str,
+    repings: int,
+) -> None:
+    seed(("lead", None))
+    directory.replay("send", fixture)
+    result = _invite(cb, "--session", ALPHA)
+    assert result.code == 0
+    payload = result.json()
+    identifier = payload["invitation"]["id"]
+    [receipt] = payload["receipts"]
+    assert (receipt["ping_state"], receipt["effective_ping"], receipt["bellhop_id"]) == (
+        state,
+        None,
+        None,
+    )
+    assert len(payload["warnings"]) == 1
+    assert payload["warnings"][0].startswith(
+        f"{warning_prefix} for {ALPHA} ({identifier}); invitation stored: bellhop send:"
+    )
+    initial_sends = [call for call in directory.calls() if call[0] == "send"]
+    assert initial_sends == [
+        [
+            "send",
+            "--session-only",
+            "--urgency",
+            "idle",
+            "--from",
+            "lead",
+            "--key",
+            f"{identifier}:{ALPHA}",
+            "--confirm",
+            "5",
+            "--json",
+            "--",
+            ALPHA,
+        ]
+    ]
+
+    directory.replay("send", "send-confirmed.json")
+    reping = cb("doctor", "--reping", "--json")
+    assert (reping.code, reping.json()["repinged"], reping.json()["warnings"]) == (0, repings, [])
+    all_sends = [call for call in directory.calls() if call[0] == "send"]
+    assert all_sends == initial_sends * (1 + repings)
+    after = cb("receipts", identifier, "--as", "lead", "--json").json()["receipts"][0]
+    expected_after = ("confirmed", "idle", "bh_000000000001") if repings else ("failed", None, None)
+    assert (after["ping_state"], after["effective_ping"], after["bellhop_id"]) == expected_after
+    directory.replay("whoami", "whoami.json")
+    assert cb("read", identifier, "--peek", "--json").json()["invitation"]["body"] == BODY
+
+
+@pytest.mark.parametrize(
+    "target",
+    [
+        {"kind": "agent", "agent": ALPHA, "session_id": ALPHA, "harness": "claude", "title": "a"},
+        {"kind": "session", "agent": None, "session_id": BETA, "harness": "claude", "title": ALPHA},
+        {
+            "kind": "session",
+            "agent": None,
+            "session_id": f"{ALPHA}-suffix",
+            "harness": "claude",
+            "title": "prefix-match",
+        },
+        None,
+    ],
+)
+def test_invite_rejects_mismatched_target_kinds_and_collisions_without_fallback(
+    cb: Callboard, directory: FakeBellhop, target: dict[str, object] | None
+) -> None:
+    seed(("lead", None))
+    directory.respond(
+        "send",
+        {
+            "schema_version": 1,
+            "status": "ok",
+            "warnings": [],
+            "message": {
+                "id": "bh_wrongtarget01",
+                "state": "confirmed",
+                "urgency": "idle",
+                "target": target,
+            },
+        },
+    )
+
+    result = _invite(cb, "--session", ALPHA)
+    assert result.code == 0
+    payload = result.json()
+    identifier = payload["invitation"]["id"]
+    assert payload["warnings"] == [
+        f"ring failed for {ALPHA} ({identifier}); invitation stored: bellhop resolved a different target"
+    ]
+    assert payload["receipts"][0]["ping_state"] == "failed"
+    assert payload["receipts"][0]["bellhop_id"] is None
+    assert payload["receipts"][0]["effective_ping"] is None
+    reping = cb("doctor", "--reping", "--json")
+    assert (reping.code, reping.json()["repinged"], reping.json()["warnings"]) == (0, 0, [])
+    sends = [call for call in directory.calls() if call[0] == "send"]
+    assert sends == [
+        [
+            "send",
+            "--session-only",
+            "--urgency",
+            "idle",
+            "--from",
+            "lead",
+            "--key",
+            f"{identifier}:{ALPHA}",
+            "--confirm",
+            "5",
+            "--json",
+            "--",
+            ALPHA,
+        ]
+    ]
+
+
+def test_read_invitation_is_not_repinged_after_transient_ring_failure(
+    cb: Callboard, directory: FakeBellhop
+) -> None:
+    seed(("lead", None))
+    directory.replay("send", "send-hls-unavailable.json")
+    sent = _invite(cb, "--session", ALPHA)
+    assert sent.code == 0
+    identifier = sent.json()["invitation"]["id"]
+    assert sent.json()["receipts"][0]["ping_state"] == "pending"
+
+    directory.replay("whoami", "whoami.json")
+    assert cb("read", identifier).code == 0
+    read_receipt = cb("receipts", identifier, "--as", "lead", "--json").json()["receipts"][0]
+    assert (read_receipt["read_at"], read_receipt["ping_state"]) == (CLOCK, "pending")
+    before = len(directory.calls())
+    directory.replay("send", "send-confirmed.json")
+    reping = cb("doctor", "--reping", "--json")
+    assert (reping.code, reping.json()["repinged"], reping.json()["warnings"]) == (0, 0, [])
+    assert [call for call in directory.calls()[before:] if call[0] == "send"] == []
 
 
 @pytest.mark.parametrize("base_version", [3, 4])

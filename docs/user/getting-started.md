@@ -9,8 +9,13 @@ machine, and rings each recipient's session through [bellhop](https://github.com
 - `bellhop` on `PATH` (or named by `ping_command` in the config, below). callboard calls these
   bellhop commands and nothing else: `whoami --json`, `sessions --json`, `agents --json`,
   `send … --json`, `status … --json` and `settle … --json`. A bellhop without `settle` (0.5.0 and
-  older) works too: a ring for a message you have already read then still arrives. How to install
-  and configure bellhop, and which agents it can reach, is in bellhop's own README.
+  older) works too: a ring for a message or invitation you have already read then still arrives.
+  Exact-session pings (invitations and verified unnamed OpenCode sessions) require a bellhop that
+  supports `send --session-only` (0.4.0 or newer; tested with 0.6.1); on an older bellhop,
+  `callboard invite` and exact OpenCode sends store the record and leave the ring pending without
+  falling back to ordinary target resolution, so `callboard doctor --reping` can deliver it after
+  upgrading bellhop. How to install and configure bellhop, and which agents it can reach, is in
+  bellhop's own README.
 
 With Homebrew, bellhop first, because Homebrew trusts only a formula installed by its full name:
 
