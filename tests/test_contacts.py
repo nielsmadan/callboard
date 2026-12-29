@@ -1,9 +1,15 @@
+import math
 import os
 import sqlite3
+import subprocess
+from collections.abc import Sequence
 from contextlib import closing
+from functools import partial
+from typing import NoReturn
 
 import pytest
 
+from callboard.bellhop_client import call
 from callboard.cli.dispatch import run
 from callboard.models import Runtime
 from callboard.paths import store_path
@@ -122,16 +128,31 @@ def test_receipt_counts_follow_acknowledgements(cb: Callboard, bellhop: FakeBell
     assert bellhop.calls() == []
 
 
-def test_inventory_deadline_keeps_message_summary(cb: Callboard, bellhop: FakeBellhop) -> None:
+def test_inventory_deadline_keeps_message_summary(
+    cb: Callboard, bellhop: FakeBellhop, monkeypatch: pytest.MonkeyPatch
+) -> None:
     seed(("me", "me"), ("other", "other"))
     _dm("other")
-    bellhop.behave(sleep=1)
-    result = cb("--as", "me", "contacts", "--json", deadline=0.1)
+    now = 0.0
+    attempts: list[list[str]] = []
+
+    def time_out(argv: Sequence[str], _env: object, timeout: float, *_: object) -> NoReturn:
+        nonlocal now
+        attempts.append(list(argv[1:]))
+        now = math.inf
+        raise subprocess.TimeoutExpired(argv, timeout)
+
+    monkeypatch.setattr("callboard.bellhop_client._exchange", time_out)
+    monkeypatch.setattr("callboard.identity.call", partial(call, now=lambda: now))
+    result = cb("--as", "me", "contacts", "--json")
     assert result.code == 0
     assert result.json()["contacts"][0]["unread_by_me"] == 1
     assert result.json()["contacts"][0]["presence"] == "unknown"
-    assert result.json()["warnings"]
-    assert bellhop.calls() == [["sessions", "--json", "--read-only"]]
+    assert result.json()["warnings"] == [
+        "bellhop sessions inventory unavailable",
+        "bellhop agents inventory unavailable",
+    ]
+    assert attempts == [["sessions", "--json", "--read-only"]]
 
 
 def test_many_contacts_use_same_inventory_calls(cb: Callboard, bellhop: FakeBellhop) -> None:
