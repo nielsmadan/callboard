@@ -27,7 +27,7 @@ from callboard.models import (
     PingState,
 )
 from callboard.paths import store_path
-from callboard.ping import Ring, Rung, record, ring_notices, ring_one, send_worst
+from callboard.ping import Ring, Rung, record, ring_notices, ring_one, send_arguments, send_worst
 from callboard.receipts import attended, ring_level
 from callboard.store import open_store
 from helpers import FAKES, Callboard, FakeBellhop, rows, seed
@@ -1420,3 +1420,179 @@ def test_deletion_notice_key_mismatch_still_records_key_mismatch(
     )
     with closing(open_store(store_path(os.environ))) as conn:
         assert ring_notices(conn, caller, "2026-11-14T09:05:00Z", "cb_000000000001") == (0, [])
+
+
+@pytest.mark.parametrize("invitation", [False, True])
+def test_exact_session_ring_uses_session_only_without_wake_or_hold(invitation: bool) -> None:
+    ring = Ring(
+        "ci_000000000001" if invitation else "cb_000000000001",
+        "nanna",
+        SESSION,
+        "idle",
+        "enki",
+        "text",
+        exact_session=True,
+        invitation=invitation,
+    )
+    assert send_arguments(ring, 5.0) == [
+        "send",
+        "--session-only",
+        "--urgency",
+        "idle",
+        "--from",
+        "enki",
+        "--key",
+        f"{ring.message_id}:nanna",
+        "--confirm",
+        "5",
+        "--json",
+        "--",
+        SESSION,
+    ]
+    assert send_worst(ring, 5.0) == 15.0
+    assert send_worst(ring, 0.0) == 10.0
+
+
+def test_exact_session_ordinary_dm_keeps_receipt_storage_and_message_wording(
+    cb: Callboard, bellhop: FakeBellhop
+) -> None:
+    assert cb("--as", "enki", "dm", "nanna", "hello", "--no-ping").code == 0
+    with closing(open_store(store_path(os.environ))) as conn:
+        conn.execute(
+            "UPDATE receipts SET ping = 'idle', inline = 1 WHERE message_id = 'cb_000000000001'"
+            " AND recipient = 'nanna'"
+        )
+        conn.commit()
+    bellhop.behave(
+        raw=json.dumps(
+            {
+                "schema_version": 1,
+                "status": "ok",
+                "warnings": [],
+                "message": {
+                    "id": "bh_exact0000001",
+                    "state": "confirmed",
+                    "urgency": "idle",
+                    "target": {"kind": "session", "session_id": SESSION},
+                },
+            }
+        )
+    )
+    ring = Ring(
+        "cb_000000000001",
+        "nanna",
+        SESSION,
+        "idle",
+        "enki",
+        "text",
+        exact_session=True,
+        invitation=False,
+    )
+    caller = caller_for([str(FAKES / "bellhop")], os.environ, budget=10.0)
+    rung = ring_one(ring, caller)
+    assert (rung.failed, rung.warnings) == (False, ())
+    assert rung.bellhop is not None
+    with closing(open_store(store_path(os.environ))) as conn:
+        record(conn, [rung], "2026-11-14T09:05:00Z")
+    assert _receipt("cb_000000000001", "nanna") == (
+        "bh_exact0000001",
+        "confirmed",
+        "2026-11-14T09:05:00Z",
+        1,
+    )
+
+    bellhop.behave(
+        raw=json.dumps(
+            {
+                "schema_version": 1,
+                "status": "ok",
+                "warnings": [],
+                "message": {
+                    "id": "bh_wrong0000001",
+                    "state": "confirmed",
+                    "urgency": "idle",
+                    "target": {"kind": "agent", "agent": "nanna", "session_id": SESSION},
+                },
+            }
+        )
+    )
+    mismatched = ring_one(ring, caller)
+    assert (mismatched.failed, mismatched.bellhop) == (True, None)
+    assert mismatched.warnings == (
+        "ring failed for nanna (cb_000000000001); message stored: bellhop resolved a different target",
+    )
+
+    bellhop.behave(
+        raw=json.dumps(
+            {
+                "schema_version": 1,
+                "status": "error",
+                "exit_code": 3,
+                "error": {"code": "target_not_found", "message": "no live session"},
+            }
+        ),
+        exit_code=3,
+    )
+    failed = ring_one(ring, caller)
+    assert (failed.failed, failed.bellhop) == (True, None)
+    assert failed.warnings == (
+        "ring failed for nanna (cb_000000000001); message stored: bellhop send: no live session",
+    )
+
+
+@pytest.mark.parametrize(
+    ("level", "kwargs", "match"),
+    [
+        ("idle", {"invitation": True, "exact_session": False}, "require exact_session=True"),
+        ("idle", {"invitation": True, "exact_session": True, "remote": True}, "cannot be remote"),
+        ("hold", {"invitation": True, "exact_session": True}, "do not support hold"),
+    ],
+)
+def test_invitation_ring_rejects_invalid_combinations(
+    level: str, kwargs: Mapping[str, Any], match: str
+) -> None:
+    with pytest.raises(ValueError, match=match):
+        Ring("ci_000000000001", SESSION, SESSION, level, "enki", "text", **kwargs)
+
+
+def test_send_arguments_rejects_exact_session_hold() -> None:
+    ring = Ring("cb_000000000001", "nanna", SESSION, "hold", "enki", "text", exact_session=True)
+    with pytest.raises(ValueError, match="exact_session rings do not support hold"):
+        send_arguments(ring)
+
+
+def test_overlapping_invitation_refusal_never_clobbers_or_blocks_accepted_ring(
+    cb: Callboard, bellhop: FakeBellhop
+) -> None:
+    bellhop.replay("sessions", "sessions.json")
+    bellhop.replay("send", "send-no-route.json")
+    first = cb(
+        "--as",
+        "niels",
+        "invite",
+        "--session",
+        "2e2042a9-937c-4e03-ba25-74b5ba14a58f",
+        "hello",
+        "--json",
+    )
+    assert first.code == 0
+    identifier = first.json()["invitation"]["id"]
+    target = "2e2042a9-937c-4e03-ba25-74b5ba14a58f"
+    ring = Ring(
+        identifier,
+        target,
+        target,
+        "idle",
+        "niels",
+        "text",
+        exact_session=True,
+        invitation=True,
+    )
+    accepted = Rung(ring, BellhopMessage("bh_000000000001", "sent", "idle", None), False, ())
+    late_refusal = Rung(ring, None, True, ())
+    with closing(open_store(store_path(os.environ))) as conn:
+        record(conn, [accepted], "2026-11-14T09:05:00Z")
+        record(conn, [late_refusal], "2026-11-14T09:06:00Z")
+    assert rows(
+        "SELECT bellhop_id, ping_state, effective_ping FROM invitations WHERE id = ?", identifier
+    ) == [("bh_000000000001", "sent", "idle")]

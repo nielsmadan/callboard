@@ -41,7 +41,7 @@ in this envelope too, whenever `--json` appears on the command line.
 | 1 | failure | `attachment_missing`, `bellhop_failed`, `doctor_failed`, `federation_failed`, `group_closed`, `group_exists`, `group_limit`, `handle_taken`, `internal_error`, `invalid_environment`, `message_deleted`, `message_redacted`, `no_active_recipients`, `outbox_capacity`, `schema_too_new`, `screening_input_too_large`, `screening_rejected`, `screening_unavailable`, `store_unavailable` |
 | 2 | usage | `invalid_config`, `usage` |
 | 3 | not found or ambiguous | `attachment_not_found`, `conversation_not_found`, `identity_ambiguous`, `identity_not_found`, `message_not_found`, `not_a_member`, `not_in_session`, `session_ambiguous`, `session_field_missing`, `session_not_found`, `unknown_handle` |
-| 4 | no usable route | — (callboard rings with `--or-hold`, so bellhop's exit 4 becomes a warning) |
+| 4 | no usable route | — (never returned: ordinary pings pass `--or-hold`, and an invitation's `no_route` becomes a warning with ring state `failed`) |
 | 5 | hls unavailable | `hls_unavailable` |
 | 130 | interrupted | `interrupted` |
 
@@ -313,15 +313,19 @@ listing.
 `recipient` records the Callboard handle at send time or the invited session's first join.
 It is `null` until a handle is recorded. Access follows the original `session_id`.
 
-The receipt describes the pointer that Bellhop delivers. `ping` is the requested urgency
-(`idle`). `effective_ping` is the urgency recorded by Bellhop, such as `hold` when the route
-is unavailable. It is `null` until Callboard has an urgency from Bellhop. The receipt records
-`read_at` when the invited session first retrieves the text with `read` without `--peek`.
-Callboard records that time before writing the body to stdout.
+The receipt describes the pointer that Bellhop delivers through `bellhop send --session-only`
+(without `--wake` or `--or-hold`). `ping` is the requested urgency (`idle`). `effective_ping` is
+the urgency recorded by Bellhop (normally `idle`; `null` until Bellhop accepts a message). The
+receipt records `read_at` when the invited session first retrieves the text with `read` without
+`--peek`. Callboard records that time before writing the body to stdout.
 
-Exit 0 means the invitation was stored. Delivery failures appear in `warnings` and the
-receipt. A store error or interruption while recording the ring after the invitation was
-committed includes `invitation` in the error envelope. Its `id` identifies the saved invitation.
+Exit 0 means the invitation was stored. Delivery failures appear in `warnings` and the receipt,
+with no fallback to ordinary target resolution: a stale session (`target_not_found`), unavailable
+route (`no_route`), or mismatched target sets `ping_state` to `failed` with `bellhop_id` and
+`effective_ping` `null`; an older Bellhop that rejects `--session-only` (`usage`) or a transient
+error leaves `ping_state` `pending` with `bellhop_id` `null` for `callboard doctor --reping`. A
+store error or interruption while recording the ring after the invitation was committed includes
+`invitation` in the error envelope. Its `id` identifies the saved invitation.
 
 `callboard receipts <invitation-id> --json` uses the same envelope. It checks Bellhop for
 pending delivery within 15 minutes of creation. For older invitations, it returns the
@@ -575,7 +579,7 @@ With `--prune`, the object also has
 `"pruned": null` when the store check is not `ok` and nothing was pruned. With `--reping`, it has
 `"repinged": 2`, the number of receipts bellhop accepted or refused when rung again. Retries use
 pending receipts of unread messages with a ping level, an active recipient with a route, and no
-`bellhop_id`.
+`bellhop_id`, plus pending unread invitations with no `bellhop_id`.
 Eligible remote notices also count. The value is `null` when the store check prevents a retry. Ringing problems go to `warnings`.
 `deletion_notices` counts the deletion notices bellhop accepted in this run, and is `null` without a
 retry. An explicit `--reping` upgrades a supported older store before retrying its receipts.
