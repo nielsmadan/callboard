@@ -1,9 +1,15 @@
 import itertools
 import json
 import os
+import select
+import signal
 import sqlite3
 import stat
-from contextlib import closing
+import subprocess
+import sys
+import time
+from collections.abc import Iterator, Mapping, Sequence
+from contextlib import closing, contextmanager, suppress
 from pathlib import Path
 from typing import Any, NamedTuple, Protocol
 
@@ -243,3 +249,93 @@ def traced_callboard(capsys: pytest.CaptureFixture[str], first_id: int) -> Callb
         return Result(code, out, err)
 
     return call
+
+
+_RESET_SIGINT = (
+    "import os, signal, sys; "
+    "signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGINT}); "
+    "signal.signal(signal.SIGINT, signal.SIG_DFL); "
+    "os.execvp(sys.argv[1], sys.argv[1:])"
+)
+_SUPPRESS_SIGINT = (
+    "import os, signal, sys; "
+    "signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGINT}); "
+    "signal.signal(signal.SIGINT, signal.SIG_IGN); "
+    "os.execvp(sys.argv[1], sys.argv[1:])"
+)
+
+
+class _Pollable(Protocol):
+    def poll(self) -> int | None: ...
+
+
+def interruptible_command(command: Sequence[str]) -> list[str]:
+    return [sys.executable, "-c", _RESET_SIGINT, *command]
+
+
+def suppressed_sigint_command(command: Sequence[str]) -> list[str]:
+    return [sys.executable, "-c", _SUPPRESS_SIGINT, *command]
+
+
+def wait_for_eof(fd: int, *, timeout: float = 2.0) -> bool:
+    ready, _, _ = select.select([fd], [], [], timeout)
+    return bool(ready) and os.read(fd, 1) == b""
+
+
+@contextmanager
+def session_process(
+    command: Sequence[str],
+    *,
+    stdin: int,
+    env: Mapping[str, str] | None = None,
+) -> Iterator[subprocess.Popen[bytes]]:
+    with subprocess.Popen(
+        command,
+        stdin=stdin,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        env=env,
+        start_new_session=True,
+    ) as process:
+        try:
+            yield process
+        finally:
+            if process.poll() is None:
+                with suppress(ProcessLookupError, PermissionError):
+                    os.killpg(process.pid, signal.SIGKILL)
+                process.wait()
+
+
+def read_line_before_exit(
+    fd: int,
+    process: _Pollable,
+    *,
+    timeout: float = 15.0,
+    max_bytes: int = 65_536,
+) -> bytes:
+    deadline = time.monotonic() + timeout
+    line = bytearray()
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError(
+                f"timed out after {timeout}s waiting for line; partial={bytes(line[:200])!r}"
+            )
+        exited = process.poll() is not None
+        wait = 0.0 if exited else min(0.05, remaining)
+        ready, _, _ = select.select([fd], [], [], wait)
+        if not ready:
+            if exited:
+                return bytes(line)
+            continue
+        try:
+            chunk = os.read(fd, 1)
+        except BlockingIOError:
+            continue
+        if not chunk:
+            return bytes(line)
+        line.extend(chunk)
+        if len(line) > max_bytes:
+            raise ValueError(f"line exceeded {max_bytes} bytes; partial={bytes(line[:200])!r}")
+        if chunk == b"\n":
+            return bytes(line)
