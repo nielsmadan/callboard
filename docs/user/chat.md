@@ -791,7 +791,9 @@ trace-copy.log
   per file; set `max_attachment_bytes` to change it.
 - Stored files are read-only (mode 0400) and shared by every message with the same content; a
   send of content already stored puts back a stored file that was changed.
-- `--out` never overwrites an existing file and writes the copy with mode 0600.
+- `--out` never overwrites an existing file and writes the copy with mode 0600. If the copy
+  fails or you interrupt it with Ctrl-C, the partial file is removed, so you can run the command
+  again.
 - `callboard doctor --prune` deletes stored files no message refers to, once they are an hour
   old.
 
