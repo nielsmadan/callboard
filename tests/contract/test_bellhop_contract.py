@@ -9,6 +9,7 @@ from callboard.bellhop_client import (
     arrival,
     error_code,
     parse_agents,
+    parse_configured_agent,
     parse_message,
     parse_sessions,
     parse_status,
@@ -17,6 +18,7 @@ from callboard.bellhop_client import (
     warnings_of,
 )
 from callboard.errors import CallboardError
+from callboard.models import ConfiguredAgent
 
 CONTRACT = Path(__file__).resolve().parent
 FIXTURES = sorted(path.name for path in CONTRACT.glob("*.json"))
@@ -191,4 +193,157 @@ def test_missing_lists_are_a_bellhop_failure(
 ) -> None:
     with pytest.raises(CallboardError) as caught:
         parser(payload)
+    assert caught.value.code == "bellhop_failed"
+
+
+def test_parse_configured_agent_reads_contract_fixture() -> None:
+    payload = _load("agents.json")
+    assert parse_configured_agent(payload, "enki") == ConfiguredAgent(
+        "enki", "2e2042a9-937c-4e03-ba25-74b5ba14a58f", ("scribe",)
+    )
+    assert parse_configured_agent(payload, "nanna") == ConfiguredAgent("nanna", None)
+    assert parse_configured_agent(payload, "scribe") is None
+    assert parse_configured_agent(payload, "ghost") is None
+    assert parse_configured_agent(payload, "Nanna") is None
+    assert parse_configured_agent(payload, "nann") is None
+
+
+@pytest.mark.parametrize(
+    ("binding", "expected_session"),
+    [
+        (None, None),
+        ({"state": "starting", "session_id": None, "cause": "launch", "detail": None}, None),
+        (
+            {"state": "starting", "session_id": "sess-start", "cause": "launch", "detail": None},
+            "sess-start",
+        ),
+        (
+            {"state": "live", "session_id": "sess-live", "cause": "bind", "detail": None},
+            "sess-live",
+        ),
+        (
+            {"state": "failed", "session_id": None, "cause": "launch", "detail": "start failed"},
+            None,
+        ),
+        (
+            {
+                "state": "failed",
+                "session_id": "sess-failed",
+                "cause": "launch",
+                "detail": "start failed",
+            },
+            "sess-failed",
+        ),
+    ],
+)
+def test_parse_configured_agent_accepts_documented_bindings(
+    binding: dict[str, object] | None, expected_session: str | None
+) -> None:
+    payload: dict[str, object] = {
+        "schema_version": 1,
+        "status": "ok",
+        "warnings": [],
+        "agents": [{"agent": "nanna", "harness": "codex", "configured": True, "binding": binding}],
+    }
+    assert parse_configured_agent(payload, "nanna") == ConfiguredAgent("nanna", expected_session)
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {"warnings": ["cannot start the drainer: denied"], "agents": []},
+        {"warnings": ["incomplete"], "agents": []},
+        {"agents": []},
+        {"warnings": None, "agents": []},
+        {"warnings": [], "agents": None},
+        {
+            "warnings": [],
+            "agents": [
+                {"agent": "nanna", "harness": "codex", "configured": True, "binding": None},
+                {"agent": "nanna", "harness": "codex", "configured": True, "binding": None},
+            ],
+        },
+        {
+            "warnings": [],
+            "agents": [
+                {"agent": "nanna", "harness": "codex", "configured": True, "binding": None},
+                {"agent": "enki", "harness": "claude", "configured": True, "binding": None},
+                {"agent": "enki", "harness": "claude", "configured": True, "binding": None},
+            ],
+        },
+        {
+            "warnings": [],
+            "agents": [
+                {"agent": "nanna", "harness": "codex", "configured": True, "binding": None},
+                {"agent": "orphan", "harness": "claude", "configured": False, "binding": None},
+            ],
+        },
+        {
+            "warnings": [],
+            "agents": [
+                {"agent": "nanna", "harness": "codex", "configured": "true", "binding": None}
+            ],
+        },
+        {
+            "warnings": [],
+            "agents": [{"agent": "nanna", "harness": "codex", "configured": 1, "binding": None}],
+        },
+        {"warnings": [], "agents": [{"agent": "nanna", "harness": "codex", "configured": True}]},
+        {
+            "warnings": [],
+            "agents": [{"agent": "nanna", "harness": "", "configured": True, "binding": None}],
+        },
+        {
+            "warnings": [],
+            "agents": [{"agent": "nanna", "harness": 7, "configured": True, "binding": None}],
+        },
+        {
+            "warnings": [],
+            "agents": [
+                {
+                    "agent": "nanna",
+                    "harness": "codex",
+                    "configured": True,
+                    "binding": {"state": "starting"},
+                }
+            ],
+        },
+        {
+            "warnings": [],
+            "agents": [
+                {
+                    "agent": "nanna",
+                    "harness": "codex",
+                    "configured": True,
+                    "binding": {"state": "live", "session_id": None},
+                }
+            ],
+        },
+        {
+            "warnings": [],
+            "agents": [
+                {
+                    "agent": "nanna",
+                    "harness": "codex",
+                    "configured": True,
+                    "binding": {"state": "failed", "session_id": ""},
+                }
+            ],
+        },
+        {
+            "warnings": [],
+            "agents": [
+                {
+                    "agent": "nanna",
+                    "harness": "codex",
+                    "configured": True,
+                    "binding": {"state": "unknown", "session_id": None},
+                }
+            ],
+        },
+    ],
+)
+def test_parse_configured_agent_rejects_unusable_evidence(payload: dict[str, object]) -> None:
+    with pytest.raises(CallboardError) as caught:
+        parse_configured_agent(payload, "nanna")
     assert caught.value.code == "bellhop_failed"

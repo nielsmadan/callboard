@@ -9,13 +9,14 @@ from callboard import bellhop_client
 from callboard.bellhop_client import Caller, caller_for
 from callboard.errors import CallboardError
 from callboard.identity import (
+    configured_agent,
     resolve_caller,
     route_of,
     validate_handle,
     validate_target,
     whoami,
 )
-from callboard.models import BellhopSession
+from callboard.models import BellhopSession, ConfiguredAgent
 from callboard.store import join_participant, open_store
 from helpers import FakeBellhop
 
@@ -296,3 +297,64 @@ def test_inventory_call_cap_preserves_ordinary_send_timeout(
     bellhop_client.call(caller, ["agents"], now=lambda: 99.0, worst=0)
     bellhop_client.call(caller, ["send"], now=lambda: 99.0)
     assert observed == [1.0, 10.0]
+
+
+def test_configured_agent_uses_read_only_inventory(
+    bellhop: FakeBellhop, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bellhop.replay("agents", "agents.json")
+    assert configured_agent(_bell(os.environ), "nanna") == ConfiguredAgent("nanna", None)
+    assert configured_agent(_bell(os.environ), "enki") == ConfiguredAgent(
+        "enki", ENKI_SESSION, ("scribe",)
+    )
+    assert configured_agent(_bell(os.environ), "scribe") is None
+    assert configured_agent(_bell(os.environ), "ghost") is None
+    assert bellhop.calls() == [["agents", "--json", "--read-only"]] * 4
+
+    observed: list[float] = []
+    real_call = bellhop_client.call
+
+    def capture(
+        caller: Caller,
+        arguments: list[str],
+        *,
+        worst: float = bellhop_client.COMMAND_SECONDS,
+    ) -> bellhop_client.Reply:
+        observed.append(worst)
+        return real_call(caller, arguments, worst=worst)
+
+    monkeypatch.setattr("callboard.identity.call", capture)
+    assert configured_agent(_bell(os.environ), "nanna") == ConfiguredAgent("nanna", None)
+    assert observed == [0]
+
+
+def test_configured_agent_fails_closed_on_unusable_bellhop_replies(
+    bellhop: FakeBellhop, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    assert configured_agent(_bell({"PATH": str(tmp_path / "empty")}), "nanna") is None
+
+    bellhop.replay("agents", "agents.json")
+    expired = Caller(("bellhop",), os.environ, deadline=0.0, budget=10.0)
+    assert configured_agent(expired, "nanna") is None
+
+    monkeypatch.setenv("FAKE_BELLHOP_AGENTS_EXIT", "1")
+    assert configured_agent(_bell(os.environ), "nanna") is None
+    monkeypatch.delenv("FAKE_BELLHOP_AGENTS_EXIT")
+
+    monkeypatch.setenv("FAKE_BELLHOP_OLD_INVENTORY", "1")
+    assert configured_agent(_bell(os.environ), "nanna") is None
+    monkeypatch.delenv("FAKE_BELLHOP_OLD_INVENTORY")
+
+    bellhop.respond(
+        "agents",
+        {
+            "schema_version": 1,
+            "status": "error",
+            "exit_code": 5,
+            "error": {"code": "hls_unavailable", "message": "hls timed out"},
+        },
+    )
+    assert configured_agent(_bell(os.environ), "nanna") is None
+
+    bellhop.behave(raw="not-json")
+    assert configured_agent(_bell(os.environ), "nanna") is None

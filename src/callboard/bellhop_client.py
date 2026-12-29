@@ -12,7 +12,13 @@ from typing import Literal, cast, get_args
 
 from callboard.codes import HLS_UNAVAILABLE_EXIT, NOT_FOUND_EXIT
 from callboard.errors import CallboardError
-from callboard.models import BellhopMessage, BellhopSession, LiveSession, PingState
+from callboard.models import (
+    BellhopMessage,
+    BellhopSession,
+    ConfiguredAgent,
+    LiveSession,
+    PingState,
+)
 from callboard.text import shortened
 
 STATES: frozenset[str] = frozenset(get_args(PingState.__value__))
@@ -403,6 +409,50 @@ def parse_configured_agents(payload: Mapping[str, object]) -> frozenset[str]:
     return frozenset(
         str(row["agent"]) for row in _inventory_rows(payload, "agents") if row["configured"]
     )
+
+
+def parse_configured_agent(payload: Mapping[str, object], name: str) -> ConfiguredAgent | None:
+    if payload.get("warnings") != []:
+        raise CallboardError("incomplete bellhop agents inventory", code="bellhop_failed")
+    parse_agent_inventory(payload)
+    names: set[str] = set()
+    by_session: dict[str, list[str]] = {}
+    matched_session: str | None = None
+    matched = False
+    for row in _inventory_rows(payload, "agents"):
+        agent = str(row["agent"])
+        if agent in names:
+            raise CallboardError("duplicate bellhop agent", code="bellhop_failed")
+        names.add(agent)
+        harness = row.get("harness")
+        if harness is not None and (not isinstance(harness, str) or not harness):
+            raise CallboardError(
+                "bellhop agents returned an invalid harness", code="bellhop_failed"
+            )
+        binding = row["binding"]
+        if binding is None and row["configured"] is False:
+            raise CallboardError("unconfigured agent has no binding", code="bellhop_failed")
+        session_id: str | None = None
+        if binding is not None:
+            if not isinstance(binding, dict) or "session_id" not in binding:
+                raise CallboardError("bellhop binding has no session_id", code="bellhop_failed")
+            raw_session = binding.get("session_id")
+            if raw_session is not None and (not isinstance(raw_session, str) or not raw_session):
+                raise CallboardError("invalid configured session", code="bellhop_failed")
+            session_id = raw_session
+            if session_id is not None:
+                by_session.setdefault(session_id, []).append(agent)
+        if agent == name and row["configured"] is True:
+            matched = True
+            matched_session = session_id
+    if not matched:
+        return None
+    aliases = (
+        tuple(sorted(alias for alias in by_session.get(matched_session, ()) if alias != name))
+        if matched_session is not None
+        else ()
+    )
+    return ConfiguredAgent(name, matched_session, aliases)
 
 
 def has_unconfigured_unbound_agent(payload: Mapping[str, object]) -> bool:

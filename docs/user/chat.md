@@ -20,6 +20,13 @@ sent cb_dbbca99744aa to @nanna
 
 - A direct message rings the recipient at bellhop's `idle` level: it arrives when their current
   turn ends, and a stopped bellhop agent is woken for it.
+- If a local direct-message recipient has not joined callboard yet, `dm` checks
+  `bellhop agents --json --read-only` and admits an exact, unambiguous `configured: true` agent
+  (even with a `null` binding) under that handle and route when storing the message. Existing
+  participants, pruned handles, qualified peers, sender admission, screening, reply and attachment
+  checks, and route collisions are preserved; unusable bellhop evidence fails closed, rejected
+  requests leave no new participant, `--no-ping` stores without waking, and a later
+  `callboard join <handle>` sees the same message.
 - `--now` interrupts the recipient mid-turn. Use it only when waiting would do harm.
 - `--no-ping` stores the message without ringing.
 - Without TEXT, or with `-` as TEXT, the text is read from stdin. An empty message is refused

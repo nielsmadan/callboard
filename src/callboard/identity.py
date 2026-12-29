@@ -13,6 +13,7 @@ from callboard.bellhop_client import (
     listed_agent_bindings,
     parse_agent_inventory,
     parse_agents,
+    parse_configured_agent,
     parse_configured_agents,
     parse_live_sessions,
     parse_session_inventory,
@@ -25,13 +26,14 @@ from callboard.bellhop_client import (
 )
 from callboard.codes import USAGE_EXIT
 from callboard.errors import CallboardError
-from callboard.models import BellhopSession, LiveSession, Participant
+from callboard.models import BellhopSession, ConfiguredAgent, LiveSession, Participant
 from callboard.refs import validate_handle, validate_target
 from callboard.store import participant, participants_with_route
 
 __all__ = [
     "JOIN_HINT",
     "caller_session",
+    "configured_agent",
     "contact_inventory",
     "identity_source",
     "join_whoami",
@@ -86,6 +88,17 @@ def join_whoami(caller: Caller) -> tuple[BellhopSession, str | None]:
 
 def live_routes(caller: Caller) -> frozenset[str]:
     return parse_sessions(_bellhop("sessions", caller)) | parse_agents(_bellhop("agents", caller))
+
+
+def configured_agent(caller: Caller, handle: str) -> ConfiguredAgent | None:
+    try:
+        reply = call(caller, ["agents", "--json", "--read-only"], worst=0)
+        if reply.exit_code:
+            return None
+        payload = require_ok(reply, "agents")
+        return parse_configured_agent(payload, handle)
+    except CallboardError:
+        return None
 
 
 def route_inventory(caller: Caller) -> tuple[set[str], set[str], bool, list[str]]:

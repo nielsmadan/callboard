@@ -17,11 +17,12 @@ from callboard.conversations import (
 )
 from callboard.errors import CallboardError
 from callboard.group_store import CALLER_CAN_READ_POST, GROUP_POST_JOINS, VISIBLE_THREAD
-from callboard.mentions import broadcast, mentioned, with_broadcast
+from callboard.mentions import BROADCASTS, broadcast, mentioned, with_broadcast
 from callboard.models import (
     MAX_SEQ,
     Attachment,
     AuditOutcome,
+    ConfiguredAgent,
     Conversation,
     Delivered,
     Delivery,
@@ -45,6 +46,7 @@ from callboard.receipts import (
     ring_level,
 )
 from callboard.store import (
+    admit_dm_participant,
     away_of,
     durable_write,
     insert_audit,
@@ -227,24 +229,27 @@ def insert_delivery(
 def send_direct(
     conn: sqlite3.Connection,
     draft: Message,
-    recipient: str,
+    recipient: str | ConfiguredAgent,
     attachments: Sequence[Attachment] = (),
     *,
     ringing: Ringing,
     flag: AuditOutcome | None = None,
 ) -> Delivered:
+    handle = recipient.handle if isinstance(recipient, ConfiguredAgent) else recipient
     with write(conn):
-        require_participants(conn, [recipient])
-        conversation_id = ensure_dm(conn, draft.sender, recipient, draft.created_at)
+        if isinstance(recipient, ConfiguredAgent):
+            admit_dm_participant(conn, recipient, draft.created_at, reserved=handle in BROADCASTS)
+        require_participants(conn, [handle])
+        conversation_id = ensure_dm(conn, draft.sender, handle, draft.created_at)
         check_parent(conn, draft.parent_id, conversation_id, caller=draft.sender)
-        tagged = mentioned(draft.body, [recipient], draft.sender)
+        tagged = mentioned(draft.body, [handle], draft.sender)
         root = thread_root(conn, draft.parent_id)
-        audience = thread_audience(conn, root, [recipient], tagged=tagged, follow_by_default=True)
+        audience = thread_audience(conn, root, [handle], tagged=tagged, follow_by_default=True)
         level = attended(
             "dm",
-            attention_of(conn, conversation_id, [recipient])[recipient],
+            attention_of(conn, conversation_id, [handle])[handle],
             requested=ring_level(now=ringing.now),
-            mentioned=bool(tagged) or recipient in audience.followers,
+            mentioned=bool(tagged) or handle in audience.followers,
             silenced=ringing.silenced,
         )
         receivers = sorted(audience.receivers)
@@ -252,7 +257,7 @@ def send_direct(
             conn,
             replace(draft, conversation_id=conversation_id, thread_id=root),
             attachments,
-            {handle: ping_for(level, route_of_handle(conn, handle)) for handle in receivers},
+            {name: ping_for(level, route_of_handle(conn, name)) for name in receivers},
             flag,
         )
         away = away_of(conn, receivers, draft.created_at)
