@@ -145,7 +145,11 @@ def _bound(
         raise CallboardError(f"{flag}: no message {message_id}", code="message_not_found")
     seq, conversation_id = found
     require_message(conn, message_id, caller)
-    if within is not None and conversation_id != within:
+    if (
+        within is not None
+        and within != conversation_id
+        and canonical_id(conn, within) != conversation_id
+    ):
         raise CallboardError(
             f"{flag}: {message_id} is in another conversation ({conversation_id})", code="usage"
         )
@@ -251,10 +255,11 @@ def search(args: argparse.Namespace, runtime: Runtime) -> int:
     me = caller.handle
     ids = [hit.message.message.id for hit in hits]
     footer = [_more_hint(args, ids[-1], ids[0])] if more else []
-    payload = ok_payload(
-        {"matches": [search_json(hit, me, needle=args.query) for hit in hits], "more": more}
-    )
-    emit(payload, [*search_lines(hits, me, needle=args.query), *footer], json_mode=args.json)
+    if args.json:
+        found = [search_json(hit, me, needle=args.query) for hit in hits]
+        emit(ok_payload({"matches": found, "more": more}), [], json_mode=True)
+    else:
+        emit({}, [*search_lines(hits, me, needle=args.query), *footer], json_mode=False)
     return 0
 
 
@@ -287,12 +292,15 @@ def _show_messages(
         lines.extend((SCREENING_SUBJECT_WARNING, f"subject: {one_line(conversation.subject)}"))
         if args.json:
             diagnostic(SCREENING_SUBJECT_WARNING)
-    fields["messages"] = messages_json(items, files, directory, listing.threads)
+    if args.json:
+        fields["messages"] = messages_json(items, files, directory, listing.threads)
+        emit(ok_payload(fields, warnings), [], json_mode=True)
+        return 0
     empty = "no unread messages" if args.command == "read" else "no messages"
     shown = messages_lines(items, files, directory, listing.threads)
     lines.extend(shown or [f"{empty} in {label}"])
     lines.extend(listing.footer)
-    emit(ok_payload(fields, warnings), lines, json_mode=args.json)
+    emit({}, lines, json_mode=False)
     return 0
 
 
@@ -355,11 +363,11 @@ def history(args: argparse.Namespace, runtime: Runtime) -> int:
         ref = parse_ref(args.ref, caller.handle)
         if isinstance(ref, ConversationRef):
             shown = ref.conversation_id
-            conversation_id, anchor = canonical_id(conn, shown), None
+            anchor = None
         else:
             where, found = require_message(conn, ref.message_id, caller.handle)
-            shown, conversation_id, anchor = where.id, where.id, found.id
-        filters = _filters(conn, args, caller.handle, conversation_id)
+            shown, anchor = where.id, found.id
+        filters = _filters(conn, args, caller.handle, shown)
         conversation, items, more = history_of(
             conn, shown, args.limit, caller.handle, filters, anchor=anchor
         )

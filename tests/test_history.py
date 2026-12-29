@@ -1,9 +1,12 @@
 import os
 import shlex
+import sqlite3
 from contextlib import closing
+from pathlib import Path
 
 import pytest
 
+from callboard.groups import rename_group
 from callboard.messages import history
 from callboard.models import MessageFilter
 from callboard.paths import store_path
@@ -285,3 +288,94 @@ def test_since_must_be_earlier_than_a_before_day(cb: Callboard, before: str) -> 
         "--as", "nanna", "history", "group:ops", "--since", "2026-12-01", "--before", before
     )
     assert (result.code, "--since 2026-12-01 must be earlier" in result.err) == (2, True)
+
+
+def _unused(*_args: object, **_kwargs: object) -> object:
+    raise AssertionError("built the view that is not printed")
+
+
+@pytest.mark.parametrize(
+    ("command", "empty"),
+    [
+        (("history", "@enki"), None),
+        (("read", "@enki"), "no unread messages in @enki\n"),
+        (("read", "cb_000000000001", "--peek"), None),
+        (("thread", "cb_000000000001", "--peek"), None),
+    ],
+)
+def test_a_listing_builds_only_the_requested_view(
+    cb: Callboard, monkeypatch: pytest.MonkeyPatch, command: tuple[str, ...], empty: str | None
+) -> None:
+    with monkeypatch.context() as patch:
+        patch.setattr("callboard.cli.reading.messages_lines", _unused)
+        listed = cb("--as", "nanna", *command, *(("--peek",) if empty else ()), "--json")
+    assert (listed.code, listed.err) == (0, "")
+    assert [item["body"] for item in listed.json()["messages"]] == ["first line\nsecond line"]
+
+    monkeypatch.setattr("callboard.cli.reading.messages_json", _unused)
+    text = cb("--as", "nanna", *command)
+    assert (text.code, text.err) == (0, "")
+    assert text.out.startswith(
+        "cb_000000000001  2026-11-14T09:00:00Z  enki: first line\n  second line\n"
+    )
+    if empty is not None:
+        assert cb("--as", "nanna", *command) == (0, empty, "")
+
+
+@pytest.fixture
+def statements(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    traced: list[str] = []
+
+    def traced_store(path: Path) -> sqlite3.Connection:
+        conn = open_store(path)
+        conn.set_trace_callback(traced.append)
+        return conn
+
+    monkeypatch.setattr("callboard.cli.context.open_store", traced_store)
+    return traced
+
+
+@pytest.fixture
+def renamed(pages: list[str]) -> list[str]:
+    with closing(open_store(store_path(os.environ))) as conn:
+        rename_group(conn, "group:pages", "enki", "book")
+    return pages
+
+
+def test_history_without_message_bounds_resolves_the_conversation_once(
+    cb: Callboard, renamed: list[str], statements: list[str]
+) -> None:
+    dates = ("--since", "2026-11-14", "--before", "2026-11-15")
+    for ref in ("group:book", "group:pages"):
+        for bounds in ((), dates):
+            statements.clear()
+            result = cb("--as", "nanna", "history", ref, "--limit", "3", *bounds)
+            assert shown_ids(result.out) == renamed[-3:]
+            lookups = [
+                sql for sql in statements if sql.endswith(f"conversations WHERE id = '{ref}'")
+            ]
+            assert len(lookups) == 1
+            assert statements.count("BEGIN") == 1
+
+
+def test_message_bounds_under_a_former_name_use_the_current_conversation(
+    cb: Callboard, renamed: list[str]
+) -> None:
+    bounds = ("--after", renamed[4], "--before", renamed[8])
+    for ref in ("group:pages", "group:book", renamed[0]):
+        result = cb("--as", "nanna", "history", ref, *bounds)
+        assert shown_ids(result.out) == renamed[5:8]
+
+    refused = cb("--as", "nanna", "history", "group:pages", "--before", "cb_000000000001")
+    assert refused == (
+        2,
+        "",
+        "callboard: --before: cb_000000000001 is in another conversation (dm:enki:nanna)\n",
+    )
+
+
+def test_a_bad_bound_is_reported_before_an_unknown_conversation(cb: Callboard) -> None:
+    unknown = ("--as", "nanna", "history", "group:nowhere")
+    bad = (*unknown, "--before", "cb_000000000001", "--after", "cb_0123456789ab")
+    assert "--before: cb_000000000001 is in another conversation" in cb(*bad).err
+    assert cb(*unknown) == (3, "", "callboard: no conversation group:nowhere\n")
