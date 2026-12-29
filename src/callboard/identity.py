@@ -353,6 +353,7 @@ def reclaimable(
 ) -> bool | None:
     if (
         claimant.agent is not None
+        or harness not in NATIVE_HARNESSES
         or not _native_id(old_route)
         or not _native_id(claimant.session_id)
     ):

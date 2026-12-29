@@ -360,9 +360,9 @@ def reclaim_session_harnesses(payload: Mapping[str, object]) -> dict[str, str]:
     harnesses: dict[str, str] = {}
     for session, row in zip(sessions, rows, strict=True):
         harness = row.get("harness")
-        if not isinstance(harness, str) or harness not in NATIVE_HARNESSES:
+        if not isinstance(harness, str) or not harness or harness != harness.strip():
             raise CallboardError(
-                "bellhop sessions returned an unsupported harness", code="bellhop_failed"
+                "bellhop sessions returned an invalid harness", code="bellhop_failed"
             )
         harnesses[session.session_id] = harness
     return harnesses
