@@ -1699,6 +1699,25 @@ def test_message_views_distinguish_real_deletions_from_sender_lookalikes(
     assert f"#2  {expected_fake}" in admin_hist
 
 
+def test_a_deleted_match_is_previewed_in_the_body_each_view_shows(
+    cb: Callboard, screened: FakeBellhop
+) -> None:
+    sent = send(cb, "dm", "nanna", CANARY)
+    assert operator(cb, sent, "a" * 200 + " note " + "b" * 200).code == 0
+
+    def previews(query: str) -> tuple[str, str]:
+        [match] = cb("--as", "nanna", "search", query, "--json").json()["matches"]
+        text = cb("--as", "nanna", "search", query).out
+        return match["preview"], text.removesuffix("\n").partition("  enki: ")[2]
+
+    window = "…" + "a" * 29 + " note " + "b" * 103 + "…"
+    assert previews("note") == (window, window)
+    start = f"by the local operator at {CLOCK}: "
+    listed, shown = previews("deleted]\nby")
+    assert listed.startswith(f"[deleted]\\n{start}aaa")
+    assert shown.startswith(f"{start}aaa")
+
+
 def test_search_distinguishes_real_deletions_from_lookalikes_and_mail_spoofs(
     cb: Callboard, screened: FakeBellhop
 ) -> None:
