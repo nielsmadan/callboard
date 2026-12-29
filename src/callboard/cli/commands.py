@@ -58,6 +58,7 @@ from callboard.store import (
     away_of,
     claim_native_session,
     end_away,
+    exact_opencode_handles,
     join_participant,
     open_readonly,
     open_store,
@@ -321,8 +322,10 @@ def away(args: argparse.Namespace, runtime: Runtime) -> int:
             attempt = draft_of(f"away:{caller.handle}", caller.handle, note, None, runtime)
             screen_text(conn, attempt, [], config, runtime, "away note")
         set_away(conn, state)
+        exact_opencode = exact_opencode_handles(conn, [caller.handle])
+    rings = "suppressed, not held," if exact_opencode else "held"
     ends = "until it ends or you run" if until else "until you run"
-    line = f"{caller.handle} is {away_status(state)}; your rings are held {ends}: callboard back"
+    line = f"{caller.handle} is {away_status(state)}; your rings are {rings} {ends}: callboard back"
     emit(ok_payload({"away": away_json(state)}), [line], json_mode=args.json)
     return 0
 
