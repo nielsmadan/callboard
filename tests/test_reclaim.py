@@ -8,7 +8,7 @@ import pytest
 
 from callboard import bellhop_client, identity
 from callboard.errors import CallboardError
-from callboard.models import RosterEntry
+from callboard.models import BellhopSession, RosterEntry
 from callboard.paths import config_path, store_path
 from callboard.store import (
     MIGRATIONS,
@@ -617,3 +617,127 @@ def test_final_inventory_success_after_deadline_does_not_reclaim(
     assert (result.code, result.json()["error"]["code"]) == (1, "handle_taken")
     assert limits == [0, 0]
     assert rows("SELECT handle, route FROM participants ORDER BY handle") == before
+
+
+@pytest.mark.parametrize(
+    ("session_id", "harness"),
+    [("ses_example", "opencode"), ("fut_123", "future-harness")],
+)
+def test_reclaim_session_harnesses_accepts_unrelated_well_formed_harnesses(
+    session_id: str, harness: str
+) -> None:
+    payload = {
+        "schema_version": 1,
+        "status": "ok",
+        "warnings": [],
+        "sessions": [
+            {"session_id": NEW, "agent": None, "harness": "pi", "reachable": True},
+            {"session_id": session_id, "agent": None, "harness": harness, "reachable": True},
+        ],
+    }
+    assert bellhop_client.reclaim_session_harnesses(payload) == {
+        NEW: "pi",
+        session_id: harness,
+    }
+
+
+@pytest.mark.parametrize(
+    "extra_row",
+    [
+        {"session_id": "ses_example", "agent": None, "harness": "opencode", "reachable": True},
+        {"session_id": "fut_123", "agent": None, "harness": "future-harness", "reachable": True},
+    ],
+)
+def test_unrelated_new_harness_session_leaves_reclaim_working(
+    cb: Callboard, inventory: FakeBellhop, extra_row: dict[str, Any]
+) -> None:
+    configure()
+    enroll("desk", OLD)
+    sessions = json.loads((Path(__file__).parent / "contract" / "sessions.json").read_text())
+    sessions["sessions"].append(extra_row)
+    inventory.respond("sessions", sessions)
+    result = cb("join", "desk", "--json")
+    assert (result.code, result.json()["participant"]["route"]) == (0, NEW)
+    assert result.json()["previous"]["route"] == OLD
+
+
+@pytest.mark.parametrize(
+    "extra_rows",
+    [
+        [{"session_id": OLD, "agent": None, "harness": "opencode", "reachable": False}],
+        [{"session_id": "ses_example", "agent": OLD, "harness": "opencode", "reachable": True}],
+        [{"session_id": "ses_example", "agent": NEW, "harness": "opencode", "reachable": True}],
+        [{"session_id": NEW, "agent": None, "harness": "opencode", "reachable": True}],
+        [
+            {"session_id": "ses_dup", "agent": None, "harness": "opencode", "reachable": True},
+            {
+                "session_id": "ses_dup",
+                "agent": None,
+                "harness": "future-harness",
+                "reachable": True,
+            },
+        ],
+        [{"session_id": "ses_bad", "agent": None, "reachable": True}],
+        [{"session_id": "ses_bad", "agent": None, "harness": None, "reachable": True}],
+        [{"session_id": "ses_bad", "agent": None, "harness": "", "reachable": True}],
+        [{"session_id": "ses_bad", "agent": None, "harness": "   ", "reachable": True}],
+        [{"session_id": "ses_bad", "agent": None, "harness": " opencode ", "reachable": True}],
+        [{"session_id": "ses_bad", "agent": None, "harness": 42, "reachable": True}],
+        [{"session_id": "ses_bad", "harness": "opencode", "reachable": True}],
+    ],
+)
+def test_new_harness_collisions_and_malformed_rows_refuse_reclaim(
+    cb: Callboard, inventory: FakeBellhop, extra_rows: list[dict[str, Any]]
+) -> None:
+    configure()
+    enroll("desk", OLD)
+    sessions = json.loads((Path(__file__).parent / "contract" / "sessions.json").read_text())
+    sessions["sessions"].extend(extra_rows)
+    inventory.respond("sessions", sessions)
+    before = rows("SELECT handle, kind, route, pruned_at FROM participants")
+    result = cb("join", "desk", "--json")
+    assert (result.code, result.json()["error"]["code"]) == (1, "handle_taken")
+    assert rows("SELECT handle, kind, route, pruned_at FROM participants") == before
+
+
+@pytest.mark.parametrize(
+    ("session_id", "harness"),
+    [(NEW, "opencode"), ("ses_example", "opencode"), (NEW, "future-harness")],
+)
+def test_unsupported_claimant_harness_cannot_reclaim_or_claim_native(
+    cb: Callboard, inventory: FakeBellhop, session_id: str, harness: str
+) -> None:
+    configure()
+    enroll("desk", OLD)
+    sessions = json.loads((Path(__file__).parent / "contract" / "sessions.json").read_text())
+    sessions["sessions"] = [row for row in sessions["sessions"] if row["session_id"] != session_id]
+    sessions["sessions"].append(
+        {"session_id": session_id, "agent": None, "harness": harness, "reachable": True}
+    )
+    inventory.respond(
+        "whoami",
+        {
+            "schema_version": 1,
+            "status": "ok",
+            "warnings": [],
+            "session": {"session_id": session_id, "agent": None, "harness": harness},
+        },
+    )
+    inventory.respond("sessions", sessions)
+    result = cb("join", "desk", "--json")
+    assert (result.code, result.json()["error"]["code"]) == (1, "handle_taken")
+    assert rows("SELECT route FROM participants WHERE handle = 'desk'") == [(OLD,)]
+
+    native = cb("join", "other", "--native-session", session_id, "--json")
+    assert (native.code, native.json()["error"]["code"]) == (3, "identity_not_found")
+    assert rows("SELECT handle FROM participants WHERE handle = 'other'") == []
+
+
+def test_reclaimable_rejects_unsupported_claimant_harness_directly(
+    inventory: FakeBellhop,
+) -> None:
+    caller = bellhop_client.caller_for(("bellhop",), os.environ, 20.0)
+    claimant = BellhopSession(NEW, None)
+    assert identity.reclaimable(caller, "desk", OLD, claimant, "opencode") is False
+    assert identity.reclaimable(caller, "desk", OLD, claimant, "future-harness") is False
+    assert inventory.calls() == []

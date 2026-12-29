@@ -1265,3 +1265,75 @@ def test_first_dm_admitted_agent_autojoins_with_same_handle_receipt_and_away_ret
     read_held = cb("read", "@sender", "--json")
     assert read_held.code == 0
     assert [m["body"] for m in read_held.json()["messages"]] == ["held while away"]
+
+
+@pytest.mark.parametrize(
+    "extra_row",
+    [
+        {"session_id": "ses_example", "agent": None, "harness": "opencode", "reachable": True},
+        {"session_id": "fut_123", "agent": None, "harness": "future-harness", "reachable": True},
+    ],
+)
+def test_autojoin_reclaims_with_unrelated_new_harness_session(
+    tmp_path: Path, bellhop: FakeBellhop, cb: Callboard, extra_row: dict[str, Any]
+) -> None:
+    bellhop.replay("whoami", "whoami-no-agent.json")
+    sessions = json.loads((Path(__file__).parent / "contract" / "sessions.json").read_text())
+    sessions["sessions"].append(extra_row)
+    bellhop.respond("sessions", sessions)
+    bellhop.replay("agents", "agents.json")
+    repo = _init_repo(tmp_path / "app")
+    with closing(open_store(store_path(os.environ))) as conn:
+        join_participant(conn, "app", "agent", OLD_NATIVE, CLOCK, Session(native_route=OLD_NATIVE))
+    _write_config('auto_reclaim_handles = ["app"]\n[autojoin]\nwait_seconds = 0\n')
+    result = cb("autojoin", "--cwd", str(repo), "--no-group", "--json")
+    assert result.code == 0
+    assert result.json()["outcome"] == "joined"
+    assert result.json()["handle"] == "app"
+    assert result.json()["route"] == UNNAMED_SESSION
+
+
+@pytest.mark.parametrize(
+    ("claimant_harness", "extra_rows"),
+    [
+        (
+            "codex",
+            [{"session_id": OLD_NATIVE, "agent": None, "harness": "opencode", "reachable": False}],
+        ),
+        ("codex", [{"session_id": "ses_bad", "agent": None, "harness": "", "reachable": True}]),
+        ("opencode", []),
+    ],
+)
+def test_autojoin_does_not_reclaim_on_new_harness_collision_malformed_or_unsupported_claimant(
+    tmp_path: Path,
+    bellhop: FakeBellhop,
+    cb: Callboard,
+    claimant_harness: str,
+    extra_rows: list[dict[str, Any]],
+) -> None:
+    sessions = json.loads((Path(__file__).parent / "contract" / "sessions.json").read_text())
+    for row in sessions["sessions"]:
+        if row["session_id"] == UNNAMED_SESSION:
+            row["harness"] = claimant_harness
+    sessions["sessions"].extend(extra_rows)
+    bellhop.respond(
+        "whoami",
+        {
+            "schema_version": 1,
+            "status": "ok",
+            "warnings": [],
+            "session": {"session_id": UNNAMED_SESSION, "agent": None, "harness": claimant_harness},
+        },
+    )
+    bellhop.respond("sessions", sessions)
+    bellhop.replay("agents", "agents.json")
+    repo = _init_repo(tmp_path / "app")
+    with closing(open_store(store_path(os.environ))) as conn:
+        join_participant(conn, "app", "agent", OLD_NATIVE, CLOCK, Session(native_route=OLD_NATIVE))
+    _write_config('auto_reclaim_handles = ["app"]\n[autojoin]\nwait_seconds = 0\n')
+    result = cb("autojoin", "--cwd", str(repo), "--no-group", "--json")
+    assert result.code == 0
+    assert result.json()["outcome"] == "joined"
+    assert result.json()["handle"] == "app-2"
+    assert result.json()["route"] == UNNAMED_SESSION
+    assert rows("SELECT route FROM participants WHERE handle = 'app'") == [(OLD_NATIVE,)]
