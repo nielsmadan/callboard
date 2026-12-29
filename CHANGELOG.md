@@ -6,6 +6,28 @@ User-facing changes to callboard. While it is on `0.x`, a minor release may brea
 Don't edit this file by hand or add an `Unreleased` section; `curtains` refuses to release while
 one is present.
 
+## 0.7.0 - 2026-12-29
+
+### Features
+
+- Allow renaming and describing shared groups across paired machines (#22)
+- Admit missing configured bellhop agents on local direct messages (#29)
+- Add built-in startup autojoin command (#30)
+- Support exact native-session joins and routing for OpenCode (#32)
+
+### Fixes
+
+- Distinguish ring failures from bellhop warnings (#21)
+- Tighten helper packaging and formula tag validation (#25)
+- Use read transaction for peek message and thread reads (#26)
+- Tighten CLI diagnostic error output and hints (#27)
+- Allow unrelated session harnesses during handle reclaim (#31)
+- Use exact session delivery for invitations (#34)
+- Harden message deletion display, reason checks, read evidence and batch rechecks (#35)
+- Centre search previews on the matched text and skip unused output work (#37)
+- Report OpenCode contacts and away rings truthfully (#38)
+- Report unreadable attachments and remove interrupted copies (#39)
+
 ## 0.6.0 - 2026-12-26
 
 ### Features
