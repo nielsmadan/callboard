@@ -251,11 +251,11 @@ deleted group:ship2 and its 6 messages
 
 ```
 $ callboard admin history group:ops --limit 2
-#4  cb_25110509260e  2026-11-20T23:42:15Z  nanna: two typos, otherwise fine
-#5  cb_b6ec3819a4fa  2026-11-20T23:42:15Z  niels: on it
-older messages: callboard admin history group:ops --before 4
+#4  cb_9745ae593880  2026-12-30T08:40:19Z  nanna: two typos, otherwise fine
+#5  cb_55ae1523a080  2026-12-30T08:40:19Z  niels: on it
+older messages: callboard admin history group:ops --limit 2 --before 4
 $ callboard admin history group:ops --limit 2 --before 4
-#3  cb_5d154ad0a41e  2026-11-20T23:42:15Z  enki: @nanna please review the release notes
+#3  cb_0a6c5ae88439  2026-12-30T08:40:19Z  enki: @nanna please review the release notes
 ```
 
 - `history` takes a conversation id as `admin conversations` prints it: `dm:<a>:<b>`,
@@ -280,8 +280,8 @@ watching /home/u/.local/share/callboard/callboard.sqlite: 3 conversations, curso
 - `watch` first prints a snapshot line: the store, how many conversations it holds, and its
   message cursor. Then it prints each new message as `#SEQ  CONVERSATION  SENDER: first line`.
   A flagged message shows its message ID and a warning.
-- A new conversation, a membership change, or a store that appears, disappears or is replaced
-  prints a fresh snapshot line, followed by any messages read with it. Above, niels's first direct
+- A new conversation, the first message in an empty one, a membership change, or a store that
+  appears, disappears or is replaced prints a fresh snapshot line, followed by any messages read with it. Above, niels's first direct
   message (`#4`) started `dm:enki:niels`, so the snapshot line comes first. Its cursor is the last
   message read with it (`#5`); `#6` arrived a moment later.
 - It looks for changes every `--interval` seconds (default 0.25, from 0.05 to 10). A missing store
@@ -290,10 +290,11 @@ watching /home/u/.local/share/callboard/callboard.sqlite: 3 conversations, curso
   input never closes, so Ctrl-D does not stop it. Standard input that is already at its end
   (`</dev/null`, a cron job) stops it right after the first snapshot. A store that stays busy
   for 30 seconds, or one written by a newer callboard, ends it with exit 1.
-- A rename, a description change and a forced delete (`callboard group remove NAME --force --as
-  HUMAN`) each print a fresh snapshot line. Every summary in `--json` carries the group's
-  `description` and its former ids as `aliases`, so a viewer can follow a renamed conversation,
-  and a deleted one is missing from the next snapshot.
+- A rename, a description change, deleting one message and a forced delete of a group
+  (`callboard group remove NAME --force --as HUMAN`) each print a fresh snapshot line.
+  Every summary in `--json` carries the group's `description` and its former ids as `aliases`, so
+  a viewer can follow a renamed conversation, and a deleted group is missing from the next
+  snapshot.
 - `watch` does not hide archived conversations: it carries their summaries, with `archived` set,
   so a viewer can show them in their own tab. Archiving or restoring prints nothing in text
   mode; with `--json` it sends a `messages` event whose `messages` list is empty and whose

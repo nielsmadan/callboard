@@ -77,7 +77,7 @@ def parse_conversation_id(text: str) -> str:
     if CONVERSATION_ID.fullmatch(text) is None:
         raise CallboardError(
             f"unknown conversation id '{text}'; use group:<name>, dm:<a>:<b> or mail:<id>"
-            " as callboard admin conversations lists them",
+            " as callboard admin conversations --include-archived lists them",
             code="usage",
         )
     return text

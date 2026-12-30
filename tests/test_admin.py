@@ -403,7 +403,7 @@ def test_message_status_follows_a_renamed_group_alias(cb: Callboard) -> None:
 def test_history_text_points_at_older_messages(cb: Callboard) -> None:
     lines = (
         "#3  cb_000000000003  2026-11-14T09:00:00Z  niels (reply to cb_000000000002): on it\n"
-        "older messages: callboard admin history group:ops --before 3\n"
+        "older messages: callboard admin history group:ops --limit 1 --before 3\n"
     )
     assert cb("admin", "history", "group:ops", "--limit", "1") == (0, lines, "")
     assert cb("admin", "history", "dm:enki:nanna") == (
@@ -443,7 +443,8 @@ def test_history_of_an_unknown_conversation_is_not_found(cb: Callboard) -> None:
     assert result.code == 3
     assert result.json()["error"] == {
         "code": "conversation_not_found",
-        "message": "no conversation group:nope; callboard admin conversations lists them",
+        "message": "no conversation group:nope; callboard admin conversations"
+        " --include-archived lists them",
     }
 
 
@@ -451,7 +452,10 @@ def test_history_without_a_store_is_not_found(cb: Callboard) -> None:
     assert cb("admin", "history", "group:ops") == (
         3,
         "",
-        "callboard: no conversation group:ops; callboard admin conversations lists them\n",
+        (
+            "callboard: no conversation group:ops; callboard admin conversations"
+            " --include-archived lists them\n"
+        ),
     )
     assert Path(store()).exists() is False
 
@@ -586,7 +590,7 @@ def test_history_follows_a_former_group_name(cb: Callboard) -> None:
         [3],
     )
     assert cb("admin", "history", "group:ops", "--limit", "1").out.splitlines()[-1] == (
-        "older messages: callboard admin history group:standup --before 3"
+        "older messages: callboard admin history group:standup --limit 1 --before 3"
     )
 
 

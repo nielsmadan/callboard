@@ -84,16 +84,17 @@ def conversations(args: argparse.Namespace, runtime: Runtime) -> int:
     return 0
 
 
-def _older(conversation_id: str, found: Page) -> list[str]:
+def _older(conversation_id: str, found: Page, limit: int) -> list[str]:
     if not found.more:
         return []
-    command = f"callboard admin history {conversation_id} --before {found.messages[0].seq}"
-    return [f"older messages: {command}"]
+    command = f"callboard admin history {conversation_id} --limit {limit}"
+    return [f"older messages: {command} --before {found.messages[0].seq}"]
 
 
 def _missing_conversation(conversation_id: str) -> CallboardError:
     return CallboardError(
-        f"no conversation {conversation_id}; callboard admin conversations lists them",
+        f"no conversation {conversation_id}; callboard admin conversations"
+        " --include-archived lists them",
         code="conversation_not_found",
     )
 
@@ -126,7 +127,7 @@ def history(args: argparse.Namespace, runtime: Runtime) -> int:
     if args.before is not None:
         empty += f" before {args.before}"
     lines = admin_messages_lines(found.messages, found.files, directory) or [empty]
-    emit(ok_payload(fields), [*lines, *_older(current, found)], json_mode=args.json)
+    emit(ok_payload(fields), [*lines, *_older(current, found, args.limit)], json_mode=args.json)
     return 0
 
 

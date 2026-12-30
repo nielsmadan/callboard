@@ -660,6 +660,24 @@ def test_watch_text_lines(cb: Callboard) -> None:
 
 
 @pytest.mark.usefixtures("scenario")
+def test_text_mode_prints_a_snapshot_line_when_a_message_is_deleted(cb: Callboard) -> None:
+    lines: list[str] = []
+    script = Script(
+        ok(
+            cb,
+            "admin",
+            "delete",
+            "cb_000000000002",
+            "--no-reason",
+            "--acknowledge-operator",
+        )
+    )
+    seams = Seams(script, lines.append, file_identity, open_watched)
+    assert stream(store(), 1.0, text_formats(store()), seams) == 0
+    assert lines == [f"watching {store()}: 2 conversations, cursor 3"] * 2
+
+
+@pytest.mark.usefixtures("scenario")
 def test_watch_command_stops_when_stdin_is_closed(
     cb: Callboard, monkeypatch: pytest.MonkeyPatch
 ) -> None:

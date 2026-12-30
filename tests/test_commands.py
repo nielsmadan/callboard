@@ -1139,7 +1139,7 @@ def test_archive_errors_name_what_is_missing(cb: Callboard, ringing: FakeBellhop
         "",
         (
             "callboard: unknown conversation id '@nanna'; use group:<name>, dm:<a>:<b> or"
-            " mail:<id> as callboard admin conversations lists them\n"
+            " mail:<id> as callboard admin conversations --include-archived lists them\n"
         ),
     )
     assert cb("--as", "ghost", "archive", "group:ops") == (
