@@ -48,7 +48,7 @@ from callboard.group_wire import (
     without_parent,
 )
 from callboard.mentions import mentioned
-from callboard.messages import check_parent, insert_delivery, message
+from callboard.messages import DeliveryOptions, check_parent, insert_delivery, message
 from callboard.models import AuditOutcome, Message, Notification, Participant, RosterEntry
 from callboard.receipts import attended
 from callboard.refs import dm_id
@@ -186,7 +186,9 @@ def receive_direct(
         )
         ping = wanted if target.kind == "agent" else "none"
         pings = dict.fromkeys(audience.receivers, ping)
-        insert_delivery(conn, stored, (), pings, flag, inline_allowed=False)
+        insert_delivery(
+            conn, stored, (), pings, flag, options=DeliveryOptions(inline_allowed=False)
+        )
         record_origin(conn, direct.origin, stored.id, digest, relay_peer=peer)
 
 

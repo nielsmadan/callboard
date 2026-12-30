@@ -6,6 +6,8 @@ import pytest
 from callboard.config import (
     AutojoinConfig,
     AutojoinSkipRule,
+    AwayConfig,
+    AwayGroupRingRule,
     Config,
     Federation,
     Peer,
@@ -388,6 +390,111 @@ def test_autojoin_config_loads_settings_and_round_trips_through_security_editor(
     ],
 )
 def test_invalid_autojoin_config_is_rejected(tmp_path: Path, source: str, fragment: str) -> None:
+    path = tmp_path / "config.toml"
+    path.write_text(source)
+    with pytest.raises(CallboardError) as caught:
+        load_config(path)
+    assert (caught.value.code, caught.value.exit_code) == ("invalid_config", 2)
+    assert fragment in str(caught.value)
+
+
+def test_away_allow_group_rings_loads_and_round_trips_through_security_editor(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "config.toml"
+    path.write_text(
+        "[[away.allow_group_rings]]\n"
+        'sender = "bridge"\n'
+        'group = "topic"\n'
+        'recipient = "helper"\n\n'
+        "[[away.allow_group_rings]]\n"
+        'sender = "bridge"\n'
+        'group = "triage"\n'
+        'recipient = "worker-2"\n'
+    )
+    loaded = load_config(path)
+    assert loaded.away == AwayConfig(
+        allow_group_rings=(
+            AwayGroupRingRule(sender="bridge", group="topic", recipient="helper"),
+            AwayGroupRingRule(sender="bridge", group="triage", recipient="worker-2"),
+        )
+    )
+    original = read_config(path)
+    write_security(path, original, {"enabled": False})
+    assert load_config(path).away == loaded.away
+
+
+@pytest.mark.parametrize(
+    ("source", "fragment"),
+    [
+        ("away = true\n", "away must be a table"),
+        ("[away]\nunknown = 1\n", "unknown key 'unknown'"),
+        ("[away]\nallow_group_rings = {}\n", "away.allow_group_rings"),
+        ('[[away.allow_group_rings]]\ngroup = "topic"\nrecipient = "helper"\n', ".sender"),
+        ('[[away.allow_group_rings]]\nsender = "bridge"\nrecipient = "helper"\n', ".group"),
+        ('[[away.allow_group_rings]]\nsender = "bridge"\ngroup = "topic"\n', ".recipient"),
+        (
+            (
+                '[[away.allow_group_rings]]\nsender = "bridge"\ngroup = "topic"\n'
+                'recipient = "helper"\nextra = true\n'
+            ),
+            "unknown key 'extra'",
+        ),
+        (
+            '[[away.allow_group_rings]]\nsender = "all"\ngroup = "topic"\nrecipient = "helper"\n',
+            ".sender",
+        ),
+        (
+            (
+                '[[away.allow_group_rings]]\nsender = "peer/bridge"\ngroup = "topic"\n'
+                'recipient = "helper"\n'
+            ),
+            ".sender",
+        ),
+        (
+            (
+                '[[away.allow_group_rings]]\nsender = "bridge"\ngroup = "group:topic"\n'
+                'recipient = "helper"\n'
+            ),
+            ".group",
+        ),
+        (
+            (
+                '[[away.allow_group_rings]]\nsender = "bridge"\ngroup = "peer/topic"\n'
+                'recipient = "helper"\n'
+            ),
+            ".group",
+        ),
+        (
+            '[[away.allow_group_rings]]\nsender = "bridge"\ngroup = "topic"\nrecipient = "here"\n',
+            ".recipient",
+        ),
+        (
+            (
+                '[[away.allow_group_rings]]\nsender = "bridge"\ngroup = "topic"\n'
+                'recipient = "peer/helper"\n'
+            ),
+            ".recipient",
+        ),
+        (
+            (
+                '[[away.allow_group_rings]]\nsender = "bridge"\ngroup = "topic"\n'
+                'recipient = "bridge"\n'
+            ),
+            "sender and recipient must differ",
+        ),
+        (
+            (
+                '[[away.allow_group_rings]]\nsender = "bridge"\ngroup = "topic"\n'
+                'recipient = "helper"\n\n'
+                '[[away.allow_group_rings]]\nsender = "bridge"\ngroup = "topic"\n'
+                'recipient = "helper"\n'
+            ),
+            "duplicate rules",
+        ),
+    ],
+)
+def test_invalid_away_config_is_rejected(tmp_path: Path, source: str, fragment: str) -> None:
     path = tmp_path / "config.toml"
     path.write_text(source)
     with pytest.raises(CallboardError) as caught:

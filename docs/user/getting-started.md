@@ -110,7 +110,9 @@ with `timeout` or `--timeout`):
    session, retrying while session discovery catches up.
 5. Keeps any handle already routed to the session. If that handle is marked away and `end_away` is
    enabled (the default; `--no-back` disables it), `autojoin` runs the equivalent of
-   `callboard back` and refreshes pending rings.
+   `callboard back` and refreshes pending rings — unless the handle is configured as a `recipient`
+   under `[[away.allow_group_rings]]`, in which case `autojoin` preserves its away state on both
+   already-joined startups and startup rejoin/rebind until you run `callboard back`.
 6. Chooses a handle when the session has none:
    - A named Bellhop agent uses its sanitized agent name in any folder and never falls back to a
      numbered suffix if another participant holds it.
@@ -461,6 +463,50 @@ note = "An external launcher assigns this session's handle."
 string prefixes (`~/scratch` excludes `~/scratch/demo` but not `~/scratch2/demo`). `[[autojoin.skip]]`
 rules are evaluated in order before Git, Bellhop or Callboard lookups or writes, and the first match
 wins.
+
+The optional `[away]` table lets an operator opt in specific local group mentions to ring an away
+recipient at `idle` while every other ring to that recipient remains held:
+
+```toml
+[[away.allow_group_rings]]
+sender = "bridge"      # exact nonreserved local handle; must be an active local human at runtime
+group = "topic"        # exact current canonical local group name (no '/' or 'group:' prefix)
+recipient = "helper"   # exact nonreserved local handle; must be an active local agent with a route
+```
+
+Each `[[away.allow_group_rings]]` rule requires all three exact local names, rejects `sender ==
+recipient` and duplicate rules, and defaults to an empty list (preserving full away holding when
+unconfigured). At send time and again on pending retry (`doctor --reping`) and per-send recheck,
+Callboard allows an `idle` ring through away only when all of these hold:
+
+- The conversation is an ordinary local group (never shared or federated) whose current canonical
+  name equals `group`. Renaming the group away from `group` stops the exception immediately
+  (even when posting via the former alias); renaming it back or updating `config.toml` restores it.
+- `sender` is an active local `human` member of the group (never an agent or remote handle) and
+  `recipient` is an active local `agent` member with a route whose group attention is not `mute`.
+- The message body explicitly `@mentions` `recipient` (unmentioned posts, `@all`/`@here`
+  broadcast-only posts, and thread-follower replies without an explicit `@recipient` stay held;
+  replies with an explicit `@recipient` qualify).
+- Delivery is always `idle` (never `--now` interruption; `--now` on a non-muted exempt mention is
+  capped to `idle`, while `--now` on a muted group stays held). Direct messages, mail, remote or
+  shared groups, deletion notices, and `--no-ping` never qualify. Message screening still applies
+  normally (rejected messages are blocked; flagged messages send the warning doorbell with
+  `inline = false`).
+- Existing Bellhop `idle` wake behavior handles both live sessions and stopped configured agents
+  (`--wake`) without a separate liveness lookup. `callboard autojoin` preserves away for any
+  configured `recipient` across already-joined startups and startup rejoin/rebind; run
+  `callboard back` explicitly when you want all rings again.
+
+Limitations and rollback:
+
+- Local handles and `--as` sender labeling are not authentication: anyone running as the same local
+  OS user can send as `sender`. Keep the rule list minimal and combine it with message screening
+  when untrusted text can enter the group.
+- Already-held receipts (`ping = "hold"`) are never upgraded to `idle`. Removing a rule or breaking
+  `config.toml` fails closed on pending retry and per-send recheck.
+- This setting adds no database schema changes. To roll back to an older Callboard binary, remove
+  `[away]` / `[[away.allow_group_rings]]` from `config.toml` first because older versions reject
+  unknown config keys with `invalid_config`.
 
 Unknown configuration keys produce `invalid_config`.
 

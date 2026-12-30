@@ -185,6 +185,7 @@ class AgentJoin:
     replace_route: str | None = None
     busy_timeout: float = BUSY_TIMEOUT_SECONDS
     check_reclaim: ReclaimCheck | None = None
+    preserve_away: bool = False
 
 
 def _read_join_binding(
@@ -283,6 +284,7 @@ def join_agent(path: Path, handle: str, request: AgentJoin) -> JoinOutcome:
             reclaim_revision=reclaim_revision,
             native_route=verified_native,
             opencode_session=opencode_session,
+            preserve_away=request.preserve_away,
         )
         return join_participant(conn, handle, "agent", route, request.now, checked)
 

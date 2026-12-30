@@ -62,6 +62,7 @@ IMPORTS_ALLOWED: Mapping[str, frozenset[str]] = {
     "messages": frozenset(
         {
             "attachments",
+            "config",
             "conversations",
             "errors",
             "group_store",
@@ -115,7 +116,17 @@ IMPORTS_ALLOWED: Mapping[str, frozenset[str]] = {
         {"conversations", "errors", "mentions", "messages", "models", "receipts", "store"}
     ),
     "ping": frozenset(
-        {"bellhop_client", "config", "errors", "group_store", "models", "refs", "store", "text"}
+        {
+            "bellhop_client",
+            "config",
+            "errors",
+            "group_store",
+            "messages",
+            "models",
+            "refs",
+            "store",
+            "text",
+        }
     ),
     "observe": frozenset(
         {"attachments", "conversations", "group_store", "messages", "models", "receipts", "store"}

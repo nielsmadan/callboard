@@ -79,6 +79,7 @@ class JoinOutcome:
     previous: Participant | None
     displaced: tuple[str, ...]
     ended_away: bool = False
+    still_away: bool = False
 
     @property
     def rebound(self) -> bool:

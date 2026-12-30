@@ -12,13 +12,14 @@ from typing import Literal
 from callboard.attachments import Pruned, prune
 from callboard.bellhop_client import Caller, caller_for, executable
 from callboard.cli.presentation import diagnostic, emit
-from callboard.config import Config, Federation, load_config
+from callboard.config import Config, load_config
 from callboard.errors import CallboardError
 from callboard.identity import RouteInventory, route_inventory, validate_handle
 from callboard.jsonout import error_payload, ok_payload
 from callboard.models import Participant, Runtime
 from callboard.paths import attachments_dir, config_path, data_dir, store_path
 from callboard.ping import (
+    AwayPolicy,
     confirm_deleted,
     ring_messages,
     ring_notices,
@@ -270,18 +271,30 @@ def _epoch(stamp: str) -> float:
     return datetime.fromisoformat(stamp).timestamp()
 
 
-def _reping(runtime: Runtime, bell: Caller, federation: Federation | None) -> _RepingResult:
+def _reping(runtime: Runtime, bell: Caller, config: Config) -> _RepingResult:
     path = config_path(runtime.env)
+    away_rules = config.away.allow_group_rings
+    away_policy = AwayPolicy(
+        away_rules,
+        (lambda: load_config(path).away.allow_group_rings) if away_rules else None,
+    )
     with closing(open_store(store_path(runtime.env), check_same_thread=False)) as conn:
         now = runtime.clock()
-        count, warnings = ring_messages(conn, None, bell, now, runtime.trace)
+        count, warnings = ring_messages(
+            conn,
+            None,
+            bell,
+            now,
+            runtime.trace,
+            away=away_policy,
+        )
         warnings += confirm_deleted(conn, bell, runtime.clock())
         notices, notice_warnings = ring_notices(conn, bell, runtime.clock())
         warnings += notice_warnings
-        if federation is not None:
+        if config.federation is not None:
             remote_count, remote_warnings = ring_remote_messages(
                 conn,
-                federation,
+                config.federation,
                 bell,
                 runtime.clock(),
                 reload=lambda: load_config(path).federation,
@@ -461,7 +474,7 @@ def doctor(args: argparse.Namespace, runtime: Runtime) -> int:
             if check.status != "ok"
         ]
         if not reping_blocked:
-            reping = _reping(runtime, bell, config.federation)
+            reping = _reping(runtime, bell, config)
             warnings = reping.warnings
             failures = reping.failures
     fields: dict[str, object] = {

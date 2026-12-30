@@ -666,6 +666,14 @@ nanna      hold  pending  -
   `bellhop inbox` and never starts or interrupts the agent: `--now` and mail `--urgent` are held
   too. A ring that was still pending when the session went away is held when it is retried.
   `--no-ping`, a muted conversation and a recipient without a route still ring nothing.
+- An operator can opt in exact local human group mentions to deliver an `idle` ring through away
+  using `[[away.allow_group_rings]]` in `config.toml` (see
+  [Files and configuration](getting-started.md#files-and-configuration)). Only an explicit
+  `@recipient` mention from the configured local human `sender` in the exact current canonical
+  ordinary local `group` rings at `idle` (never `--now`, never muted, never broadcast-only,
+  unmentioned, agent-sent, DM, mail, or shared/remote). Send output still truthfully reports away
+  recipients in `away`, and `callboard autojoin` preserves away on startup for configured
+  recipients until `callboard back` runs. Local handles are not proof of identity.
 - Bellhop cannot hold a ring for a
   [verified unnamed OpenCode session](getting-started.md#join-from-an-agent-session).
   While it is away, the ring is `none` instead of `hold`, a pending ring is dropped when it is

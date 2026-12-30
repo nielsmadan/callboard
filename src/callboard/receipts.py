@@ -47,9 +47,22 @@ def attended[P: Ping](
     return "none"
 
 
-def hold_away(pings: Mapping[str, Ping], away: Collection[str]) -> dict[str, Ping]:
+def hold_away(
+    pings: Mapping[str, Ping],
+    away: Collection[str],
+    *,
+    exempt: Collection[str] = (),
+) -> dict[str, Ping]:
     return {
-        handle: "hold" if handle in away and ping != "none" else ping
+        handle: (
+            "idle"
+            if handle in exempt and ping in {"idle", "now"}
+            else "hold"
+            if ping != "none"
+            else ping
+        )
+        if handle in away
+        else ping
         for handle, ping in pings.items()
     }
 

@@ -97,6 +97,9 @@ from callboard.group_wire import (
 )
 from callboard.mentions import qualified_mentions
 from callboard.messages import (
+    NO_CONTEXT,
+    DeliveryOptions,
+    PostContext,
     broadcast_mentions,
     check_parent,
     insert_delivery,
@@ -383,15 +386,6 @@ def start_group(
             )
             _start_instance(conn, group, now)
     return created, prepared.everyone
-
-
-@dataclass(frozen=True)
-class PostContext:
-    flag: AuditOutcome | None = None
-    running_routes: frozenset[str] = frozenset()
-
-
-NO_CONTEXT = PostContext()
 
 
 @dataclass(frozen=True)
@@ -805,7 +799,7 @@ def send_to_group(
     context: PostContext = NO_CONTEXT,
 ) -> Delivered:
     wire_id = uuid.uuid4().hex
-    flag, running = context.flag, context.running_routes
+    flag = context.flag
     try:
         with durable_write(conn):
             shown = draft.conversation_id
@@ -813,12 +807,12 @@ def send_to_group(
             draft = replace(draft, conversation_id=f"group:{current_name}")
             group = current_group(conn, draft.conversation_id)
             if group is None:
-                return send_group(conn, draft, files, now=now, flag=flag, running=running)
+                return send_group(conn, draft, files, now=now, context=context)
             if group.retired:
                 raise CallboardError(f"no conversation {shown}", code="conversation_not_found")
             if not group.shared:
                 _outbound_parent(conn, group, draft)
-                result = send_group(conn, draft, files, now=now, flag=flag, running=running)
+                result = send_group(conn, draft, files, now=now, context=context)
                 remember_post(conn, draft.id, group.key.id, next_position(conn, group))
                 return result
             if files:
@@ -940,7 +934,7 @@ def _publish(
         (),
         pings,
         context.flag,
-        inline_allowed=not remote_author,
+        options=DeliveryOptions(inline_allowed=not remote_author),
     )
     remember_post(conn, stored.id, group.key.id, order)
     record_origin(

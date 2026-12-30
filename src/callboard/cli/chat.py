@@ -55,7 +55,6 @@ from callboard.groups import (
     MIXED_ATTACHMENTS,
     MembershipRequest,
     MembershipResult,
-    PostContext,
     change_group,
     describe_group,
     describe_screening_target,
@@ -76,7 +75,7 @@ from callboard.identity import (
 from callboard.jsonout import ok_payload
 from callboard.mail import MailEnvelope, addressees, reply_mail, require_mail_thread, send_mail
 from callboard.mentions import BROADCASTS, Broadcast, broadcast
-from callboard.messages import check_parent, send_direct, visible_thread_of
+from callboard.messages import PostContext, check_parent, send_direct, visible_thread_of
 from callboard.models import (
     SCREENING_WARNING,
     Attachment,
@@ -90,6 +89,7 @@ from callboard.models import (
     Runtime,
 )
 from callboard.paths import store_path
+from callboard.ping import NO_AWAY_POLICY, AwayPolicy
 from callboard.receipts import receipts as receipts_of
 from callboard.receipts import ring_level
 from callboard.refs import MESSAGE_ID, dm_id, ref_of, split_qualified_name
@@ -138,6 +138,7 @@ def _sent_json(
 class _Shown:
     viewer: str | None = None
     earlier: Sequence[str] = ()
+    away: AwayPolicy = NO_AWAY_POLICY
 
 
 def _after_commit(
@@ -152,7 +153,10 @@ def _after_commit(
     try:
         if view.viewer is not None:
             shown = replace(stored, thread_id=visible_thread_of(conn, stored.id, view.viewer))
-        warnings = [*view.earlier, *ring(conn, stored.id, bell, runtime.clock(), runtime.trace)]
+        warnings = [
+            *view.earlier,
+            *ring(conn, stored.id, bell, runtime.clock(), runtime.trace, away=view.away),
+        ]
         receipts = receipts_of(conn, stored.id)
         runtime.trace(
             "sent",
@@ -382,15 +386,21 @@ def _group_send(args: argparse.Namespace, runtime: Runtime) -> int:
                 admitted.files,
                 config.federation,
                 now=args.now,
-                context=PostContext(admitted.flag, running),
+                context=PostContext(admitted.flag, running, config.away.allow_group_rings),
             )
+        away_policy = AwayPolicy(
+            config.away.allow_group_rings,
+            (lambda: settings(runtime).away.allow_group_rings)
+            if config.away.allow_group_rings
+            else None,
+        )
         stored, warnings, receipts = _after_commit(
             conn,
             delivered.message,
             admitted.files,
             resumed(bell, paused),
             runtime,
-            _Shown(viewer=caller.handle, earlier=lookup),
+            _Shown(viewer=caller.handle, earlier=lookup, away=away_policy),
         )
         delivered = replace(delivered, message=stored)
         tagged = delivered.tagged

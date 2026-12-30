@@ -361,7 +361,9 @@ participant with the same route string is never promoted. A reservation conflict
 `outcome` is one of `joined`, `already_joined`, `skipped`, `not_in_session`, `conflict` or
 `failed`. `handle` and `route` identify the active participant when joined or already joined, and
 are `null` otherwise. `existing` is `true` when the session already held its handle before
-`autojoin` ran. `away_ended` is `true` when `autojoin` ended an active away status. `group` is
+`autojoin` ran. `away_ended` is `true` when `autojoin` ended an active away status (recipients configured under
+`[[away.allow_group_rings]]` keep their away status across startup, so `away_ended` is `false`
+until `callboard back` runs). `group` is
 `null` when no project group was attempted, or `{"name", "conversation", "status"}` with `status`
 one of `joined`, `created`, `closed` or `failed`. `reason` gives a machine-readable code for
 non-joining outcomes (`disabled`, `skip_rule`, `not_a_git_checkout`, `invalid_handle`,
@@ -652,11 +654,15 @@ adds `thread_id` after the other fields:
 one entry per recipient (never the sender), with the ping each one gets: `idle` for a direct
 message (`now` with `--now`, `none` with `--no-ping`); `idle` or `now` for mentioned group
 members and `none` for the rest; `hold` for mail (`idle` with `--urgent`). A recipient with no
-route always gets `none`, and a recipient who is away gets `hold` in place of `idle` or `now`.
+route always gets `none`, and a recipient who is away gets `hold` in place of `idle` or `now`,
+except when an explicit `@recipient` mention from a configured local human sender in an ordinary
+local group matches `[[away.allow_group_rings]]`, which delivers `idle` (capping `--now` to `idle`,
+never bypassing `mute`, screening or membership).
 A [verified unnamed OpenCode session](getting-started.md#join-from-an-agent-session)
 gets `none` wherever another recipient would get `hold`.
 `away` lists away objects for the away recipients the sender is told about: the recipient of a
-direct message, the mentioned members of a group message, every mail recipient. The text output
+direct message, the mentioned members of a group message (including away recipients eligible for an
+opted-in `[[away.allow_group_rings]]` ring), every mail recipient. The text output
 adds one notice line for each. The receipts are read back after ringing: `bellhop_id` and
 `ping_state` mirror what `bellhop send` answered, and `inline` is true when the ping carried the
 whole message (idle or now, 500 characters or less, no attachments). An inline ping bellhop

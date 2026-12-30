@@ -46,6 +46,7 @@ KEYS = frozenset(
         "federation",
         "auto_reclaim_handles",
         "autojoin",
+        "away",
     }
 )
 AUTOJOIN_KEYS = frozenset(
@@ -60,6 +61,8 @@ AUTOJOIN_KEYS = frozenset(
         "skip",
     }
 )
+AWAY_KEYS = frozenset({"allow_group_rings"})
+AWAY_GROUP_RING_KEYS = frozenset({"sender", "group", "recipient"})
 AUTOJOIN_SKIP_KEYS = frozenset(
     {"harnesses", "env", "env_value", "cwd_name_regex", "cwd_paths", "note"}
 )
@@ -171,6 +174,18 @@ class AutojoinConfig:
 
 
 @dataclass(frozen=True)
+class AwayGroupRingRule:
+    sender: str
+    group: str
+    recipient: str
+
+
+@dataclass(frozen=True)
+class AwayConfig:
+    allow_group_rings: tuple[AwayGroupRingRule, ...] = ()
+
+
+@dataclass(frozen=True)
 class Config:
     max_attachment_bytes: int = DEFAULT_MAX_ATTACHMENT_BYTES
     ping_command: tuple[str, ...] = DEFAULT_PING_COMMAND
@@ -178,6 +193,7 @@ class Config:
     federation: Federation | None = None
     auto_reclaim_handles: tuple[str, ...] = ()
     autojoin: AutojoinConfig = AutojoinConfig()
+    away: AwayConfig = AwayConfig()
 
 
 @dataclass(frozen=True)
@@ -496,6 +512,64 @@ def _skip_rule(raw: object, field: str) -> AutojoinSkipRule:
     )
 
 
+def _local_handle(value: object, field: str) -> str:
+    if not isinstance(value, str) or NAME.fullmatch(value) is None or value in BROADCASTS:
+        raise _invalid(field, "a nonreserved local handle")
+    return value
+
+
+def _local_handles(value: object, field: str) -> tuple[str, ...]:
+    if (
+        not isinstance(value, list)
+        or any(
+            not isinstance(item, str) or NAME.fullmatch(item) is None or item in BROADCASTS
+            for item in value
+        )
+        or len(value) != len(set(value))
+    ):
+        raise CallboardError(
+            f"{field} must be a list of distinct nonreserved local handles",
+            code="invalid_config",
+        )
+    return tuple(value)
+
+
+def _local_group_name(value: object, field: str) -> str:
+    if not isinstance(value, str) or NAME.fullmatch(value) is None:
+        raise _invalid(field, "a local group name")
+    return value
+
+
+def _away_group_ring_rule(raw: object, field: str) -> AwayGroupRingRule:
+    table = _table(raw, field)
+    _unknown_keys(table, AWAY_GROUP_RING_KEYS, field)
+    sender = _local_handle(table.get("sender"), f"{field}.sender")
+    group = _local_group_name(table.get("group"), f"{field}.group")
+    recipient = _local_handle(table.get("recipient"), f"{field}.recipient")
+    if sender == recipient:
+        raise CallboardError(f"{field}: sender and recipient must differ", code="invalid_config")
+    return AwayGroupRingRule(sender=sender, group=group, recipient=recipient)
+
+
+def _away(value: object, path: Path) -> AwayConfig:
+    field = f"{path}: away"
+    table = _table(value, field)
+    _unknown_keys(table, AWAY_KEYS, field)
+    raw_rules = table.get("allow_group_rings", [])
+    if not isinstance(raw_rules, list):
+        raise _invalid(f"{field}.allow_group_rings", "a list of tables")
+    rules = tuple(
+        _away_group_ring_rule(entry, f"{field}.allow_group_rings[{index}]")
+        for index, entry in enumerate(raw_rules)
+    )
+    if len(rules) != len(set(rules)):
+        raise CallboardError(
+            f"{field}.allow_group_rings must not contain duplicate rules",
+            code="invalid_config",
+        )
+    return AwayConfig(allow_group_rings=rules)
+
+
 def _autojoin(value: object, path: Path) -> AutojoinConfig:
     field = f"{path}: autojoin"
     table = _table(value, field)
@@ -561,26 +635,16 @@ def _parse_config(text: str | None, path: Path) -> ConfigDocument:
         raise _table_error(path, "must be a table")
     federation = _federation(raw["federation"], path) if "federation" in raw else None
     autojoin = _autojoin(raw["autojoin"], path) if "autojoin" in raw else AutojoinConfig()
-    reclaim = raw.get("auto_reclaim_handles", [])
-    if (
-        not isinstance(reclaim, list)
-        or any(
-            not isinstance(item, str) or NAME.fullmatch(item) is None or item in BROADCASTS
-            for item in reclaim
-        )
-        or len(reclaim) != len(set(reclaim))
-    ):
-        raise CallboardError(
-            f"{path}: auto_reclaim_handles must be a list of distinct nonreserved local handles",
-            code="invalid_config",
-        )
+    away = _away(raw["away"], path) if "away" in raw else AwayConfig()
+    reclaim = _local_handles(raw.get("auto_reclaim_handles", []), f"{path}: auto_reclaim_handles")
     config = Config(
         max_attachment_bytes=limit,
         ping_command=tuple(command),
         security=parse_security(security, path),
         federation=federation,
-        auto_reclaim_handles=tuple(reclaim),
+        auto_reclaim_handles=reclaim,
         autojoin=autojoin,
+        away=away,
     )
     return ConfigDocument(text, "security" in raw, config)
 

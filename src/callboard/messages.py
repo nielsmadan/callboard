@@ -1,10 +1,11 @@
 # ruff: noqa: S608 — query fragments are fixed; all values are bound.
 import json
 import sqlite3
-from collections.abc import Mapping, Sequence
-from dataclasses import replace
+from collections.abc import Collection, Mapping, Sequence
+from dataclasses import dataclass, replace
 
 from callboard.attachments import insert_attachments
+from callboard.config import AwayGroupRingRule
 from callboard.conversations import (
     active_members,
     attention_of,
@@ -16,7 +17,12 @@ from callboard.conversations import (
     require_participants,
 )
 from callboard.errors import CallboardError
-from callboard.group_store import CALLER_CAN_READ_POST, GROUP_POST_JOINS, VISIBLE_THREAD
+from callboard.group_store import (
+    CALLER_CAN_READ_POST,
+    GROUP_POST_JOINS,
+    VISIBLE_THREAD,
+    current_group,
+)
 from callboard.mentions import BROADCASTS, broadcast, mentioned, with_broadcast
 from callboard.models import (
     MAX_SEQ,
@@ -36,6 +42,7 @@ from callboard.models import (
     ThreadSummary,
     ThreadView,
     WaitingRing,
+    attention_level,
 )
 from callboard.receipts import (
     attended,
@@ -204,6 +211,23 @@ def insert_message(
     return stored
 
 
+@dataclass(frozen=True)
+class DeliveryOptions:
+    inline_allowed: bool = True
+    exempt_away: frozenset[str] = frozenset()
+
+
+@dataclass(frozen=True)
+class PostContext:
+    flag: AuditOutcome | None = None
+    running_routes: frozenset[str] = frozenset()
+    away_rules: tuple[AwayGroupRingRule, ...] = ()
+
+
+NO_CONTEXT = PostContext()
+DEFAULT_DELIVERY = DeliveryOptions()
+
+
 def insert_delivery(
     conn: sqlite3.Connection,
     draft: Message,
@@ -211,15 +235,18 @@ def insert_delivery(
     pings: Mapping[str, Ping],
     flag: AuditOutcome | None,
     *,
-    inline_allowed: bool = True,
+    options: DeliveryOptions = DEFAULT_DELIVERY,
 ) -> Message:
     stored = insert_message(
         conn, replace(draft, flagged=True) if flag is not None else draft, attachments
     )
     held = suppress_exact_opencode_holds(
-        conn, hold_away(pings, away_of(conn, list(pings), stored.created_at))
+        conn,
+        hold_away(pings, away_of(conn, list(pings), stored.created_at), exempt=options.exempt_away),
     )
-    insert_receipts(conn, stored, held, attached=bool(attachments), inline_allowed=inline_allowed)
+    insert_receipts(
+        conn, stored, held, attached=bool(attachments), inline_allowed=options.inline_allowed
+    )
     if flag is not None:
         conn.execute(
             "UPDATE conversations SET subject_flagged = 1"
@@ -286,49 +313,193 @@ def broadcast_mentions(
     return with_broadcast(reach, explicit, members=members, sender=sender, here=here)
 
 
+def _is_ordinary_local_group(conn: sqlite3.Connection, conversation_id: str) -> bool:
+    group = current_group(conn, conversation_id)
+    return group is None or (not group.shared and not group.retired)
+
+
+def _is_active_local_human(conn: sqlite3.Connection, handle: str) -> bool:
+    found = participant(conn, handle)
+    return found is not None and found.kind == "human" and "/" not in found.handle
+
+
+def _is_active_local_agent(conn: sqlite3.Connection, handle: str) -> bool:
+    found = participant(conn, handle)
+    return (
+        found is not None
+        and found.kind == "agent"
+        and "/" not in found.handle
+        and found.route is not None
+    )
+
+
+def _exempt_send_recipients(
+    conn: sqlite3.Connection,
+    found: Conversation,
+    sender: str,
+    candidates: Collection[str],
+    away_rules: Sequence[AwayGroupRingRule],
+) -> frozenset[str]:
+    if (
+        not away_rules
+        or not candidates
+        or found.kind != "group"
+        or found.name is None
+        or "/" in found.name
+        or not _is_ordinary_local_group(conn, found.id)
+        or not _is_active_local_human(conn, sender)
+    ):
+        return frozenset()
+    configured = {
+        rule.recipient for rule in away_rules if rule.sender == sender and rule.group == found.name
+    }
+    return frozenset(
+        handle
+        for handle in configured
+        if handle in candidates and _is_active_local_agent(conn, handle)
+    )
+
+
+PENDING_AWAY_CANDIDATES = """SELECT r.message_id, r.recipient, m.sender, m.body,
+  m.conversation_id, c.name AS group_name
+FROM receipts AS r
+JOIN messages AS m ON m.id = r.message_id
+JOIN conversations AS c ON c.id = m.conversation_id
+JOIN participants AS s ON s.handle = m.sender
+JOIN participants AS p ON p.handle = r.recipient
+JOIN members AS sm ON sm.conversation_id = c.id AND sm.handle = m.sender
+JOIN members AS rm ON rm.conversation_id = c.id AND rm.handle = r.recipient
+JOIN mentions AS mn ON mn.message_id = m.id AND mn.handle = r.recipient
+LEFT JOIN message_origins AS o ON o.message_id = m.id
+WHERE r.ping IN ('idle', 'now')
+  AND r.ping_state = 'pending'
+  AND r.bellhop_id IS NULL
+  AND r.read_at IS NULL
+  AND m.deleted_at IS NULL
+  AND m.sender_route IS NULL
+  AND o.message_id IS NULL
+  AND NOT EXISTS (
+    SELECT 1 FROM group_posts AS gp JOIN group_instances AS gi ON gi.id = gp.instance_id
+    WHERE gp.message_id = m.id AND (gi.shared OR gi.retired)
+  )
+  AND c.kind = 'group'
+  AND c.name IS NOT NULL
+  AND instr(c.name, '/') = 0
+  AND s.kind = 'human' AND s.peer IS NULL AND s.pruned_at IS NULL
+  AND p.kind = 'agent' AND p.peer IS NULL AND p.pruned_at IS NULL AND p.route IS NOT NULL
+  AND coalesce(rm.attention, 'mentions') != 'mute'"""
+
+
+def _mentions_by_message(
+    conn: sqlite3.Connection, message_ids: Collection[str]
+) -> dict[str, set[str]]:
+    if not message_ids:
+        return {}
+    found: dict[str, set[str]] = {}
+    rows = conn.execute(
+        "SELECT message_id, handle FROM mentions"
+        " WHERE message_id IN (SELECT value FROM json_each(?))",
+        (json.dumps(sorted(message_ids)),),
+    )
+    for row in rows:
+        found.setdefault(row["message_id"], set()).add(row["handle"])
+    return found
+
+
+def exempt_pending_rings(
+    conn: sqlite3.Connection,
+    message_ids: Sequence[str] | None,
+    recipients: Sequence[str] | None,
+    away_rules: Sequence[AwayGroupRingRule],
+) -> frozenset[tuple[str, str]]:
+    if not away_rules:
+        return frozenset()
+    rule_triples = {(rule.sender, rule.group, rule.recipient) for rule in away_rules}
+    clauses = ""
+    params: dict[str, object] = {}
+    if message_ids is not None:
+        clauses += " AND r.message_id IN (SELECT value FROM json_each(:ids))"
+        params["ids"] = json.dumps(list(message_ids))
+    if recipients is not None:
+        clauses += " AND r.recipient IN (SELECT value FROM json_each(:recipients))"
+        params["recipients"] = json.dumps(list(recipients))
+    rows = [
+        row
+        for row in conn.execute(PENDING_AWAY_CANDIDATES + clauses, params).fetchall()
+        if (row["sender"], row["group_name"], row["recipient"]) in rule_triples
+    ]
+    if not rows:
+        return frozenset()
+    mentions_map = _mentions_by_message(conn, {row["message_id"] for row in rows})
+    exempt: set[tuple[str, str]] = set()
+    members_cache: dict[str, set[str]] = {}
+    local_group_cache: dict[str, bool] = {}
+    for row in rows:
+        conversation_id = row["conversation_id"]
+        if conversation_id not in local_group_cache:
+            local_group_cache[conversation_id] = _is_ordinary_local_group(conn, conversation_id)
+        if not local_group_cache[conversation_id]:
+            continue
+        if conversation_id not in members_cache:
+            members_cache[conversation_id] = set(active_members(conn, conversation_id))
+        mention_pool = members_cache[conversation_id] | mentions_map.get(row["message_id"], set())
+        if row["recipient"] in mentioned(row["body"], mention_pool, row["sender"]):
+            exempt.add((row["message_id"], row["recipient"]))
+    return frozenset(exempt)
+
+
 def send_group(
     conn: sqlite3.Connection,
     draft: Message,
     attachments: Sequence[Attachment] = (),
     *,
     now: bool,
-    flag: AuditOutcome | None = None,
-    running: frozenset[str] = frozenset(),
+    context: PostContext = NO_CONTEXT,
 ) -> Delivered:
     found = require_member(conn, draft.conversation_id, draft.sender)
     check_parent(conn, draft.parent_id, draft.conversation_id, caller=draft.sender)
     handles = active_members(conn, draft.conversation_id)
+    explicit = mentioned(draft.body, handles, draft.sender)
     tagged = broadcast_mentions(
         conn,
         draft.body,
-        mentioned(draft.body, handles, draft.sender),
+        explicit,
         handles,
         draft.sender,
-        running,
+        context.running_routes,
     )
     root = thread_root(conn, draft.parent_id)
     members = [handle for handle in handles if handle != draft.sender]
     audience = thread_audience(conn, root, members, tagged=tagged, follow_by_default=False)
     recipients = [handle for handle in members if handle in audience.receivers]
     levels = attention_of(conn, draft.conversation_id, recipients)
+    pings = {
+        handle: ping_for(
+            attended(
+                found.kind,
+                levels[handle],
+                requested=ring_level(now=now) if handle in tagged else "idle",
+                mentioned=handle in tagged or handle in audience.followers,
+                silenced=False,
+            ),
+            route_of_handle(conn, handle),
+        )
+        for handle in recipients
+    }
+    candidates = [
+        handle
+        for handle in explicit
+        if pings.get(handle) in {"idle", "now"}
+        and attention_level("group", levels.get(handle)) != "mute"
+    ]
+    exempt = _exempt_send_recipients(conn, found, draft.sender, candidates, context.away_rules)
     stored = insert_delivery(
         conn,
         replace(draft, thread_id=root),
         attachments,
-        {
-            handle: ping_for(
-                attended(
-                    found.kind,
-                    levels[handle],
-                    requested=ring_level(now=now) if handle in tagged else "idle",
-                    mentioned=handle in tagged or handle in audience.followers,
-                    silenced=False,
-                ),
-                route_of_handle(conn, handle),
-            )
-            for handle in recipients
-        },
-        flag,
+        pings,
+        context.flag,
+        options=DeliveryOptions(exempt_away=exempt),
     )
     insert_mentions(conn, stored.id, tagged)
     rung = audience.rung(tagged)

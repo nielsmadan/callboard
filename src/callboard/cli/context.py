@@ -23,7 +23,7 @@ from callboard.models import (
     WaitingRing,
 )
 from callboard.paths import attachments_dir, config_path, store_path
-from callboard.ping import ring_messages, ring_notices, settle
+from callboard.ping import NO_AWAY_POLICY, AwayPolicy, ring_messages, ring_notices, settle
 from callboard.security import ScreenAction, ScreenResult, screen
 from callboard.store import insert_audit, open_store, record_agent_activity, write
 
@@ -210,9 +210,15 @@ def bellhop(runtime: Runtime, config: Config) -> Caller:
 
 
 def ring(
-    conn: sqlite3.Connection, message_id: str, bell: Caller, now: str, trace: Emit
+    conn: sqlite3.Connection,
+    message_id: str,
+    bell: Caller,
+    now: str,
+    trace: Emit,
+    *,
+    away: AwayPolicy = NO_AWAY_POLICY,
 ) -> list[str]:
-    _, warnings = ring_messages(conn, [message_id], bell, now, trace)
+    _, warnings = ring_messages(conn, [message_id], bell, now, trace, away=away)
     ring_notices(conn, bell, now, message_id)
     return warnings
 
