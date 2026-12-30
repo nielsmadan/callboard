@@ -2680,14 +2680,22 @@ def test_search_inbox_and_admin_summaries_work_on_older_readonly_schema(cb: Call
     assert "deleted" not in conv["last"]
 
 
+def _unrunnable_bellhop(tmp_path: Path) -> Path:
+    script = tmp_path / "unrunnable-bellhop"
+    script.write_text("#!/nonexistent/interpreter\n", encoding="utf-8")
+    script.chmod(0o755)
+    return script
+
+
 def test_bellhop_not_started_preserves_pending_deletion_notice_for_automatic_retry(
     cb: Callboard, screened: FakeBellhop, tmp_path: Path
 ) -> None:
     message_id = send(cb, "dm", "nanna", CANARY)
+    unrunnable = _unrunnable_bellhop(tmp_path)
     missing = tmp_path / "no-such-bellhop"
     cfg = config_path(os.environ)
     original_config = cfg.read_text(encoding="utf-8")
-    cfg.write_text(f'ping_command = ["{missing}"]\n' + original_config, encoding="utf-8")
+    cfg.write_text(f'ping_command = ["{unrunnable}"]\n' + original_config, encoding="utf-8")
 
     deleted = operator(cb, message_id)
     assert deleted.code == 0
@@ -2696,11 +2704,22 @@ def test_bellhop_not_started_preserves_pending_deletion_notice_for_automatic_ret
     assert listed(cb, message_id, "nanna") == ("known", "read", "pending", None)
 
     reping = cb("doctor", "--reping", "--json")
-    assert reping.code in {0, 1}
+    assert reping.code == 0
+    assert (reping.json()["repinged"], reping.json()["deletion_notices"]) == (0, 0)
     assert (
         f"a deletion notice for {message_id} is pending;"
         f" callboard admin deletion {message_id} lists it"
     ) in reping.json()["warnings"]
+    assert listed(cb, message_id, "nanna") == ("known", "read", "pending", None)
+
+    cfg.write_text(f'ping_command = ["{missing}"]\n' + original_config, encoding="utf-8")
+    skipped = cb("doctor", "--reping", "--json")
+    assert skipped.code == 1
+    assert (
+        skipped.json()["repinged"],
+        skipped.json()["deletion_notices"],
+        skipped.json()["warnings"],
+    ) == (None, None, [])
     assert listed(cb, message_id, "nanna") == ("known", "read", "pending", None)
 
     assert cb("--as", "nanna", "inbox").code == 0
@@ -2730,18 +2749,30 @@ def test_bellhop_not_started_preserves_uncertain_deletion_notice_detail(
         conn.execute("UPDATE participants SET route = 'sess-nanna' WHERE handle = 'nanna'")
         conn.commit()
 
+    unrunnable = _unrunnable_bellhop(tmp_path)
     missing = tmp_path / "no-such-bellhop"
     cfg = config_path(os.environ)
     original_config = cfg.read_text(encoding="utf-8")
-    cfg.write_text(f'ping_command = ["{missing}"]\n' + original_config, encoding="utf-8")
+    cfg.write_text(f'ping_command = ["{unrunnable}"]\n' + original_config, encoding="utf-8")
     try:
         reping = cb("doctor", "--reping", "--json")
-        assert reping.code in {0, 1}
+        assert reping.code == 0
+        assert (reping.json()["repinged"], reping.json()["deletion_notices"]) == (0, 0)
         assert listed(cb, message_id, "nanna") == ("known", "read", "uncertain", "handle_rebound")
         assert (
             f"a deletion notice for {message_id} is uncertain (handle_rebound);"
             f" callboard admin deletion {message_id} lists it"
         ) in reping.json()["warnings"]
+
+        cfg.write_text(f'ping_command = ["{missing}"]\n' + original_config, encoding="utf-8")
+        skipped = cb("doctor", "--reping", "--json")
+        assert skipped.code == 1
+        assert (
+            skipped.json()["repinged"],
+            skipped.json()["deletion_notices"],
+            skipped.json()["warnings"],
+        ) == (None, None, [])
+        assert listed(cb, message_id, "nanna") == ("known", "read", "uncertain", "handle_rebound")
     finally:
         cfg.write_text(original_config, encoding="utf-8")
 

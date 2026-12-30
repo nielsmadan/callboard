@@ -14,7 +14,7 @@ from callboard.bellhop_client import Caller, caller_for, executable
 from callboard.cli.presentation import diagnostic, emit
 from callboard.config import Config, Federation, load_config
 from callboard.errors import CallboardError
-from callboard.identity import route_inventory, validate_handle
+from callboard.identity import RouteInventory, route_inventory, validate_handle
 from callboard.jsonout import error_payload, ok_payload
 from callboard.models import Participant, Runtime
 from callboard.paths import attachments_dir, config_path, data_dir, store_path
@@ -29,6 +29,7 @@ from callboard.store import (
     MIGRATIONS,
     binding_guard,
     connect_readonly,
+    exact_opencode_handles,
     failed_receipts,
     open_readonly,
     open_store,
@@ -40,6 +41,16 @@ from callboard.store import (
 )
 
 type CheckStatus = Literal["ok", "warn", "fail"]
+type RouteStatus = Literal["configured", "listed", "not_listed", "unknown"]
+
+EMPTY_ROUTE_INVENTORY = RouteInventory(
+    listed=frozenset(),
+    configured=frozenset(),
+    exact_opencode_listed=frozenset(),
+    exact_opencode_conflicting=frozenset(),
+    complete=True,
+    warnings=(),
+)
 
 
 @dataclass(frozen=True)
@@ -47,6 +58,22 @@ class Check:
     name: str
     status: CheckStatus
     detail: str
+
+
+@dataclass(frozen=True)
+class StoreSnapshot:
+    check: Check
+    members: list[Participant]
+    failures: list[dict[str, object]]
+    exact_opencode: frozenset[str]
+
+
+@dataclass(frozen=True)
+class _RepingResult:
+    repinged: int
+    deletion_notices: int
+    warnings: list[str]
+    failures: list[dict[str, object]]
 
 
 ABSENT = (FileNotFoundError, NotADirectoryError)
@@ -69,19 +96,23 @@ def check_data_dir(path: Path, uid: int) -> Check:
     return Check("data_dir", "ok", str(path))
 
 
-def check_store(
-    path: Path, *, upgrade: bool = False
-) -> tuple[Check, list[Participant], list[dict[str, object]]]:
+def check_store(path: Path, *, upgrade: bool = False) -> StoreSnapshot:
     try:
         path.stat()
     except ABSENT:
-        return (
+        return StoreSnapshot(
             Check("store", "warn", f"{path} absent; created by the first callboard command"),
             [],
             [],
+            frozenset(),
         )
     except OSError as error:
-        return Check("store", "fail", f"cannot access {path}: {error.strerror}"), [], []
+        return StoreSnapshot(
+            Check("store", "fail", f"cannot access {path}: {error.strerror}"),
+            [],
+            [],
+            frozenset(),
+        )
     current = len(MIGRATIONS)
     try:
         with closing(connect_readonly(path)) as conn:
@@ -89,18 +120,28 @@ def check_store(
             with read_transaction(conn):
                 members = participants(conn) if version == current else []
                 failures = failed_receipts(conn) if version == current else []
+                exact_opencode = (
+                    exact_opencode_handles(conn, [member.handle for member in members])
+                    if version == current
+                    else frozenset()
+                )
         if upgrade and 0 < version < current:
             with closing(open_store(path)) as conn:
                 version = schema_version(conn)
                 with read_transaction(conn):
                     members = participants(conn)
                     failures = failed_receipts(conn)
+                    exact_opencode = exact_opencode_handles(
+                        conn, [member.handle for member in members]
+                    )
     except CallboardError as error:
-        return Check("store", "fail", str(error)), [], []
+        return StoreSnapshot(Check("store", "fail", str(error)), [], [], frozenset())
     except sqlite3.Error as error:
-        return Check("store", "fail", f"cannot read {path}: {error}"), [], []
+        return StoreSnapshot(
+            Check("store", "fail", f"cannot read {path}: {error}"), [], [], frozenset()
+        )
     if version > current:
-        return (
+        return StoreSnapshot(
             Check(
                 "store",
                 "fail",
@@ -108,17 +149,20 @@ def check_store(
             ),
             [],
             [],
+            frozenset(),
         )
     if version < current:
-        return (
+        return StoreSnapshot(
             Check("store", "warn", f"schema version {version}; migrates to {current} on next use"),
             [],
             [],
+            frozenset(),
         )
-    return (
+    return StoreSnapshot(
         Check("store", "ok", f"schema version {version}, {len(members)} participants"),
         members,
         failures,
+        exact_opencode,
     )
 
 
@@ -131,12 +175,89 @@ def check_config(path: Path) -> tuple[Config, Check]:
     return config, Check("config", "ok", detail)
 
 
+def _check_executable_path(found: str) -> str | None:
+    try:
+        info = Path(found).stat()
+    except ABSENT:
+        return f"{found} not found"
+    except OSError as error:
+        return f"cannot access {found}: {error.strerror}"
+    except ValueError as error:
+        return f"cannot access {found}: {error}"
+    if stat.S_ISDIR(info.st_mode):
+        return f"{found} is a directory"
+    if not stat.S_ISREG(info.st_mode):
+        return f"{found} is not a regular file"
+    if not os.access(found, os.X_OK):
+        return f"{found} is not executable"
+    return None
+
+
 def check_bellhop(bell: Caller) -> Check:
     try:
         found = executable(bell.command, bell.env)
     except CallboardError as error:
         return Check("bellhop", "fail", str(error))
-    return Check("bellhop", "ok", found)
+    except ValueError as error:
+        return Check("bellhop", "fail", f"cannot access {bell.command[0]}: {error}")
+    issue = _check_executable_path(found)
+    return Check("bellhop", "fail", issue) if issue is not None else Check("bellhop", "ok", found)
+
+
+def _route_status(route: str, inventory: RouteInventory, *, exact_opencode: bool) -> RouteStatus:
+    if exact_opencode:
+        if route in inventory.exact_opencode_listed:
+            return "listed"
+        if route in inventory.exact_opencode_conflicting:
+            return "unknown"
+        return "not_listed" if inventory.complete else "unknown"
+    if route in inventory.configured:
+        return "configured"
+    if route in inventory.listed:
+        return "listed"
+    return "not_listed" if inventory.complete else "unknown"
+
+
+def _routes_check(
+    routed: Sequence[Participant],
+    unresolved: Sequence[Participant],
+    unknown: Sequence[Participant],
+    inventory_warnings: Sequence[str],
+) -> Check:
+    if inventory_warnings:
+        return Check("routes", "warn", f"cannot check routes; {'; '.join(inventory_warnings)}")
+    if unresolved and unknown:
+        return Check(
+            "routes",
+            "warn",
+            f"{len(unresolved)} of {len(routed)} routes not listed and"
+            f" {len(unknown)} could not be verified in this snapshot",
+        )
+    if unresolved:
+        return Check(
+            "routes",
+            "warn",
+            f"{len(unresolved)} of {len(routed)} routes not listed in this snapshot",
+        )
+    if unknown:
+        return Check(
+            "routes",
+            "warn",
+            f"{len(unknown)} of {len(routed)} routes could not be verified in this snapshot",
+        )
+    return Check(
+        "routes",
+        "ok",
+        f"{len(routed)} routes listed or configured" if routed else "no agent routes to check",
+    )
+
+
+def _reping_line(repinged: int | None, blocked: Sequence[str]) -> str:
+    if repinged is not None:
+        return f"re-rang {repinged} receipts"
+    if len(blocked) == 1:
+        return f"reping skipped; {blocked[0]} check is not ok"
+    return f"reping skipped; {', '.join(blocked)} checks are not ok"
 
 
 def _lines(checks: Sequence[Check], unresolved: Sequence[Participant]) -> list[str]:
@@ -149,9 +270,7 @@ def _epoch(stamp: str) -> float:
     return datetime.fromisoformat(stamp).timestamp()
 
 
-def _reping(
-    runtime: Runtime, bell: Caller, federation: Federation | None
-) -> tuple[int, int, list[str]]:
+def _reping(runtime: Runtime, bell: Caller, federation: Federation | None) -> _RepingResult:
     path = config_path(runtime.env)
     with closing(open_store(store_path(runtime.env), check_same_thread=False)) as conn:
         now = runtime.clock()
@@ -168,8 +287,16 @@ def _reping(
                 reload=lambda: load_config(path).federation,
                 trace=runtime.trace,
             )
-            return count + remote_count, notices, [*warnings, *remote_warnings]
-        return count, notices, warnings
+            count += remote_count
+            warnings = [*warnings, *remote_warnings]
+        with read_transaction(conn):
+            failures = failed_receipts(conn)
+        return _RepingResult(
+            repinged=count,
+            deletion_notices=notices,
+            warnings=warnings,
+            failures=failures,
+        )
 
 
 def _prune(runtime: Runtime) -> Pruned:
@@ -271,56 +398,72 @@ def doctor(args: argparse.Namespace, runtime: Runtime) -> int:
     env = runtime.env
     config, config_check = check_config(config_path(env))
     bell = caller_for(config.ping_command, env, runtime.deadline)
-    store_check, members, failures = check_store(store_path(env), upgrade=args.reping)
     bellhop_check = check_bellhop(bell)
-    routed = [member for member in members if member.kind == "agent" and member.route]
-    listed, configured, complete, inventory_warnings = (
-        route_inventory(bell) if routed else (set(), set(), True, [])
+    can_upgrade = args.reping and config_check.status == "ok" and bellhop_check.status == "ok"
+    store = check_store(store_path(env), upgrade=can_upgrade)
+    routed = [
+        (member, member.route)
+        for member in store.members
+        if member.kind == "agent" and member.route
+    ]
+    inventory = (
+        EMPTY_ROUTE_INVENTORY
+        if not routed
+        else RouteInventory(
+            listed=frozenset(),
+            configured=frozenset(),
+            exact_opencode_listed=frozenset(),
+            exact_opencode_conflicting=frozenset(),
+            complete=False,
+            warnings=(bellhop_check.detail,),
+        )
+        if bellhop_check.status != "ok"
+        else route_inventory(bell)
     )
     routes = [
         {
             "handle": member.handle,
-            "route": member.route,
-            "status": (
-                "configured"
-                if member.route in configured
-                else "listed"
-                if member.route in listed
-                else "not_listed"
-                if complete
-                else "unknown"
+            "route": route,
+            "status": _route_status(
+                route, inventory, exact_opencode=member.handle in store.exact_opencode
             ),
         }
-        for member in routed
+        for member, route in routed
     ]
     unresolved = [
         member
-        for member, route in zip(routed, routes, strict=True)
+        for (member, _), route in zip(routed, routes, strict=True)
         if route["status"] == "not_listed"
     ]
-    if inventory_warnings:
-        routes_check = Check(
-            "routes", "warn", f"cannot check routes; {'; '.join(inventory_warnings)}"
-        )
-    elif unresolved:
-        routes_check = Check(
-            "routes",
-            "warn",
-            f"{len(unresolved)} of {len(routed)} routes not listed in this snapshot",
-        )
-    else:
-        routes_check = Check(
-            "routes",
-            "ok",
-            f"{len(routed)} routes listed or configured" if routed else "no agent routes to check",
-        )
+    unknown = [
+        member
+        for (member, _), route in zip(routed, routes, strict=True)
+        if route["status"] == "unknown"
+    ]
+    routes_check = _routes_check(
+        [member for member, _ in routed], unresolved, unknown, inventory.warnings
+    )
     checks = [
         check_data_dir(data_dir(env), os.getuid()),
-        store_check,
+        store.check,
         bellhop_check,
         routes_check,
         config_check,
     ]
+    failures = store.failures
+    warnings: list[str] = []
+    reping: _RepingResult | None = None
+    reping_blocked: list[str] = []
+    if args.reping:
+        reping_blocked = [
+            check.name
+            for check in (store.check, bellhop_check, config_check)
+            if check.status != "ok"
+        ]
+        if not reping_blocked:
+            reping = _reping(runtime, bell, config.federation)
+            warnings = reping.warnings
+            failures = reping.failures
     fields: dict[str, object] = {
         "checks": [
             {"name": check.name, "status": check.status, "detail": check.detail} for check in checks
@@ -332,23 +475,16 @@ def doctor(args: argparse.Namespace, runtime: Runtime) -> int:
     lines = _lines(checks, unresolved)
     lines.extend(f"route: {row['handle']} ({row['route']}): {row['status']}" for row in routes)
     lines.extend(f"failed receipt: {row['message_id']} to {row['recipient']}" for row in failures)
-    warnings: list[str] = []
     if args.reping:
-        reping = _reping(runtime, bell, config.federation) if store_check.status == "ok" else None
-        fields["repinged"] = None if reping is None else reping[0]
-        fields["deletion_notices"] = None if reping is None else reping[1]
-        warnings = [] if reping is None else reping[2]
-        lines.append(
-            "reping skipped; the store is not ok"
-            if reping is None
-            else f"re-rang {reping[0]} receipts"
-        )
-        if reping is not None and reping[1]:
-            lines.append(f"sent {reping[1]} deletion notices")
+        fields["repinged"] = None if reping is None else reping.repinged
+        fields["deletion_notices"] = None if reping is None else reping.deletion_notices
+        lines.append(_reping_line(None if reping is None else reping.repinged, reping_blocked))
+        if reping is not None and reping.deletion_notices:
+            lines.append(f"sent {reping.deletion_notices} deletion notices")
         for warning in warnings:
             diagnostic(warning)
     if args.prune:
-        pruned = _prune(runtime) if store_check.status == "ok" else None
+        pruned = _prune(runtime) if store.check.status == "ok" else None
         fields["pruned"] = None if pruned is None else _pruned_json(pruned)
         lines.append(_pruned_line(pruned))
     failed = [check.name for check in checks if check.status == "fail"]

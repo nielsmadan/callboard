@@ -1,5 +1,5 @@
 import sqlite3
-from collections import defaultdict
+from collections import Counter, defaultdict
 from collections.abc import Callable, Collection, Mapping, Sequence
 from contextlib import closing
 from dataclasses import dataclass
@@ -12,6 +12,7 @@ from callboard.bellhop_client import (
     Reply,
     agent_inventory_issues,
     call,
+    claimed_agent_sessions,
     error_code,
     listed_agent_bindings,
     parse_agent_inventory,
@@ -67,6 +68,7 @@ from callboard.store import (
 __all__ = [
     "JOIN_HINT",
     "AgentJoin",
+    "RouteInventory",
     "VerifiedInventory",
     "caller_session",
     "configured_agent",
@@ -102,6 +104,16 @@ NATIVE_CLAIM_HARNESSES = NATIVE_HARNESSES | frozenset({OPENCODE_HARNESS})
 class VerifiedInventory:
     routes: frozenset[str]
     configured: frozenset[str]
+
+
+@dataclass(frozen=True)
+class RouteInventory:
+    listed: frozenset[str]
+    configured: frozenset[str]
+    exact_opencode_listed: frozenset[str]
+    exact_opencode_conflicting: frozenset[str]
+    complete: bool
+    warnings: tuple[str, ...]
 
 
 def _require_clean_ok(reply: Reply, name: str) -> dict[str, object]:
@@ -290,17 +302,21 @@ def configured_agent(caller: Caller, handle: str) -> ConfiguredAgent | None:
         return None
 
 
-def route_inventory(caller: Caller) -> tuple[set[str], set[str], bool, list[str]]:
+def route_inventory(caller: Caller) -> RouteInventory:
     listed: set[str] = set()
     configured: set[str] = set()
+    exact_opencode_listed: set[str] = set()
+    exact_opencode_conflicting: set[str] = set()
     warnings: list[str] = []
     session_ids: set[str] = set()
-    bindings: dict[str, str] = {}
+    sessions_clean = False
+    agents_clean = False
     for name in ("sessions", "agents"):
         try:
             flags = ["--read-only", "--no-probe"] if name == "sessions" else ["--read-only"]
             reply = call(caller, [name, "--json", *flags])
             payload = _require_clean_ok(reply, name)
+            incomplete = False
             try:
                 if name == "sessions":
                     parse_session_inventory(payload)
@@ -311,19 +327,48 @@ def route_inventory(caller: Caller) -> tuple[set[str], set[str], bool, list[str]
                     raise
                 warnings.append(str(error))
                 payload = {**payload, "warnings": []}
+                incomplete = True
             if name == "sessions":
                 sessions = parse_session_inventory(payload)
-                session_ids = {session.session_id for session in sessions}
-                listed.update(route for session in sessions for route in session_routes(session))
+                counts = Counter(session.session_id for session in sessions)
+                duplicate_ids = {session_id for session_id, count in counts.items() if count > 1}
+                if duplicate_ids:
+                    warnings.append("bellhop sessions returned duplicate session ids")
+                    exact_opencode_conflicting.update(duplicate_ids)
+                sessions_clean = not incomplete and not duplicate_ids
+                unique_sessions = [
+                    session for session in sessions if session.session_id not in duplicate_ids
+                ]
+                session_ids = {session.session_id for session in unique_sessions}
+                listed.update(
+                    route for session in unique_sessions for route in session_routes(session)
+                )
+                for session in unique_sessions:
+                    if session.agent is None and session.reported_harness == OPENCODE_HARNESS:
+                        exact_opencode_listed.add(session.session_id)
+                    else:
+                        exact_opencode_conflicting.add(session.session_id)
             else:
-                _, bindings = parse_agent_inventory(payload)
                 configured.update(parse_configured_agents(payload))
                 listed.update(listed_agent_bindings(payload, session_ids))
-                warnings.extend(agent_inventory_issues(payload))
+                claimed = claimed_agent_sessions(payload)
+                exact_opencode_listed.difference_update(claimed)
+                exact_opencode_conflicting.update(claimed)
+                issues = agent_inventory_issues(payload)
+                warnings.extend(issues)
+                agents_clean = not incomplete and not issues
         except CallboardError as error:
             warnings.append(str(error))
-    listed.update(name for name, session_id in bindings.items() if session_id in session_ids)
-    return listed, configured, not warnings, warnings
+    if not (sessions_clean and agents_clean):
+        exact_opencode_listed.clear()
+    return RouteInventory(
+        listed=frozenset(listed),
+        configured=frozenset(configured),
+        exact_opencode_listed=frozenset(exact_opencode_listed),
+        exact_opencode_conflicting=frozenset(exact_opencode_conflicting),
+        complete=not warnings,
+        warnings=tuple(warnings),
+    )
 
 
 def contact_inventory(
