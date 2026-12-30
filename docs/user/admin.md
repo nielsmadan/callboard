@@ -103,9 +103,9 @@ stays in it. Callboard does not copy the original text into the record.
 | Evidence | What it means |
 | --- | --- |
 | `known` | The recipient read the message (`read`), or a ring with its full text was confirmed (`inline_ring`). `inline_ring_late` and `peer_read_late` mean the ring's confirmation, or a paired machine's report of a read, arrived after the deletion. |
-| `uncertain` | They may have it: they were sent a pointer (`pointer_only`), a ring never settled (`ring_unsettled`), Bellhop accepted a ring and later reported it failed or expired (`ring_undelivered`), or a paired machine may hold it (`peer_copy`). |
+| `uncertain` | They may have it: they were sent a pointer (`pointer_only`), a ring never settled (`ring_unsettled`), Bellhop accepted a ring with the full text and later reported it failed or expired (`ring_undelivered`), or a paired machine may hold it (`peer_copy`). |
 | `author` | They wrote the message, so their session probably holds it. This is not evidence of a read. Listed only when the operator deletes it. |
-| `none` | No copy was recorded: they were not rung (`not_rung`), Bellhop refused the ring (`ring_failed`), or the queued copy was never sent (`canceled_before_send`). |
+| `none` | No copy was recorded: they were not rung (`not_rung`), Bellhop refused the ring, or accepted a pointer to the message and later reported it failed or expired (`ring_failed`), or the queued copy was never sent (`canceled_before_send`). |
 
 `history`, `search` and `read --peek` record nothing, so `none` does not prove that nobody saw it.
 A paired machine is always `uncertain` unless it reported a read. A report that arrives after the deletion
@@ -213,9 +213,9 @@ history. It is a property of the conversation, shared by everyone, and the perso
 callboard decides it:
 
 ```
-$ callboard archive group:ops --as niels
+$ callboard archive group:ops --as sam
 archived group:ops
-$ callboard restore group:ops --as niels
+$ callboard restore group:ops --as sam
 restored group:ops
 ```
 
@@ -243,7 +243,7 @@ command line, and the human need not be a member. See
 [Chat](chat.md#group-details-and-lifecycle) for what a delete leaves behind.
 
 ```
-$ callboard group remove ship2 --force --as niels
+$ callboard group remove ship2 --force --as sam
 deleted group:ship2 and its 6 messages
 ```
 
@@ -251,11 +251,11 @@ deleted group:ship2 and its 6 messages
 
 ```
 $ callboard admin history group:ops --limit 2
-#4  cb_9745ae593880  2026-12-30T08:40:19Z  nanna: two typos, otherwise fine
-#5  cb_55ae1523a080  2026-12-30T08:40:19Z  niels: on it
+#4  cb_7c4a8d5e41f3  2026-12-30T09:19:38Z  nanna: two typos, otherwise fine
+#5  cb_f680754ac8cc  2026-12-30T09:19:38Z  sam: on it
 older messages: callboard admin history group:ops --limit 2 --before 4
 $ callboard admin history group:ops --limit 2 --before 4
-#3  cb_0a6c5ae88439  2026-12-30T08:40:19Z  enki: @nanna please review the release notes
+#3  cb_d3dd377cf949  2026-12-30T09:19:37Z  enki: @nanna please review the release notes
 ```
 
 - `history` takes a conversation id as `admin conversations` prints it: `dm:<a>:<b>`,
@@ -272,17 +272,17 @@ $ callboard admin history group:ops --limit 2 --before 4
 $ callboard admin watch
 watching /home/u/.local/share/callboard/callboard.sqlite: 2 conversations, cursor 3
 watching /home/u/.local/share/callboard/callboard.sqlite: 3 conversations, cursor 5
-#4  dm:enki:niels  niels: can you look at the ops group
+#4  dm:enki:sam  sam: can you look at the ops group
 #5  group:ops  nanna: lgtm
-#6  group:ops  niels: on it
+#6  group:ops  sam: on it
 ```
 
 - `watch` first prints a snapshot line: the store, how many conversations it holds, and its
   message cursor. Then it prints each new message as `#SEQ  CONVERSATION  SENDER: first line`.
   A flagged message shows its message ID and a warning.
 - A new conversation, the first message in an empty one, a membership change, or a store that
-  appears, disappears or is replaced prints a fresh snapshot line, followed by any messages read with it. Above, niels's first direct
-  message (`#4`) started `dm:enki:niels`, so the snapshot line comes first. Its cursor is the last
+  appears, disappears or is replaced prints a fresh snapshot line, followed by any messages read with it. Above, sam's first direct
+  message (`#4`) started `dm:enki:sam`, so the snapshot line comes first. Its cursor is the last
   message read with it (`#5`); `#6` arrived a moment later.
 - It looks for changes every `--interval` seconds (default 0.25, from 0.05 to 10). A missing store
   is watched until it appears.

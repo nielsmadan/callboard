@@ -235,7 +235,8 @@ message ordering, and delivery to the other machines.
   queue an edit for the home (`group rename` accepts a bare new name or `home/<name>`). Former
   names keep resolving on every machine, including for remote `--remote-open` joins.
 - `group remove --force` still works only on groups that were never shared.
-- A federated group's name becomes available when its last member leaves, and the retired group is
+- When its last member leaves, a federated group's name becomes available to `group create`;
+  `group rename` onto it is refused with `group_exists`. The retired group is
   no longer listed in `group list` (even with `--include-archived`), inspectable with `group info`,
   or joinable with `group join`, even if it was `--open`. Former members keep reading messages
   already delivered to them through `history`, `search`, `read <id>`, and `thread <id>`. Previously
@@ -330,7 +331,7 @@ left group:ship2
   rings already delivered stay. The screening audit keeps its records, under the old id.
 
 ```
-$ callboard group remove ship2 --force --as niels
+$ callboard group remove ship2 --force --as sam
 deleted group:ship2 and its 6 messages
 ```
 
