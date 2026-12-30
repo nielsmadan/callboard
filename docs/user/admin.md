@@ -232,7 +232,8 @@ restored group:ops
   still send to the conversation: a new message does not restore it, and it rings as before.
 - Agents see the difference only in listings: `group list`, `conversations` and `search` skip
   archived conversations unless given `--include-archived`
-  ([Chat](chat.md#finding-groups-and-conversations)).
+  ([Chat](chat.md#finding-groups-and-conversations)). Recreating a retired shared (or previously
+  shared) group that was archived starts the new instance unarchived, both at home and on replicas.
 
 ## Deleting a group
 

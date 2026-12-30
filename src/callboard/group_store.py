@@ -160,6 +160,7 @@ def retire(conn: sqlite3.Connection, group: GroupInstance) -> None:
     conn.execute("UPDATE group_instances SET retired = 1 WHERE id = ?", (group.key.id,))
     conn.execute("UPDATE group_memberships SET active = 0 WHERE instance_id = ?", (group.key.id,))
     conn.execute("DELETE FROM members WHERE conversation_id = ?", (group.conversation_id,))
+    conn.execute("UPDATE conversations SET open = 0 WHERE id = ?", (group.conversation_id,))
 
 
 def share(conn: sqlite3.Connection, group: GroupInstance) -> None:

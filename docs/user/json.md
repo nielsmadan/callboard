@@ -460,8 +460,14 @@ cleaned text or `null` for `describe`). Match any later refusal by `id` in
 ```
 
 `aliases` lists former ids. `members` and `attention` are `null` for an open group the caller has
-not joined; a closed group the caller is not in is `conversation_not_found` (exit 3).
-`attention` is the caller's effective level.
+not joined; a closed group the caller is not in, or a retired shared (or previously shared) group,
+is `conversation_not_found` (exit 3). `attention` is the caller's effective level. `messages`
+counts only posts of the active group instance (excluding retired earlier generations): purely
+local groups and locally recreated unshared groups report the active instance's total count, while
+active shared groups count only active-instance posts readable by the caller (including for
+unjoined `--open` callers: `0` for never-members, or prior readable posts from the active instance
+for former members). Recreating a retired archived group starts with `"archived": false`, both at
+home and on replicas.
 
 ## `callboard attention [<ref> [<level>]] --json`
 
@@ -815,11 +821,13 @@ true (`--peek`). `following` says whether the caller follows the thread, after a
 ]}
 ```
 
-`groups` holds the open groups and the groups the caller is a member of, ordered by name. `open`
-says whether anyone can `group join` it and `joined` whether the caller is a member. Archived
-groups are left out unless `--include-archived`; `--project P` keeps one project's groups. There
-are no messages, previews or members. `description` is `null` when none is set. `attention` is the
-caller's effective level, and `null` for a group the caller has not joined.
+`groups` holds the active open groups and the groups the caller is a member of, ordered by name.
+`open` says whether anyone can `group join` it and `joined` whether the caller is a member.
+Archived groups are left out unless `--include-archived`, and retired shared (or previously shared)
+groups are omitted even if they were `--open` or with `--include-archived`; `--project P` keeps
+one project's groups. There are no messages, previews or members. `description` is `null` when none
+is set. `attention` is the caller's effective level, and `null` for a group the caller has not
+joined.
 
 ## `callboard contacts --json`
 
