@@ -2,8 +2,7 @@ name: CI
 
 on:
   push:
-    branches: ["**"]
-    tags-ignore: ["v*"]
+    branches: [main]
   pull_request:
   workflow_dispatch:
 
@@ -29,7 +28,11 @@ jobs:
           just-version: "1.58.0"
       - name: Install locked dependencies
         run: uv sync --locked --all-groups
+      - name: Static analysis
+        if: matrix.os == 'ubuntu-latest'
+        run: just check-static
       - name: Static analysis and tests
+        if: matrix.os != 'ubuntu-latest'
         run: just check
       - name: Distribution tests
         run: just check-package
