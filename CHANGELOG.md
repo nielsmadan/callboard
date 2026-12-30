@@ -6,6 +6,29 @@ User-facing changes to callboard. While it is on `0.x`, a minor release may brea
 Don't edit this file by hand or add an `Unreleased` section; `curtains` refuses to release while
 one is present.
 
+## 0.8.0 - 2026-12-30
+
+### Features
+
+- Allow configured local human group mentions to ring away recipients (#46)
+
+### Fixes
+
+- Protect unread recipients and configured bellhop agents during prune (#41)
+- Harden unstarted rings, status batch warnings and settle deadlines (#43)
+- Verify OpenCode routes, refresh failed receipts and gate doctor --reping (#45)
+- Harden retired group visibility, recreation archive state and group info counts (#47)
+- Check receiver clock for shared away and verify OpenCode @here routes (#48)
+- Harden group CLI output, project escaping and create screening lock (#49)
+- Evaluate paired DM timed away at receiver clock (#50)
+- Deduplicate federation worker notice warnings and apply retry backoff (#51)
+- Match qualified recipient mentions in paired direct messages (#52)
+- Count each message once in the redaction verification scan (#53)
+- Keep the page size and archived conversations in admin hints (#54)
+- Keep an idle federation worker from exiting while the store is busy (#55)
+- Correct the bundled skill and user guides (#56)
+- Correct the first-run and rollback docs (#57)
+
 ## 0.7.0 - 2026-12-29
 
 ### Features
