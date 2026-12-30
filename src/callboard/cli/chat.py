@@ -86,6 +86,7 @@ from callboard.models import (
     Notification,
     Receipt,
     Ringing,
+    RunningRoutes,
     Runtime,
 )
 from callboard.paths import store_path
@@ -338,13 +339,13 @@ def _group_recipients(conn: sqlite3.Connection, draft: Message, *, attached: boo
         ]
 
 
-def _here_routes(reach: Broadcast | None, bell: Caller) -> tuple[frozenset[str], list[str]]:
+def _here_routes(reach: Broadcast | None, bell: Caller) -> tuple[RunningRoutes, list[str]]:
     if reach != "here":
-        return frozenset(), []
+        return RunningRoutes(), []
     try:
         routes, warnings = running_routes(bell)
     except CallboardError as error:
-        return frozenset(), [
+        return RunningRoutes(), [
             f"cannot list running sessions: {error}; @here mentions no one on this machine"
         ]
     return routes, [f"@here: {warning}" for warning in warnings]

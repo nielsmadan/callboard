@@ -118,6 +118,12 @@ class LiveSession(BellhopSession):
 
 
 @dataclass(frozen=True)
+class RunningRoutes:
+    routes: frozenset[str] = frozenset()
+    exact_opencode: frozenset[str] = frozenset()
+
+
+@dataclass(frozen=True)
 class Invitation:
     id: str
     sender: str

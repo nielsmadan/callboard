@@ -41,6 +41,7 @@ from callboard.models import (
     LiveSession,
     Participant,
     ParticipantKind,
+    RunningRoutes,
 )
 from callboard.refs import (
     is_opencode_session_id,
@@ -514,14 +515,14 @@ def verified_routes(caller: Caller) -> frozenset[str]:
     return verified_inventory(caller).routes
 
 
-def live_sessions(
+def _live_sessions_reply(
     caller: Caller,
     *,
     session_id: str | None,
     title: str | None,
     cwd: str | None,
     probe: bool,
-) -> tuple[list[LiveSession], list[str]]:
+) -> tuple[Reply, list[LiveSession], list[str]]:
     filters = [
         f"--{key}={value}"
         for key, value in (("session", session_id), ("title", title), ("cwd", cwd))
@@ -532,25 +533,80 @@ def live_sessions(
     legacy = (
         bool(options) and reply.exit_code == USAGE_EXIT and error_code(reply.payload) == "usage"
     )
-    payload = _bellhop("sessions", caller) if legacy else require_ok(reply, "sessions")
+    if legacy:
+        reply = call(caller, ["sessions", "--json"])
+    payload = require_ok(reply, "sessions")
     warnings = warnings_of(payload)
     if legacy:
         warnings = [f"unfiltered bellhop sessions: {warning}" for warning in warnings]
-    return parse_live_sessions(payload), warnings
+    return reply, parse_live_sessions(payload), warnings
 
 
-def running_routes(caller: Caller) -> tuple[frozenset[str], list[str]]:
-    sessions, warnings = live_sessions(caller, session_id=None, title=None, cwd=None, probe=False)
+def live_sessions(
+    caller: Caller,
+    *,
+    session_id: str | None,
+    title: str | None,
+    cwd: str | None,
+    probe: bool,
+) -> tuple[list[LiveSession], list[str]]:
+    _, sessions, warnings = _live_sessions_reply(
+        caller, session_id=session_id, title=title, cwd=cwd, probe=probe
+    )
+    return sessions, warnings
+
+
+def running_routes(caller: Caller) -> tuple[RunningRoutes, list[str]]:
+    reply, sessions, warnings = _live_sessions_reply(
+        caller, session_id=None, title=None, cwd=None, probe=False
+    )
+    sessions_clean = True
+    if reply.exit_code != 0:
+        sessions_clean = False
+        warnings = [
+            *warnings,
+            f"bellhop sessions exited {reply.exit_code} despite an ok response",
+        ]
+    try:
+        parse_session_inventory(reply.payload)
+    except CallboardError as error:
+        sessions_clean = False
+        if not str(error).startswith("incomplete bellhop sessions inventory;"):
+            warnings = [*warnings, str(error)]
     running = {session.session_id for session in sessions}
+    if len(running) != len(sessions):
+        sessions_clean = False
+        warnings = [*warnings, "bellhop sessions returned duplicate session ids"]
     routes = frozenset(route for session in sessions for route in session_routes(session))
     if not running:
-        return routes, warnings
+        return RunningRoutes(routes), warnings
     try:
-        _, bindings = parse_agent_inventory(_bellhop("agents", caller))
+        agents_reply = call(caller, ["agents", "--json"])
+        agents_payload = require_ok(agents_reply, "agents")
+        _, bindings = parse_agent_inventory(agents_payload)
     except CallboardError as error:
-        return routes, [*warnings, f"cannot list bellhop agents: {error}"]
+        return RunningRoutes(routes), [*warnings, f"cannot list bellhop agents: {error}"]
+    agents_clean = agents_reply.exit_code == 0
+    if not agents_clean:
+        warnings = [
+            *warnings,
+            f"bellhop agents exited {agents_reply.exit_code} despite an ok response",
+        ]
+    issues = agent_inventory_issues(agents_payload)
+    if issues:
+        warnings = [*warnings, *issues]
+    exact_opencode = (
+        frozenset(
+            session.session_id
+            for session in sessions
+            if session.agent is None and session.harness == OPENCODE_HARNESS
+        )
+        - claimed_agent_sessions(agents_payload)
+        if sessions_clean and agents_clean and not issues
+        else frozenset()
+    )
     aliases = frozenset(name for name, session_id in bindings.items() if session_id in running)
-    return routes | aliases, warnings
+    return RunningRoutes(routes | aliases, exact_opencode), warnings
 
 
 def route_of(session: BellhopSession) -> str:
