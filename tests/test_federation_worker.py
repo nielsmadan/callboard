@@ -15,7 +15,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from callboard.bellhop_client import Caller, Reply, call
+from callboard.bellhop_client import BellhopNotStarted, Caller, Reply, call
 from callboard.cli import federation as cli
 from callboard.config import Peer
 from callboard.deletion import delete_message
@@ -1034,3 +1034,225 @@ def test_a_notice_left_unsent_by_another_process_is_sent(
     assert notice[notice.index("--key") + 1] == f"delete:{sent}:sam"
     assert "--wake" not in notice
     assert rows("SELECT notice FROM deletion_recipients WHERE recipient = 'sam'") == [("stored",)]
+
+
+def _seed_pending_deletion(
+    cb: Callboard,
+    bellhop: FakeBellhop,
+    store: Path,
+    recipients: Sequence[str],
+    *,
+    group: str | None = None,
+) -> str:
+    bellhop.replay("send", "send-pending.json")
+    if group is not None:
+        assert cb("--as", "lead", "group", "create", group, "--open").code == 0
+        for recipient in recipients:
+            assert cb("--as", recipient, "group", "join", group).code == 0
+        mentions = " ".join(f"@{recipient}" for recipient in recipients)
+        sent = cb(
+            "--as", "lead", "group", "send", group, f"{mentions} synthetic canary", "--json"
+        ).json()["message"]["id"]
+    else:
+        (recipient,) = recipients
+        sent = cb("--as", "lead", "dm", recipient, "synthetic canary", "--json").json()["message"][
+            "id"
+        ]
+    assert isinstance(sent, str)
+    with closing(open_store(store)) as conn:
+        delete_message(conn, sent, "by mistake", CLOCK, sender=None)
+        conn.execute("UPDATE receipts SET ping_state = 'confirmed' WHERE message_id = ?", (sent,))
+    return sent
+
+
+def test_worker_deduplicates_notice_warnings_and_backs_off_with_fake_clock(
+    cb: Callboard,
+    bellhop: FakeBellhop,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    root = tmp_path.resolve()
+    config = _set_config('[federation]\nmachine = "laptop"\n')
+    store = store_path(os.environ).resolve()
+    seed(("lead", None), ("sam", "alpha"), ("tara", "beta"))
+    first = _seed_pending_deletion(cb, bellhop, store, ("sam", "tara"), group="ops")
+    second: str | None = None
+    now = 100.0
+    tick_times: list[float] = []
+    sent_keys: list[str] = []
+    err_lines: list[str] = []
+    fail_ticks = {100.0, 104.0, 112.0, 128.0, 160.0, 220.0, 282.0}
+
+    def send(_caller: Caller, args: Sequence[str], **_kwargs: object) -> Reply:
+        key = args[args.index("--key") + 1]
+        if key.startswith("delete:"):
+            if not tick_times or tick_times[-1] != now:
+                tick_times.append(now)
+            if now in fail_ticks:
+                raise BellhopNotStarted("bellhop not found on PATH", code="bellhop_failed")
+            sent_keys.append(key)
+        return Reply(
+            0, {"status": "ok", "message": {"id": f"bh_{len(sent_keys) + 1:012x}", "state": "sent"}}
+        )
+
+    def advance(seconds: float) -> None:
+        nonlocal now, second
+        now += seconds
+        if now == 282.0 and second is None:
+            err_lines.extend(capsys.readouterr().err.splitlines())
+            second = _seed_pending_deletion(cb, bellhop, store, ("sam",))
+        if now > 286.0:
+            raise KeyboardInterrupt
+
+    monkeypatch.setattr("callboard.ping.call", send)
+    monkeypatch.setattr("callboard.ping.MAX_PARALLEL", 1)
+    monkeypatch.setattr(cli, "time", SimpleNamespace(monotonic=lambda: now, sleep=advance))
+    with pytest.raises(KeyboardInterrupt):
+        cb(*_worker_args(config, store, _executable(root / "bellhop")))
+    err_lines.extend(capsys.readouterr().err.splitlines())
+    assert second is not None
+    assert tick_times == [100.0, 104.0, 112.0, 128.0, 160.0, 220.0, 280.0, 282.0, 286.0]
+    assert sorted(sent_keys) == sorted(
+        [f"delete:{first}:sam", f"delete:{first}:tara", f"delete:{second}:sam"]
+    )
+    warning_first = f"callboard: a deletion notice for {first} is pending; callboard admin deletion {first} lists it"
+    warning_second = f"callboard: a deletion notice for {second} is pending; callboard admin deletion {second} lists it"
+    assert err_lines.count(warning_first) == 6
+    assert err_lines.count(warning_second) == 1
+    assert rows(
+        "SELECT message_id, recipient, notice FROM deletion_recipients ORDER BY message_id, recipient"
+    ) == [
+        (first, "lead", "skipped"),
+        (first, "sam", "stored"),
+        (first, "tara", "stored"),
+        (second, "lead", "skipped"),
+        (second, "sam", "stored"),
+    ]
+
+
+@pytest.mark.parametrize(
+    "direction",
+    ["message_succeeds_notice_fails", "notice_succeeds_message_fails"],
+)
+def test_worker_resets_notify_backoff_on_mixed_notification_progress(
+    cb: Callboard,
+    bellhop: FakeBellhop,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    direction: str,
+) -> None:
+    root = tmp_path.resolve()
+    config = _set_config('[federation]\nmachine = "laptop"\n' + _peer_config("studio", root))
+    store = store_path(os.environ).resolve()
+    seed(("lead", None), ("sam", "alpha"), ("tara", "beta"))
+    _receive_messages(store, "sam", 1, ping="idle")
+    deleted = _seed_pending_deletion(cb, bellhop, store, ("tara",))
+    now = 100.0
+    tick_times: list[float] = []
+    sent_keys: list[str] = []
+
+    def send(_caller: Caller, args: Sequence[str], **_kwargs: object) -> Reply:
+        if not tick_times or tick_times[-1] != now:
+            tick_times.append(now)
+        key = args[args.index("--key") + 1]
+        is_notice = key.startswith("delete:")
+        if now == 100.0:
+            raise BellhopNotStarted("bellhop not found on PATH", code="bellhop_failed")
+        if now == 104.0:
+            if direction == "message_succeeds_notice_fails" and is_notice:
+                raise BellhopNotStarted("bellhop not found on PATH", code="bellhop_failed")
+            if direction == "notice_succeeds_message_fails" and not is_notice:
+                raise BellhopNotStarted("bellhop not found on PATH", code="bellhop_failed")
+        sent_keys.append(key)
+        return Reply(
+            0, {"status": "ok", "message": {"id": f"bh_{len(sent_keys):012x}", "state": "sent"}}
+        )
+
+    def advance(seconds: float) -> None:
+        nonlocal now
+        now += seconds
+        if now > 106.0:
+            raise KeyboardInterrupt
+
+    monkeypatch.setattr("callboard.ping.call", send)
+    monkeypatch.setattr("callboard.ping.MAX_PARALLEL", 1)
+    monkeypatch.setattr(cli, "exchange", lambda *args, **kwargs: {"roster": []})
+    monkeypatch.setattr(cli, "time", SimpleNamespace(monotonic=lambda: now, sleep=advance))
+    with pytest.raises(KeyboardInterrupt):
+        cb(*_worker_args(config, store, _executable(root / "bellhop")))
+    assert tick_times == [100.0, 104.0, 106.0]
+    assert sorted(sent_keys) == sorted(["cb_f00000000001:sam", f"delete:{deleted}:tara"])
+    err = capsys.readouterr().err
+    assert f"a deletion notice for {deleted} is pending" in err
+    assert "ring not sent for sam (cb_f00000000001)" in err
+    assert rows("SELECT ping_state FROM receipts WHERE message_id = 'cb_f00000000001'") == [
+        ("sent",)
+    ]
+    assert rows("SELECT notice FROM deletion_recipients WHERE recipient = 'tara'") == [("stored",)]
+
+
+def test_worker_continues_peer_scheduling_during_notice_backoff_and_delivers_after_window(
+    cb: Callboard,
+    bellhop: FakeBellhop,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    root = tmp_path.resolve()
+    config = _set_config('[federation]\nmachine = "laptop"\n' + _peer_config("studio", root))
+    store = store_path(os.environ).resolve()
+    seed(("lead", None), ("sam", "alpha"), ("tara", "beta"))
+    deleted = _seed_pending_deletion(cb, bellhop, store, ("tara",))
+    now = 100.0
+    peer_times: list[tuple[float, str]] = []
+    notify_events: list[tuple[float, str]] = []
+    remote_seeded = False
+
+    def exchange(
+        _peer: Peer,
+        _machine: str,
+        operation: str,
+        payload: Mapping[str, object],
+        **_kwargs: object,
+    ) -> dict[str, object]:
+        peer_times.append((now, operation))
+        if operation == DIRECTORY:
+            return {"roster": [{"handle": "alex", "kind": "human"}]}
+        return accepted(Request(operation, dict(payload)))
+
+    def send(_caller: Caller, args: Sequence[str], **_kwargs: object) -> Reply:
+        key = args[args.index("--key") + 1]
+        notify_events.append((now, key))
+        if key.startswith("delete:"):
+            raise BellhopNotStarted("bellhop not found on PATH", code="bellhop_failed")
+        return Reply(0, {"status": "ok", "message": {"id": "bh_000000000001", "state": "sent"}})
+
+    def advance(seconds: float) -> None:
+        nonlocal now, remote_seeded
+        now += seconds
+        if now == 106.0 and not remote_seeded:
+            remote_seeded = True
+            _receive_messages(store, "sam", 1, ping="idle")
+            assert cb("--as", "lead", "dm", "studio/alex", "outbound during backoff").code == 0
+        if now > 114.0:
+            raise KeyboardInterrupt
+
+    monkeypatch.setattr("callboard.ping.call", send)
+    monkeypatch.setattr("callboard.ping.MAX_PARALLEL", 1)
+    monkeypatch.setattr(cli, "exchange", exchange)
+    monkeypatch.setattr(cli, "time", SimpleNamespace(monotonic=lambda: now, sleep=advance))
+    with pytest.raises(KeyboardInterrupt):
+        cb(*_worker_args(config, store, _executable(root / "bellhop")))
+    assert peer_times == [(100.0, DIRECTORY), (106.0, DELIVER_DM)]
+    assert notify_events == [
+        (100.0, f"delete:{deleted}:tara"),
+        (104.0, f"delete:{deleted}:tara"),
+        (112.0, "cb_f00000000001:sam"),
+        (112.0, f"delete:{deleted}:tara"),
+        (114.0, f"delete:{deleted}:tara"),
+    ]
+    assert rows("SELECT ping_state FROM receipts WHERE message_id = 'cb_f00000000001'") == [
+        ("sent",)
+    ]
+    assert rows("SELECT notice FROM deletion_recipients WHERE recipient = 'tara'") == [("pending",)]
