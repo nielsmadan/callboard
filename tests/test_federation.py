@@ -2771,3 +2771,294 @@ def test_paired_dm_receive_cli_evaluates_timed_away_at_wall_clock(cb: Callboard)
         ("cli ahead", ahead_author, "sam", "hold", "pending"),
         ("cli expired", delayed_author, "rita", "idle", "pending"),
     ]
+
+
+def _dm_origin(index: int) -> dict[str, str]:
+    return {"machine": "laptop", "id": f"{index:032x}"}
+
+
+def _ring_pending(config_path_: Path, store: Path, bellhop: FakeBellhop) -> list[tuple[str, str]]:
+    bellhop.replay("send", "send-confirmed.json")
+    federation = load_config(config_path_).federation
+    assert federation is not None
+    before = len(bellhop.calls())
+    with closing(open_store(store)) as conn:
+        sent, warnings = ring_remote_messages(
+            conn, federation, caller_for(("bellhop",), os.environ, 20.0), CLOCK
+        )
+    assert warnings == []
+    sends = [argv for argv in bellhop.calls()[before:] if argv[0] == "send"]
+    assert sent == len(sends)
+    return sorted((argv[1], argv[argv.index("--urgency") + 1]) for argv in sends)
+
+
+def test_paired_dm_mentions_attention_and_downstream_rings(
+    cb: Callboard, bellhop: FakeBellhop
+) -> None:
+    config = _config("studio", "laptop")
+    store = store_path(os.environ).resolve()
+    seed(("sam", "sam-route"), ("rita", "rita-route"), ("lin", "lin-route"))
+    with closing(open_store(store)) as conn:
+        pin_machine(conn, "studio")
+        replace_peer_snapshot(
+            conn, "laptop", (RosterEntry("alex", "human"), RosterEntry("sam", "human")), CLOCK
+        )
+
+    assert cb("--as", "sam", "attention", "@laptop/alex", "mentions").code == 0
+    assert cb("--as", "sam", "attention", "@laptop/sam", "mentions").code == 0
+    assert cb("--as", "lin", "attention", "@laptop/alex", "mute").code == 0
+
+    cases: list[tuple[str, str, str, Notification, str, str | None]] = [
+        ("studio/rita", "laptop/alex", "ordinary without mention", "idle", "idle", "pending"),
+        ("studio/sam", "laptop/alex", "mentions-only without mention", "idle", "none", None),
+        ("studio/sam", "laptop/alex", "ping @sam bare", "idle", "idle", "pending"),
+        ("studio/sam", "laptop/alex", "ping @studio/sam qualified", "idle", "idle", "pending"),
+        ("studio/sam", "laptop/alex", "wrong machine @other/sam", "idle", "none", None),
+        ("studio/sam", "laptop/alex", "sender machine @laptop/sam", "idle", "none", None),
+        ("studio/sam", "laptop/alex", "other participant @studio/rita", "idle", "none", None),
+        ("studio/sam", "laptop/sam", "same-name bare @sam", "idle", "idle", "pending"),
+        ("studio/sam", "laptop/sam", "same-name qualified @studio/sam", "idle", "idle", "pending"),
+        ("studio/sam", "laptop/sam", "same-name sender @laptop/sam", "idle", "none", None),
+        ("studio/lin", "laptop/alex", "muted @studio/lin", "idle", "none", None),
+        ("studio/sam", "laptop/alex", "silenced @studio/sam", "none", "none", None),
+        ("studio/sam", "laptop/alex", "silenced bare @sam", "none", "none", None),
+    ]
+    for index, (recipient, sender, body, ping, _, _) in enumerate(cases, start=1):
+        payload = _direct(origin=_dm_origin(index), recipient=recipient, ping=ping) | {
+            "sender": sender,
+            "body": body,
+        }
+        _reply_direct(config, store, payload, receiver_clock=CLOCK, suffix=f"dd{index:010x}")
+
+    assert rows(
+        "SELECT m.body, r.recipient, r.ping, r.ping_state"
+        " FROM receipts AS r JOIN messages AS m ON m.id = r.message_id ORDER BY m.seq"
+    ) == [
+        (body, recipient.partition("/")[2], expected_ping, expected_state)
+        for recipient, _, body, _, expected_ping, expected_state in cases
+    ]
+    assert rows("SELECT message_id, handle FROM mentions") == []
+
+    rung = _ring_pending(config, store, bellhop)
+    assert rung == sorted(
+        [
+            ("rita-route", "idle"),
+            ("sam-route", "idle"),
+            ("sam-route", "idle"),
+            ("sam-route", "idle"),
+            ("sam-route", "idle"),
+        ]
+    )
+
+
+@pytest.mark.parametrize(
+    ("recipient_handle", "body", "expected_ping"),
+    [
+        ("sam", "hi @studio/sam, check this", "idle"),
+        ("sam", "check (@studio/sam).", "idle"),
+        ("sam", "@studio/sam- thanks", "idle"),
+        ("sam", "@studio/sam_, ok", "idle"),
+        ("sam", "@sam- thanks", "idle"),
+        ("sam", "@sam_, ok", "idle"),
+        ("sam", "@studio/sam\u2019s turn", "idle"),
+        ("re-view-", "ping @studio/re-view- now", "idle"),
+        ("re-view-", "ping @re-view- now", "idle"),
+        ("sam", "mail a@studio/sam", "none"),
+        ("sam", "path foo/@studio/sam", "none"),
+        ("sam", "extra @studio/sam/extra", "none"),
+        ("sam", "suffix @studio/samX", "none"),
+        ("sam", "unicode @studio/sam-é", "none"),
+        ("sam", "upper @Studio/sam", "none"),
+        ("sam", "slash @sam/", "none"),
+    ],
+)
+def test_paired_dm_mentions_punctuation_and_non_matches(
+    cb: Callboard,
+    bellhop: FakeBellhop,
+    recipient_handle: str,
+    body: str,
+    expected_ping: str,
+) -> None:
+    config = _config("studio", "laptop")
+    store = store_path(os.environ).resolve()
+    route = f"{recipient_handle}-route"
+    seed((recipient_handle, route))
+    with closing(open_store(store)) as conn:
+        pin_machine(conn, "studio")
+        replace_peer_snapshot(conn, "laptop", (RosterEntry("alex", "human"),), CLOCK)
+
+    assert cb("--as", recipient_handle, "attention", "@laptop/alex", "mentions").code == 0
+
+    payload = _direct(origin=_dm_origin(1), recipient=f"studio/{recipient_handle}", ping="idle") | {
+        "body": body
+    }
+    _reply_direct(config, store, payload, receiver_clock=CLOCK, suffix="ee0000000001")
+
+    expected_state = "pending" if expected_ping == "idle" else None
+    assert rows("SELECT r.recipient, r.ping, r.ping_state FROM receipts AS r") == [
+        (recipient_handle, expected_ping, expected_state)
+    ]
+    assert rows("SELECT message_id, handle FROM mentions") == []
+
+    rung = _ring_pending(config, store, bellhop)
+    assert rung == ([(route, "idle")] if expected_ping == "idle" else [])
+
+
+def test_paired_dm_mentions_machine_name_prefix_collisions(
+    cb: Callboard, bellhop: FakeBellhop
+) -> None:
+    config = _config("studio", "laptop")
+    store = store_path(os.environ).resolve()
+    seed(("laptop", "laptop-route"), ("studio", "studio-route"))
+    with closing(open_store(store)) as conn:
+        pin_machine(conn, "studio")
+        replace_peer_snapshot(conn, "laptop", (RosterEntry("alex", "human"),), CLOCK)
+
+    assert cb("--as", "laptop", "attention", "@laptop/alex", "mentions").code == 0
+    assert cb("--as", "studio", "attention", "@laptop/alex", "mentions").code == 0
+
+    _reply_direct(
+        config,
+        store,
+        _direct(origin=_dm_origin(1), recipient="studio/laptop", ping="idle")
+        | {"body": "root laptop"},
+        receiver_clock=CLOCK,
+        suffix="ff0000000001",
+    )
+    _reply_direct(
+        config,
+        store,
+        _direct(origin=_dm_origin(2), recipient="studio/studio", ping="idle")
+        | {"body": "root studio"},
+        receiver_clock=CLOCK,
+        suffix="ff0000000002",
+    )
+    assert cb("--as", "laptop", "thread", "cb_ff0000000001", "--unfollow").code == 0
+    assert cb("--as", "studio", "thread", "cb_ff0000000002", "--unfollow").code == 0
+
+    top_level: list[tuple[str, str, str, str | None]] = [
+        ("studio/laptop", "prefix @laptop/alex must not match", "none", None),
+        ("studio/laptop", "exact @studio/laptop matches", "idle", "pending"),
+        ("studio/laptop", "bare @laptop matches", "idle", "pending"),
+        ("studio/studio", "local prefix @studio/alex must not match", "none", None),
+        ("studio/studio", "exact @studio/studio matches", "idle", "pending"),
+        ("studio/studio", "bare @studio matches", "idle", "pending"),
+    ]
+    seq = 3
+    for recipient, body, _, _ in top_level:
+        _reply_direct(
+            config,
+            store,
+            _direct(origin=_dm_origin(seq), recipient=recipient, ping="idle") | {"body": body},
+            receiver_clock=CLOCK,
+            suffix=f"ff{seq:010x}",
+        )
+        seq += 1
+
+    thread_replies: list[tuple[str, Mapping[str, str], str]] = [
+        ("studio/laptop", _dm_origin(1), "reply prefix @laptop/alex"),
+        ("studio/laptop", _dm_origin(1), "reply exact @studio/laptop"),
+        ("studio/studio", _dm_origin(2), "reply local prefix @studio/alex"),
+        ("studio/studio", _dm_origin(2), "reply exact @studio/studio"),
+    ]
+    for recipient, parent, body in thread_replies:
+        _reply_direct(
+            config,
+            store,
+            _direct(origin=_dm_origin(seq), recipient=recipient, ping="idle", parent=parent)
+            | {"body": body},
+            receiver_clock=CLOCK,
+            suffix=f"ff{seq:010x}",
+        )
+        seq += 1
+
+    assert rows(
+        "SELECT m.body, r.recipient, r.ping, r.ping_state"
+        " FROM receipts AS r JOIN messages AS m ON m.id = r.message_id ORDER BY m.seq"
+    ) == [
+        ("root laptop", "laptop", "none", None),
+        ("root studio", "studio", "none", None),
+        ("prefix @laptop/alex must not match", "laptop", "none", None),
+        ("exact @studio/laptop matches", "laptop", "idle", "pending"),
+        ("bare @laptop matches", "laptop", "idle", "pending"),
+        ("local prefix @studio/alex must not match", "studio", "none", None),
+        ("exact @studio/studio matches", "studio", "idle", "pending"),
+        ("bare @studio matches", "studio", "idle", "pending"),
+        ("reply exact @studio/laptop", "laptop", "idle", "pending"),
+        ("reply exact @studio/studio", "studio", "idle", "pending"),
+    ]
+    assert rows("SELECT message_id, handle FROM mentions") == []
+
+    rung = _ring_pending(config, store, bellhop)
+    assert rung == sorted(
+        [
+            ("laptop-route", "idle"),
+            ("laptop-route", "idle"),
+            ("studio-route", "idle"),
+            ("studio-route", "idle"),
+            ("laptop-route", "idle"),
+            ("studio-route", "idle"),
+        ]
+    )
+
+
+def test_paired_dm_unfollowed_thread_reply_mentions_and_no_implicit_follow(
+    cb: Callboard, bellhop: FakeBellhop
+) -> None:
+    config = _config("studio", "laptop")
+    store = store_path(os.environ).resolve()
+    seed(("sam", "sam-route"))
+    with closing(open_store(store)) as conn:
+        pin_machine(conn, "studio")
+        replace_peer_snapshot(conn, "laptop", (RosterEntry("alex", "human"),), CLOCK)
+
+    root_origin = _dm_origin(1)
+    _reply_direct(
+        config,
+        store,
+        _direct(origin=root_origin, recipient="studio/sam", ping="idle") | {"body": "thread root"},
+        receiver_clock=CLOCK,
+        suffix="ab0000000001",
+    )
+    assert _ring_pending(config, store, bellhop) == [("sam-route", "idle")]
+    assert cb("--as", "sam", "thread", "cb_ab0000000001", "--unfollow").code == 0
+
+    replies: list[tuple[str, Notification]] = [
+        ("unfollowed without mention", "idle"),
+        ("unfollowed wrong machine @other/sam", "idle"),
+        ("unfollowed sender machine @laptop/sam", "idle"),
+        ("unfollowed other participant @studio/rita", "idle"),
+        ("unfollowed qualified @studio/sam", "idle"),
+        ("unfollowed bare @sam", "idle"),
+        ("unfollowed qualified silenced @studio/sam", "none"),
+        ("unfollowed follow-up without mention", "idle"),
+    ]
+    for index, (body, ping) in enumerate(replies, start=2):
+        _reply_direct(
+            config,
+            store,
+            _direct(origin=_dm_origin(index), recipient="studio/sam", ping=ping, parent=root_origin)
+            | {"body": body},
+            receiver_clock=CLOCK,
+            suffix=f"ab{index:010x}",
+        )
+
+    assert rows(
+        "SELECT m.body, r.recipient, r.ping, r.ping_state"
+        " FROM receipts AS r JOIN messages AS m ON m.id = r.message_id ORDER BY m.seq"
+    ) == [
+        ("thread root", "sam", "idle", "confirmed"),
+        ("unfollowed qualified @studio/sam", "sam", "idle", "pending"),
+        ("unfollowed bare @sam", "sam", "idle", "pending"),
+        ("unfollowed qualified silenced @studio/sam", "sam", "none", None),
+    ]
+    assert rows("SELECT thread_id, handle, follows FROM thread_follows") == [
+        ("cb_ab0000000001", "sam", 0)
+    ]
+    assert rows("SELECT message_id, handle FROM mentions") == []
+
+    rung = _ring_pending(config, store, bellhop)
+    assert rung == [
+        ("sam-route", "idle"),
+        ("sam-route", "idle"),
+    ]
