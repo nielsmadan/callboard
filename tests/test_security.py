@@ -3,11 +3,10 @@ import os
 import pty
 import select
 import signal
-import subprocess
 import sys
 import termios
 import time
-from contextlib import suppress
+from contextlib import ExitStack
 from dataclasses import replace
 from hashlib import sha256
 from pathlib import Path
@@ -18,11 +17,20 @@ from callboard.config import Config, SecurityConfig, load_config
 from callboard.errors import CallboardError
 from callboard.paths import config_path
 from callboard.security import MAX_RESPONSE_BYTES, ScreenResult, ScreenUsage, screen
-from helpers import Callboard, Result
+from helpers import (
+    Callboard,
+    Result,
+    interruptible_command,
+    read_line_before_exit,
+    session_process,
+    suppressed_sigint_command,
+    wait_for_eof,
+)
 
 HELPER_SOURCE = """
 import json
 import os
+import select
 import sys
 import termios
 import time
@@ -42,6 +50,25 @@ if store := os.environ.get('FAKE_SCREEN_STORE'):
 if changed := os.environ.get('FAKE_SCREEN_CONFIG_CHANGE'):
     config = Path(changed)
     config.write_text(config.read_text() + '# concurrent edit\\n')
+if control_path := os.environ.get('FAKE_SCREEN_CONTROL_FIFO'):
+    try:
+        control = os.open(control_path, os.O_RDONLY | os.O_NONBLOCK)
+    except OSError:
+        sys.exit(0)
+else:
+    control = None
+if ready_delay := os.environ.get('FAKE_SCREEN_READY_DELAY'):
+    if control is not None:
+        if select.select([control], [], [], float(ready_delay))[0]:
+            sys.exit(0)
+    else:
+        time.sleep(float(ready_delay))
+if alive_path := os.environ.get('FAKE_SCREEN_ALIVE_FIFO'):
+    try:
+        alive = os.open(alive_path, os.O_WRONLY | os.O_NONBLOCK)
+        os.write(alive, b'1\\n')
+    except OSError:
+        sys.exit(0)
 if os.environ.get('FAKE_SCREEN_TTY'):
     descriptor = sys.stdin.fileno()
     attributes = termios.tcgetattr(descriptor)
@@ -49,7 +76,11 @@ if os.environ.get('FAKE_SCREEN_TTY'):
     termios.tcsetattr(descriptor, termios.TCSANOW, attributes)
     print('echo masked', file=sys.stderr, flush=True)
 if delay := os.environ.get('FAKE_SCREEN_DELAY'):
-    time.sleep(float(delay))
+    if control is not None:
+        if select.select([control], [], [], float(delay))[0]:
+            sys.exit(0)
+    else:
+        time.sleep(float(delay))
 if code := os.environ.get('FAKE_SCREEN_EXIT'):
     if detail := os.environ.get('FAKE_SCREEN_FAILURE_DETAIL'):
         print(detail)
@@ -484,17 +515,35 @@ def test_unsupported_mode_leaves_setup_disabled(
     assert load_config(config_path(os.environ)) == Config()
 
 
-@pytest.mark.parametrize("interrupt", [False, True], ids=["deadline", "keyboard"])
-def test_abnormal_setup_restores_terminal_echo_and_discards_input(
-    helper: Path, monkeypatch: pytest.MonkeyPatch, interrupt: bool
-) -> None:
-    monkeypatch.setenv("FAKE_SCREEN_TTY", "yes")
-    monkeypatch.setenv("FAKE_SCREEN_DELAY", "60")
-    timeout = 5.0 if interrupt else 1.0
-    source = (
-        "import sys; from callboard.cli import main; import callboard.security as security; "
-        f"security.SETUP_TIMEOUT = {timeout}; sys.exit(main(sys.argv[1:]))"
-    )
+def _abnormal_setup_command(
+    helper: Path, *, deadline_fifo: Path | None = None, suppress_sigint: bool = False
+) -> list[str]:
+    if suppress_sigint and deadline_fifo is not None:
+        raise ValueError("suppress_sigint requires deadline_fifo=None")
+    if deadline_fifo is None:
+        source = (
+            "import sys; from callboard.cli import main; import callboard.security as security; "
+            "security.SETUP_TIMEOUT = 60.0; sys.exit(main(sys.argv[1:]))"
+        )
+    else:
+        source = (
+            "import os, select, sys, time; from callboard.cli import main; "
+            "import callboard.security as security; "
+            "security.SETUP_TIMEOUT = 0.2; real_transfer = security._transfer\n"
+            "def _gated_transfer(process, request, deadline):\n"
+            f"    fd = os.open({str(deadline_fifo)!r}, os.O_RDONLY)\n"
+            "    try:\n"
+            "        watched = [fd] if process.stdout is None else [fd, process.stdout.fileno()]\n"
+            "        ready = select.select(watched, [], [], 15.0)[0]\n"
+            "        assert ready\n"
+            "        if fd in ready:\n"
+            "            os.read(fd, 1)\n"
+            "    finally:\n"
+            "        os.close(fd)\n"
+            "    return real_transfer(process, request, time.monotonic() + security.SETUP_TIMEOUT)\n"
+            "security._transfer = _gated_transfer\n"
+            "sys.exit(main(sys.argv[1:]))\n"
+        )
     command = [
         sys.executable,
         "-c",
@@ -510,30 +559,92 @@ def test_abnormal_setup_restores_terminal_echo_and_discards_input(
         str(helper),
         "--json",
     ]
-    master, slave = pty.openpty()
-    try:
+    if deadline_fifo is None:
+        command = interruptible_command(command)
+        if suppress_sigint:
+            command = suppressed_sigint_command(command)
+    return command
+
+
+def _abnormal_setup_env(
+    control_fifo: Path, alive_fifo: Path, *, ready_delay: float
+) -> dict[str, str]:
+    env = dict(os.environ)
+    env["FAKE_SCREEN_TTY"] = "yes"
+    env["FAKE_SCREEN_DELAY"] = "60"
+    env["FAKE_SCREEN_CONTROL_FIFO"] = str(control_fifo)
+    env["FAKE_SCREEN_ALIVE_FIFO"] = str(alive_fifo)
+    if ready_delay:
+        env["FAKE_SCREEN_READY_DELAY"] = str(ready_delay)
+    else:
+        env.pop("FAKE_SCREEN_READY_DELAY", None)
+    return env
+
+
+def _assert_abnormal_setup_restores_terminal(
+    helper: Path,
+    tmp_path: Path,
+    *,
+    interrupt: bool,
+    ready_delay: float = 0.0,
+    suppress_sigint: bool = False,
+) -> None:
+    control_fifo = tmp_path / "setup-control.fifo"
+    alive_fifo = tmp_path / "setup-alive.fifo"
+    os.mkfifo(control_fifo)
+    os.mkfifo(alive_fifo)
+    env = _abnormal_setup_env(control_fifo, alive_fifo, ready_delay=ready_delay)
+    deadline_fifo: Path | None = None
+    if not interrupt:
+        deadline_fifo = tmp_path / "start-deadline.fifo"
+        os.mkfifo(deadline_fifo)
+    command = _abnormal_setup_command(
+        helper, deadline_fifo=deadline_fifo, suppress_sigint=suppress_sigint
+    )
+    with ExitStack() as stack:
+        control_fd = os.open(control_fifo, os.O_RDWR | os.O_NONBLOCK)
+        stack.callback(os.close, control_fd)
+        stack.callback(control_fifo.unlink, missing_ok=True)
+        alive_r = os.open(alive_fifo, os.O_RDONLY | os.O_NONBLOCK)
+        stack.callback(os.close, alive_r)
+        alive_w: int | None = os.open(alive_fifo, os.O_WRONLY | os.O_NONBLOCK)
+        stack.callback(lambda: os.close(alive_w) if alive_w is not None else None)
+        deadline_fd: int | None = None
+        if deadline_fifo is not None:
+            deadline_fd = os.open(deadline_fifo, os.O_RDWR | os.O_NONBLOCK)
+            stack.callback(os.close, deadline_fd)
+        master, slave = pty.openpty()
+        stack.callback(os.close, master)
+        stack.callback(os.close, slave)
         original = termios.tcgetattr(slave)
-        with subprocess.Popen(
-            command,
-            stdin=slave,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            start_new_session=True,
-        ) as call:
-            try:
-                assert call.stderr is not None
-                assert select.select([call.stderr], [], [], 5)[0] == [call.stderr]
-                assert call.stderr.readline() == b"echo masked\n"
-                assert termios.tcgetattr(slave)[3] & termios.ECHO == 0
-                os.write(master, b"pending-test-input")
-                if interrupt:
-                    call.send_signal(signal.SIGINT)
-                output, error = call.communicate(timeout=7)
-            finally:
-                if call.poll() is None:
-                    with suppress(ProcessLookupError):
-                        os.killpg(call.pid, signal.SIGKILL)
+        with session_process(command, stdin=slave, env=env) as call:
+            assert call.stderr is not None
+            line = read_line_before_exit(call.stderr.fileno(), call, timeout=15.0)
+            if line != b"echo masked\n":
+                out, err = call.communicate(timeout=2) if call.poll() is not None else (b"", b"")
+                raise AssertionError(
+                    f"setup helper did not mask echo: line={line!r} code={call.returncode}"
+                    f" out={out!r} err={err!r}"
+                )
+            assert read_line_before_exit(alive_r, call, timeout=5.0) == b"1\n"
+            if alive_w is not None:
+                os.close(alive_w)
+                alive_w = None
+            assert call.poll() is None
+            assert select.select([alive_r], [], [], 0)[0] == []
+            assert termios.tcgetattr(slave)[3] & termios.ECHO == 0
+            os.write(master, b"pending-test-input")
+            triggered = time.monotonic()
+            if interrupt:
+                call.send_signal(signal.SIGINT)
+            else:
+                assert deadline_fd is not None
+                os.write(deadline_fd, b"g")
+            output, error = call.communicate(timeout=10)
+            elapsed = time.monotonic() - triggered
+        assert elapsed < 3
         assert error == b""
+        assert wait_for_eof(alive_r, timeout=2.0)
         assert termios.tcgetattr(slave) == original
         os.write(master, b"next reader\n")
         assert select.select([slave], [], [], 1)[0] == [slave]
@@ -543,6 +654,22 @@ def test_abnormal_setup_restores_terminal_echo_and_discards_input(
             assert (call.returncode, report["error"]["code"]) == (130, "interrupted")
         else:
             assert (call.returncode, report["screening_failure"]) == (1, "timeout")
-    finally:
-        os.close(slave)
-        os.close(master)
+
+
+@pytest.mark.parametrize("interrupt", [False, True], ids=["deadline", "keyboard"])
+def test_abnormal_setup_restores_terminal_echo_and_discards_input(
+    helper: Path, tmp_path: Path, interrupt: bool
+) -> None:
+    _assert_abnormal_setup_restores_terminal(helper, tmp_path, interrupt=interrupt)
+
+
+def test_abnormal_setup_deadline_handles_slow_readiness(helper: Path, tmp_path: Path) -> None:
+    _assert_abnormal_setup_restores_terminal(helper, tmp_path, interrupt=False, ready_delay=0.25)
+
+
+def test_abnormal_setup_keyboard_handles_slow_readiness_and_suppressed_sigint(
+    helper: Path, tmp_path: Path
+) -> None:
+    _assert_abnormal_setup_restores_terminal(
+        helper, tmp_path, interrupt=True, ready_delay=0.15, suppress_sigint=True
+    )

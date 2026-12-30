@@ -1,6 +1,7 @@
 import itertools
 import json
 import os
+import select
 import signal
 import sqlite3
 import subprocess
@@ -8,7 +9,7 @@ import sys
 import threading
 import time
 from collections.abc import Mapping, Sequence
-from contextlib import closing
+from contextlib import ExitStack, closing
 from pathlib import Path
 from typing import Any, TypedDict
 
@@ -27,7 +28,7 @@ from callboard.models import (
     Ping,
     PingState,
 )
-from callboard.paths import store_path
+from callboard.paths import config_path, store_path
 from callboard.ping import (
     Ring,
     Rung,
@@ -40,7 +41,18 @@ from callboard.ping import (
 )
 from callboard.receipts import attended, ring_level
 from callboard.store import open_store, pin_machine
-from helpers import FAKES, Callboard, FakeBellhop, rows, seed
+from helpers import (
+    FAKES,
+    Callboard,
+    FakeBellhop,
+    interruptible_command,
+    read_line_before_exit,
+    rows,
+    seed,
+    session_process,
+    suppressed_sigint_command,
+    wait_for_eof,
+)
 
 SESSION = "sess-nanna"
 
@@ -859,25 +871,105 @@ def test_a_stale_refresh_never_moves_a_sent_receipt_back_to_pending(
     assert _receipt("cb_000000000001", "nanna")[:2] == ("bh_000000000001", "sent")
 
 
-def test_ctrl_c_while_ringing_stops_promptly(bellhop: FakeBellhop) -> None:
-    bellhop.behave(sleep=15)
-    process = subprocess.Popen(
-        [sys.executable, "-m", "callboard", "--as", "enki", "dm", "nanna", "hi"],
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
+BLOCKING_RING_SOURCE = """
+import json
+import os
+import select
+import sys
+
+try:
+    control = os.open(os.environ["FAKE_RING_CONTROL_FIFO"], os.O_RDONLY | os.O_NONBLOCK)
+except OSError:
+    sys.exit(0)
+stdin = sys.stdin.read()
+if delay := float(os.environ.get("FAKE_RING_READY_DELAY", "0")):
+    if select.select([control], [], [], delay)[0]:
+        sys.exit(0)
+payload = (json.dumps({"argv": sys.argv[1:], "stdin": stdin}) + "\\n").encode("utf-8")
+try:
+    ready = os.open(os.environ["FAKE_RING_READY_FIFO"], os.O_WRONLY | os.O_NONBLOCK)
+    os.write(ready, payload)
+except OSError:
+    sys.exit(0)
+select.select([control], [], [], 30.0)
+"""
+
+
+def _assert_ctrl_c_while_ringing_stops_promptly(
+    tmp_path: Path, *, ready_delay: float = 0.0, suppress_sigint: bool = False
+) -> None:
+    wrapper = tmp_path / "blocking-bellhop.py"
+    wrapper.write_text(BLOCKING_RING_SOURCE, encoding="utf-8")
+    config = config_path(os.environ)
+    config.parent.mkdir(parents=True, exist_ok=True)
+    config.write_text(
+        f"ping_command = [{json.dumps(sys.executable)}, {json.dumps(str(wrapper))}]\n",
+        encoding="utf-8",
     )
-    waited = time.monotonic() + 10
-    while time.monotonic() < waited and not any(
-        entry["argv"][0] == "send" for entry in bellhop.entries()
-    ):
-        time.sleep(0.05)
-    time.sleep(0.3)
-    interrupted = time.monotonic()
-    process.send_signal(signal.SIGINT)
-    process.communicate(timeout=20)
-    assert (process.returncode, time.monotonic() - interrupted < 3) == (130, True)
+    ready_fifo = tmp_path / "ring-ready.fifo"
+    control_fifo = tmp_path / "ring-control.fifo"
+    os.mkfifo(ready_fifo)
+    os.mkfifo(control_fifo)
+    env = dict(os.environ)
+    env["FAKE_RING_READY_FIFO"] = str(ready_fifo)
+    env["FAKE_RING_CONTROL_FIFO"] = str(control_fifo)
+    if ready_delay:
+        env["FAKE_RING_READY_DELAY"] = str(ready_delay)
+    else:
+        env.pop("FAKE_RING_READY_DELAY", None)
+    command = interruptible_command(
+        [sys.executable, "-m", "callboard", "--as", "enki", "dm", "nanna", "hi"]
+    )
+    if suppress_sigint:
+        command = suppressed_sigint_command(command)
+    with ExitStack() as stack:
+        control_fd = os.open(control_fifo, os.O_RDWR | os.O_NONBLOCK)
+        stack.callback(os.close, control_fd)
+        stack.callback(control_fifo.unlink, missing_ok=True)
+        ready_r = os.open(ready_fifo, os.O_RDONLY | os.O_NONBLOCK)
+        stack.callback(os.close, ready_r)
+        ready_w: int | None = os.open(ready_fifo, os.O_WRONLY | os.O_NONBLOCK)
+        stack.callback(lambda: os.close(ready_w) if ready_w is not None else None)
+        with session_process(command, stdin=subprocess.DEVNULL, env=env) as process:
+            raw = read_line_before_exit(ready_r, process, timeout=15.0)
+            if ready_w is not None:
+                os.close(ready_w)
+                ready_w = None
+            if not raw.endswith(b"\n"):
+                out, err = (
+                    process.communicate(timeout=2) if process.poll() is not None else (b"", b"")
+                )
+                raise AssertionError(
+                    f"ring helper did not become ready: raw={raw!r} code={process.returncode}"
+                    f" out={out!r} err={err!r}"
+                )
+            ready = json.loads(raw.decode("utf-8"))
+            assert ready["argv"][0] == "send"
+            assert "dm from enki: hi" in ready["stdin"]
+            assert process.poll() is None
+            assert select.select([ready_r], [], [], 0)[0] == []
+            interrupted = time.monotonic()
+            process.send_signal(signal.SIGINT)
+            stdout, stderr = process.communicate(timeout=10)
+            elapsed = time.monotonic() - interrupted
+        assert (process.returncode, elapsed < 3) == (130, True)
+        assert stdout == b""
+        error_text = stderr.decode("utf-8")
+        assert error_text.startswith("callboard: stored cb_") and error_text.endswith(
+            ", then interrupted\n"
+        )
+        assert wait_for_eof(ready_r, timeout=2.0)
+        assert rows("SELECT ping_state, bellhop_id FROM receipts WHERE recipient = 'nanna'") == [
+            ("pending", None)
+        ]
+
+
+def test_ctrl_c_while_ringing_stops_promptly(tmp_path: Path) -> None:
+    _assert_ctrl_c_while_ringing_stops_promptly(tmp_path)
+
+
+def test_ctrl_c_while_ringing_handles_slow_readiness_and_suppressed_sigint(tmp_path: Path) -> None:
+    _assert_ctrl_c_while_ringing_stops_promptly(tmp_path, ready_delay=0.15, suppress_sigint=True)
 
 
 def test_a_kill_refused_for_an_exited_child_still_reports_the_timeout(
