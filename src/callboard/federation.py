@@ -47,7 +47,7 @@ from callboard.group_wire import (
     group_accepted,
     without_parent,
 )
-from callboard.mentions import mentioned
+from callboard.mentions import qualified_mentions
 from callboard.messages import DeliveryOptions, check_parent, insert_delivery, message
 from callboard.models import AuditOutcome, Message, Notification, Participant, RosterEntry
 from callboard.receipts import attended
@@ -182,7 +182,12 @@ def receive_direct(
             direct.created_at,
             thread_id=root,
         )
-        tagged = mentioned(direct.body, [target.handle], sender)
+        # Bare @handle in a paired DM addresses the recipient's machine, not the sender's.
+        tagged = (
+            (target.handle,)
+            if qualified_mentions(direct.body, [direct.recipient], sender, machine)
+            else ()
+        )
         audience = thread_audience(
             conn, root, [target.handle], tagged=tagged, follow_by_default=True
         )
