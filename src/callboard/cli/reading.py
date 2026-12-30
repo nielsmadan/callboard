@@ -421,8 +421,16 @@ def receipts(args: argparse.Namespace, runtime: Runtime) -> int:
     bell = bellhop(runtime, settings(runtime))
     with as_caller(args, runtime, bell) as (conn, caller):
         _, found = require_message(conn, args.message_id, caller.handle)
-        warnings = _refresh(conn, "message", found.id, bell, runtime.clock())
-        confirm_deleted(conn, bell, runtime.clock(), found.id)
+        warnings = list(
+            dict.fromkeys(
+                [
+                    *refresh(conn, "message", found.id, bell, runtime.clock()),
+                    *confirm_deleted(conn, bell, runtime.clock(), found.id),
+                ]
+            )
+        )
+        for warning in warnings:
+            diagnostic(warning)
         ring_notices(conn, bell, runtime.clock(), found.id)
         items = receipts_of(conn, found.id)
         files = [] if found.flagged else attachments_of(conn, [found.id])[found.id]

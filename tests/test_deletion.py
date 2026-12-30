@@ -1,6 +1,7 @@
 import json
 import os
 import sqlite3
+import sys
 import threading
 from collections.abc import Callable
 from contextlib import closing
@@ -2677,3 +2678,306 @@ def test_search_inbox_and_admin_summaries_work_on_older_readonly_schema(cb: Call
     [conv] = convs.json()["conversations"]
     assert conv["id"] == "group:ops"
     assert "deleted" not in conv["last"]
+
+
+def test_bellhop_not_started_preserves_pending_deletion_notice_for_automatic_retry(
+    cb: Callboard, screened: FakeBellhop, tmp_path: Path
+) -> None:
+    message_id = send(cb, "dm", "nanna", CANARY)
+    missing = tmp_path / "no-such-bellhop"
+    cfg = config_path(os.environ)
+    original_config = cfg.read_text(encoding="utf-8")
+    cfg.write_text(f'ping_command = ["{missing}"]\n' + original_config, encoding="utf-8")
+
+    deleted = operator(cb, message_id)
+    assert deleted.code == 0
+    assert f"{message_id} for nanna: notice pending" in deleted.json()["warnings"]
+    assert all("(None)" not in w for w in deleted.json()["warnings"])
+    assert listed(cb, message_id, "nanna") == ("known", "read", "pending", None)
+
+    reping = cb("doctor", "--reping", "--json")
+    assert reping.code in {0, 1}
+    assert (
+        f"a deletion notice for {message_id} is pending;"
+        f" callboard admin deletion {message_id} lists it"
+    ) in reping.json()["warnings"]
+    assert listed(cb, message_id, "nanna") == ("known", "read", "pending", None)
+
+    assert cb("--as", "nanna", "inbox").code == 0
+    assert listed(cb, message_id, "nanna") == ("known", "read", "pending", None)
+
+    cfg.write_text(original_config, encoding="utf-8")
+    assert cb("--as", "nanna", "inbox").code == 0
+    assert listed(cb, message_id, "nanna") == ("known", "read", "stored", None)
+    assert len(notices(screened)) == 1
+
+
+def test_bellhop_not_started_preserves_uncertain_deletion_notice_detail(
+    cb: Callboard, screened: FakeBellhop, tmp_path: Path
+) -> None:
+    message_id = send(cb, "dm", "nanna", CANARY)
+    lose_outcome(screened)
+    assert delete(cb, message_id).code == 0
+    assert listed(cb, message_id, "nanna") == ("known", "read", "uncertain", "outcome_unknown")
+
+    with closing(open_store(store_path(os.environ))) as conn:
+        conn.execute("UPDATE participants SET route = 'sess-other' WHERE handle = 'nanna'")
+        conn.commit()
+    assert cb("doctor", "--reping", "--json").code in {0, 1}
+    assert listed(cb, message_id, "nanna") == ("known", "read", "uncertain", "handle_rebound")
+
+    with closing(open_store(store_path(os.environ))) as conn:
+        conn.execute("UPDATE participants SET route = 'sess-nanna' WHERE handle = 'nanna'")
+        conn.commit()
+
+    missing = tmp_path / "no-such-bellhop"
+    cfg = config_path(os.environ)
+    original_config = cfg.read_text(encoding="utf-8")
+    cfg.write_text(f'ping_command = ["{missing}"]\n' + original_config, encoding="utf-8")
+    try:
+        reping = cb("doctor", "--reping", "--json")
+        assert reping.code in {0, 1}
+        assert listed(cb, message_id, "nanna") == ("known", "read", "uncertain", "handle_rebound")
+        assert (
+            f"a deletion notice for {message_id} is uncertain (handle_rebound);"
+            f" callboard admin deletion {message_id} lists it"
+        ) in reping.json()["warnings"]
+    finally:
+        cfg.write_text(original_config, encoding="utf-8")
+
+
+def test_failed_status_batch_does_not_advance_checked_at_and_preserves_prior_progress(
+    cb: Callboard, screened: FakeBellhop, tmp_path: Path
+) -> None:
+    many_unsettled(cb, screened)
+    count_file = tmp_path / "batch-count"
+    script = tmp_path / "bellhop-partial-status"
+    script.write_text(
+        f"#!{sys.executable}\n"
+        "import json, pathlib, sys\n"
+        "cmd = sys.argv[1] if len(sys.argv) > 1 else ''\n"
+        "if cmd in ('sessions', 'agents'):\n"
+        "    key = 'sessions' if cmd == 'sessions' else 'agents'\n"
+        "    print(json.dumps({'schema_version': 1, 'status': 'ok', 'warnings': [], key: []}))\n"
+        "    sys.exit(0)\n"
+        "if cmd == 'status':\n"
+        f"    counter = pathlib.Path({str(count_file)!r})\n"
+        "    n = int(counter.read_text()) if counter.exists() else 0\n"
+        "    counter.write_text(str(n + 1))\n"
+        "    ids = sys.argv[2:-1]\n"
+        "    if n == 0:\n"
+        "        print(json.dumps({'schema_version': 1, 'status': 'ok',\n"
+        "            'warnings': ['cannot recheck transcripts: partial'],\n"
+        "            'messages': [{'id': ids[0], 'state': 'confirmed', 'urgency': 'idle'}]}))\n"
+        "        sys.exit(0)\n"
+        "    print(json.dumps({'schema_version': 1, 'status': 'error', 'exit_code': 1,\n"
+        "        'error': {'code': 'internal_error', 'message': 'batch 2 down'}}))\n"
+        "    sys.exit(1)\n"
+        "print(json.dumps({'schema_version': 1, 'status': 'ok', 'warnings': [],\n"
+        "    'message': {'id': 'bh_notice', 'state': 'pending', 'urgency': 'idle'}}))\n"
+    )
+    script.chmod(0o755)
+    cfg = config_path(os.environ)
+    original_config = cfg.read_text(encoding="utf-8")
+    cfg.write_text(f'ping_command = ["{script}"]\n' + original_config, encoding="utf-8")
+
+    result = cb("doctor", "--reping", "--json", clock=CLOCK)
+    assert result.code in {0, 1}
+    assert result.json()["warnings"] == [
+        "refreshing receipts: bellhop status: cannot recheck transcripts: partial",
+        "refreshing receipts: bellhop status: batch 2 down",
+    ]
+    assert rows(
+        "SELECT evidence, detail, checked_at FROM deletion_recipients WHERE bellhop_copy = ?",
+        "bh_000000000000",
+    ) == [("known", "inline_ring_late", CLOCK)]
+    assert rows("SELECT count(*) FROM deletion_recipients WHERE checked_at = ?", CLOCK) == [(50,)]
+    assert rows("SELECT count(*) FROM deletion_recipients WHERE checked_at IS NULL") == [(180,)]
+
+    cfg.write_text(original_config, encoding="utf-8")
+    status_reply(screened, fixture="status-confirmed.json")
+    next_batches = status_calls(cb, screened, LATER)
+    assert next_batches[0] == [f"bh_{n:012x}" for n in range(50, 100)]
+
+
+def test_nonfatal_status_warnings_propagate_in_delete_and_admin_delete(
+    cb: Callboard, screened: FakeBellhop
+) -> None:
+    first = _pending(cb, screened)
+    second = _pending(cb, screened)
+    screened.respond(
+        "status",
+        {
+            "schema_version": 1,
+            "status": "ok",
+            "warnings": ["cannot recheck transcripts: denied"],
+            "messages": [],
+        },
+    )
+    sender_deleted = delete(cb, first)
+    assert sender_deleted.code == 0
+    assert sender_deleted.json()["warnings"] == [
+        (
+            f"{first} is deleted; some recipients known to have the text were not notified, or a"
+            " delivery check did not complete;"
+            f" the local operator can run: callboard admin deletion {first}"
+        )
+    ]
+    assert CANARY not in sender_deleted.out + sender_deleted.err
+
+    admin_deleted = operator(cb, second)
+    assert admin_deleted.code == 0
+    assert (
+        "refreshing receipts: bellhop status: cannot recheck transcripts: denied"
+        in admin_deleted.json()["warnings"]
+    )
+    assert (
+        "callboard: refreshing receipts: bellhop status: cannot recheck transcripts: denied\n"
+        in admin_deleted.err
+    )
+    assert CANARY not in admin_deleted.out + admin_deleted.err
+
+
+def test_receipts_propagates_confirm_deleted_warnings_without_duplicates_or_leaks(
+    cb: Callboard, screened: FakeBellhop
+) -> None:
+    message_id = _pending(cb, screened)
+    assert delete(cb, message_id).code == 0
+
+    screened.respond(
+        "status",
+        {
+            "schema_version": 1,
+            "status": "error",
+            "exit_code": 1,
+            "error": {"code": "internal_error", "message": "status unavailable"},
+        },
+    )
+    expected_error = "refreshing receipts: bellhop status: status unavailable"
+    past_text = cb("--as", "enki", "receipts", message_id, clock=NEXT_DAY)
+    assert (past_text.code, past_text.err) == (0, f"callboard: {expected_error}\n")
+    assert CANARY not in past_text.out + past_text.err
+
+    past_json = cb("--as", "enki", "receipts", message_id, "--json", clock=NEXT_DAY)
+    assert (past_json.code, past_json.err) == (0, f"callboard: {expected_error}\n")
+    assert past_json.json()["warnings"] == [expected_error]
+    assert CANARY not in past_json.out + past_json.err
+
+    recent_json = cb("--as", "enki", "receipts", message_id, "--json", clock=CLOCK)
+    assert (recent_json.code, recent_json.err) == (0, f"callboard: {expected_error}\n")
+    assert recent_json.json()["warnings"] == [expected_error]
+
+    screened.respond(
+        "status",
+        {
+            "schema_version": 1,
+            "status": "ok",
+            "warnings": ["cannot recheck transcripts: denied"],
+            "messages": [],
+        },
+    )
+    expected_warn = "refreshing receipts: bellhop status: cannot recheck transcripts: denied"
+    warn_text = cb("--as", "enki", "receipts", message_id, clock=NEXT_DAY)
+    assert (warn_text.code, warn_text.err) == (0, f"callboard: {expected_warn}\n")
+    warn_json = cb("--as", "enki", "receipts", message_id, "--json", clock=CLOCK)
+    assert (warn_json.code, warn_json.err) == (0, f"callboard: {expected_warn}\n")
+    assert warn_json.json()["warnings"] == [expected_warn]
+    assert CANARY not in warn_json.out + warn_json.err
+
+    screened.respond(
+        "status",
+        {
+            "schema_version": 1,
+            "status": "ok",
+            "warnings": [],
+            "messages": [{"id": bellhop_ids()["nanna"], "state": "confirmed", "urgency": "idle"}],
+        },
+    )
+    screened.replay("send", "send-no-route.json")
+    promoted = cb("--as", "enki", "receipts", message_id, "--json", clock=NEXT_DAY)
+    assert (promoted.code, promoted.err, promoted.json()["warnings"]) == (0, "", [])
+    assert listed(cb, message_id, "nanna") == (
+        "known",
+        "inline_ring_late",
+        "refused",
+        "not_delivered",
+    )
+
+
+def test_receipts_propagates_distinct_refresh_and_confirm_warnings_in_order(
+    cb: Callboard, screened: FakeBellhop, tmp_path: Path
+) -> None:
+    message_id = _pending(cb, screened)
+    assert delete(cb, message_id).code == 0
+    count_file = tmp_path / "status-count"
+    script = tmp_path / "bellhop-two-status"
+    script.write_text(
+        f"#!{sys.executable}\n"
+        "import json, pathlib, sys\n"
+        f"counter = pathlib.Path({str(count_file)!r})\n"
+        "n = int(counter.read_text()) if counter.exists() else 0\n"
+        "counter.write_text(str(n + 1))\n"
+        "warnings = ['warning alpha'] if n == 0 else ['warning alpha', 'warning beta']\n"
+        "print(json.dumps({'schema_version': 1, 'status': 'ok', 'warnings': warnings, 'messages': []}))\n"
+    )
+    script.chmod(0o755)
+    cfg = config_path(os.environ)
+    original_config = cfg.read_text(encoding="utf-8")
+    cfg.write_text(f'ping_command = ["{script}"]\n' + original_config, encoding="utf-8")
+    try:
+        result = cb("--as", "enki", "receipts", message_id, "--json", clock=CLOCK)
+    finally:
+        cfg.write_text(original_config, encoding="utf-8")
+    expected = [
+        "refreshing receipts: bellhop status: warning alpha",
+        "refreshing receipts: bellhop status: warning beta",
+    ]
+    assert result.code == 0
+    assert result.json()["warnings"] == expected
+    assert result.err == "".join(f"callboard: {item}\n" for item in expected)
+
+
+def test_confirm_and_refresh_deduplicate_identical_nonfatal_warnings(
+    cb: Callboard, screened: FakeBellhop
+) -> None:
+    _pending(cb, screened)
+    screened.respond(
+        "status",
+        {
+            "schema_version": 1,
+            "status": "ok",
+            "warnings": [
+                "cannot recheck transcripts: denied",
+                "cannot recheck transcripts: denied",
+            ],
+            "messages": [],
+        },
+    )
+    refreshed = cb("--as", "nanna", "inbox", "--json", clock=CLOCK)
+    assert refreshed.code == 0
+    assert refreshed.json()["warnings"] == [
+        "refreshing receipts: bellhop status: cannot recheck transcripts: denied"
+    ]
+    assert refreshed.err == (
+        "callboard: refreshing receipts: bellhop status: cannot recheck transcripts: denied\n"
+    )
+
+    many_unsettled(cb, screened)
+    screened.respond(
+        "status",
+        {
+            "schema_version": 1,
+            "status": "ok",
+            "warnings": [
+                "cannot recheck transcripts: denied",
+                "cannot recheck transcripts: denied",
+            ],
+            "messages": [],
+        },
+    )
+    result = cb("doctor", "--reping", "--json", clock=CLOCK)
+    assert result.code in {0, 1}
+    assert result.json()["warnings"] == [
+        "refreshing receipts: bellhop status: cannot recheck transcripts: denied"
+    ]
+    assert rows("SELECT count(*) FROM deletion_recipients WHERE checked_at = ?", CLOCK) == [(200,)]

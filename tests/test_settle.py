@@ -13,7 +13,8 @@ from typing import Any
 import pytest
 
 from callboard import ping
-from callboard.bellhop_client import SETTLED_DETAIL, Reply, arrival, call, parse_message
+from callboard.bellhop_client import SETTLED_DETAIL, Caller, Reply, arrival, call, parse_message
+from callboard.models import WaitingRing, quiet
 from callboard.paths import store_path
 from callboard.receipts import mark_read
 from callboard.store import mark_invitation_read, open_store, write
@@ -703,6 +704,138 @@ def test_a_locked_store_cannot_hold_a_read_beyond_the_settle_limit(
     with closing(holder):
         assert traced("--as", "nanna", "read", "@enki") == (0, DM_LINE, "")
     assert time.monotonic() - started < 10
+    [event] = settle_events()
+    assert event["error"] == "database is locked"
+    assert state(message_id) == ("pending", CLOCK, ring_id(message_id))
+
+
+def test_settle_respects_short_caller_budget_and_near_deadline(
+    cb: Callboard, traced: Callboard, people: FakeBellhop, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    message_id = send(cb, "dm", "nanna", "hi")
+    monkeypatch.setattr(ping, "SETTLE_SECONDS", 5.0)
+    people.behave(sleep=10)
+    started = time.monotonic()
+    assert traced("--as", "nanna", "read", "@enki", deadline=0.5) == (0, DM_LINE, "")
+    elapsed = time.monotonic() - started
+    assert elapsed < 3.0
+    [event] = settle_events()
+    assert str(event["error"]).startswith("bellhop settle timed out after 0.")
+    assert state(message_id) == ("pending", CLOCK, ring_id(message_id))
+
+    recorded: list[dict[str, object]] = []
+
+    def record_event(name: str, /, **fields: object) -> None:
+        recorded.append({"event": name, **fields})
+
+    with closing(open_store(store_path(os.environ))) as conn:
+        near_deadline = Caller(
+            ("bellhop",), os.environ, deadline=time.monotonic() + 0.3, budget=20.0
+        )
+        started = time.monotonic()
+        ping.settle(
+            conn,
+            [WaitingRing(message_id, "nanna", ring_id(message_id))],
+            near_deadline,
+            CLOCK,
+            record_event,
+        )
+        assert time.monotonic() - started < 3.0
+        assert str(recorded[-1]["error"]).startswith("bellhop settle timed out after 0.")
+
+        short_budget_far_deadline = Caller(
+            ("bellhop",), os.environ, deadline=time.monotonic() + 20.0, budget=0.3
+        )
+        started = time.monotonic()
+        ping.settle(
+            conn,
+            [WaitingRing(message_id, "nanna", ring_id(message_id))],
+            short_budget_far_deadline,
+            CLOCK,
+            record_event,
+        )
+        assert time.monotonic() - started < 3.0
+        assert str(recorded[-1]["error"]).startswith("bellhop settle timed out after 0.")
+
+
+def test_settle_supports_zero_budget_strict_deadline_caller(
+    cb: Callboard, people: FakeBellhop, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    message_id = send(cb, "dm", "nanna", LONG)
+    settles(people, ring_id(message_id))
+    with closing(open_store(store_path(os.environ))) as conn:
+        strict_caller = Caller(
+            ("bellhop",), os.environ, deadline=time.monotonic() + 5.0, budget=0.0
+        )
+        ping.settle(
+            conn,
+            [WaitingRing(message_id, "nanna", ring_id(message_id))],
+            strict_caller,
+            CLOCK,
+            quiet,
+        )
+    assert settle_calls(people) == [["settle", ring_id(message_id), "--json"]]
+    assert state(message_id) == ("read", None, ring_id(message_id))
+
+    second = send(cb, "dm", "nanna", LONG)
+    people.behave(sleep=10)
+    recorded: list[dict[str, object]] = []
+
+    def record_event(name: str, /, **fields: object) -> None:
+        recorded.append({"event": name, **fields})
+
+    with closing(open_store(store_path(os.environ))) as conn:
+        monkeypatch.setattr(ping, "SETTLE_SECONDS", 5.0)
+        short_strict = Caller(("bellhop",), os.environ, deadline=time.monotonic() + 0.3, budget=0.0)
+        started = time.monotonic()
+        ping.settle(
+            conn,
+            [WaitingRing(second, "nanna", ring_id(second))],
+            short_strict,
+            CLOCK,
+            record_event,
+        )
+        assert time.monotonic() - started < 3.0
+        assert str(recorded[-1]["error"]).startswith("bellhop settle timed out after 0.")
+
+        monkeypatch.setattr(ping, "SETTLE_SECONDS", 0.4)
+        far_strict = Caller(("bellhop",), os.environ, deadline=time.monotonic() + 20.0, budget=0.0)
+        started = time.monotonic()
+        ping.settle(
+            conn,
+            [WaitingRing(second, "nanna", ring_id(second))],
+            far_strict,
+            CLOCK,
+            record_event,
+        )
+        assert time.monotonic() - started < 3.0
+        assert str(recorded[-1]["error"]).startswith("bellhop settle timed out after 0.")
+
+
+def test_settle_bounds_locked_store_wait_by_short_caller_budget(
+    cb: Callboard, traced: Callboard, people: FakeBellhop, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    message_id = send(cb, "dm", "nanna", "hi")
+    holder = sqlite3.connect(store_path(os.environ), isolation_level=None)
+
+    def lock_then_answer(*_args: Any, **_kwargs: Any) -> Reply:
+        holder.execute("BEGIN IMMEDIATE")
+        return Reply(
+            0,
+            {
+                "schema_version": 1,
+                "status": "ok",
+                "warnings": [],
+                "messages": [answered(ring_id(message_id))],
+            },
+        )
+
+    monkeypatch.setattr(ping, "SETTLE_SECONDS", 5.0)
+    monkeypatch.setattr(ping, "call", lock_then_answer)
+    started = time.monotonic()
+    with closing(holder):
+        assert traced("--as", "nanna", "read", "@enki", deadline=0.4) == (0, DM_LINE, "")
+    assert time.monotonic() - started < 3.0
     [event] = settle_events()
     assert event["error"] == "database is locked"
     assert state(message_id) == ("pending", CLOCK, ring_id(message_id))

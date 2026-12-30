@@ -118,13 +118,16 @@ Before deleting, Callboard asks Bellhop about every unsettled ring that carried 
 `callboard receipts <id>` and `callboard doctor --reping` ask again later, and a ring confirmed then
 becomes `known`. `callboard inbox` and `callboard back` can also find a recent one. The notice is then
 sent at once, or by the next of these commands or the federation worker. Reping checks up to 200 such
-rings a run, those checked longest ago first. A missing, failed or expired answer never turns
+rings a run, those checked longest ago first; a failed status batch does not advance their check
+timestamps, so they stay first on the next run. A missing, failed or expired answer never turns
 `uncertain` into `none`.
 
 Only `known` recipients and the author, on this machine, are notified. Whether someone had the text and whether they
 can safely be told are separate: a `known` recipient with a skipped notice still needs telling, and
 the command warns you with the reason. A notice's state is one of:
 
+- `pending`: not yet attempted (for example because Bellhop could not start or the deadline ran
+  out). Retried automatically by later commands and does not expire.
 - `stored`: Bellhop accepted it. That does not mean it was read. For a stopped agent it waits, and
   does not start the agent.
 - `refused`: Bellhop refused it.

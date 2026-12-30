@@ -572,6 +572,7 @@ def _from_reply(ring: Ring, reply: Reply) -> Rung:
                     "bellhop send returned no message",
                     note_stored=True,
                 ),
+                *_ring_warnings("ring outcome unclear", ring, raw_warnings),
             ),
         )
     held = (
@@ -637,20 +638,13 @@ def ring_one(
                 ),
             ),
         )
-    except BellhopDeadlineExpired as error:
+    except (BellhopDeadlineExpired, BellhopNotStarted) as error:
         return Rung(
             ring,
             None,
             False,
             (_ring_line("ring not sent", ring, str(error), note_stored=True),),
             attempted=False,
-        )
-    except BellhopNotStarted as error:
-        return Rung(
-            ring,
-            None,
-            False,
-            (_ring_line("ring not sent", ring, str(error), note_stored=True),),
         )
     except CallboardError as error:
         return Rung(
@@ -836,11 +830,12 @@ def _record_settled(
     now: str,
     *,
     clear_holder: bool | Collection[str] = False,
+    busy_seconds: float = SETTLE_SECONDS,
 ) -> None:
     answered = [(ring, found[ring.bellhop_id]) for ring in rings if ring.bellhop_id in found]
     if not answered:
         return
-    with busy_at_most(conn, SETTLE_SECONDS), write(conn):
+    with busy_at_most(conn, busy_seconds), write(conn):
         _store_states(
             conn,
             [item for ring, item in answered if not INVITATION_ID.fullmatch(ring.message_id)],
@@ -875,20 +870,24 @@ def settle(
     if not rings:
         return
     ids = [ring.bellhop_id for ring in rings]
+    cap = min(caller.budget, SETTLE_SECONDS) if caller.budget > 0 else SETTLE_SECONDS
     within = replace(
         caller,
-        deadline=min(caller.deadline, time.monotonic() + SETTLE_SECONDS),
-        budget=SETTLE_SECONDS,
+        deadline=min(caller.deadline, time.monotonic() + cap),
+        budget=min(caller.budget, SETTLE_SECONDS),
     )
     found: dict[str, BellhopMessage] = {}
     error: str | None = None
     unsupported = False
     try:
-        reply = call(within, ["settle", *ids, "--json"])
+        reply = call(within, ["settle", *ids, "--json"], worst=0)
         unsupported = error_code(reply.payload) == "usage"
         if not unsupported:
             found = parse_status(require_ok(reply, "settle"), "settle")
-            _record_settled(conn, rings, found, now, clear_holder=clear_holder)
+            remaining = max(0.0, within.deadline - time.monotonic())
+            _record_settled(
+                conn, rings, found, now, clear_holder=clear_holder, busy_seconds=remaining
+            )
     except (CallboardError, sqlite3.Error) as failure:
         error = str(failure)
     trace(
@@ -1200,10 +1199,11 @@ def ring_notices(
         )
     stored = sum(state == "stored" for state, *_ in outcomes)
     return stored, [
-        f"a deletion notice for {row['message_id']} is {state} ({detail});"
+        f"a deletion notice for {row['message_id']} is {state}"
+        f"{f' ({detail})' if detail else ''};"
         f" callboard admin deletion {row['message_id']} lists it"
         for state, detail, _, row in outcomes
-        if state not in {"pending", "stored"}
+        if state != "stored"
     ]
 
 
@@ -1233,7 +1233,8 @@ def _statuses(
         if payload.get("status") != "ok":
             return None, [f"refreshing receipts: bellhop status: {error_message(payload)}"]
         return parse_status(payload), [
-            f"refreshing receipts: bellhop status: {item}" for item in warnings_of(payload)
+            f"refreshing receipts: bellhop status: {item}"
+            for item in dict.fromkeys(warnings_of(payload))
         ]
     except CallboardError as error:
         return None, [f"refreshing receipts: {error}"]
@@ -1337,13 +1338,15 @@ def _record_confirmed(
 
 
 def _confirm(conn: sqlite3.Connection, ids: Sequence[str], caller: Caller, now: str) -> list[str]:
+    collected: list[str] = []
     for start in range(0, len(ids), CONFIRM_BATCH):
         batch = ids[start : start + CONFIRM_BATCH]
         found, warnings = _statuses(batch, caller)
-        _record_confirmed(conn, batch, list((found or {}).values()), now)
+        collected.extend(warnings)
         if found is None:
-            return warnings
-    return []
+            return list(dict.fromkeys(collected))
+        _record_confirmed(conn, batch, list(found.values()), now)
+    return list(dict.fromkeys(collected))
 
 
 def confirm_before_deletion(

@@ -879,7 +879,9 @@ unknown conversation `conversation_not_found` (both exit 3).
 Before answering, `receipts` and `inbox` refresh recent receipts that are `pending`, `sending` or
 `sent`, have a `bellhop_id` and use `idle` or `now`. They use one `bellhop status <id>... --json`
 call. The 15-minute window starts when the message was created for local pings and when the
-receiver submitted the notice to Bellhop for federated messages. A failed refresh is a warning.
+receiver submitted the notice to Bellhop for federated messages. For a deleted message with
+unsettled inline copies, `receipts` also checks Bellhop regardless of the 15-minute window. Failed
+and non-fatal status warnings are passed on without duplicates.
 
 ```json
 {"schema_version": 1, "status": "ok", "warnings": [], "message": message, "receipts": [

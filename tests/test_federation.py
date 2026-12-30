@@ -1566,6 +1566,28 @@ def test_remote_notice_skipped_at_deadline_gets_the_next_attempt(
         ]
 
 
+def test_remote_notice_not_started_does_not_increment_deferrals(
+    bellhop: FakeBellhop, tmp_path: Path
+) -> None:
+    config = _receiver_config()
+    federation = load_config(config).federation
+    assert federation is not None
+    store = store_path(os.environ).resolve()
+    seed(("sam", "alpha"), ("jo", "beta"))
+    _accepted(store, config, _direct(ping="idle"))
+    _accepted(store, config, _direct(origin=SECOND_ORIGIN, recipient="studio/jo", ping="idle"))
+
+    missing = caller_for((str(tmp_path / "no-such-bellhop"),), {}, 5.0)
+    with closing(open_store(store, check_same_thread=False)) as conn:
+        count, warnings = ring_remote_messages(conn, federation, missing, CLOCK)
+    assert count == 0
+    assert len(warnings) == 2
+    assert all("ring not sent for " in warning for warning in warnings)
+    assert rows(
+        "SELECT recipient, ping_state, remote_ring_deferrals FROM receipts ORDER BY recipient"
+    ) == [("jo", "pending", 0), ("sam", "pending", 0)]
+
+
 @pytest.mark.parametrize("accept_first", [False, True])
 def test_overlapping_remote_notice_refusal_preserves_the_accepted_message(
     cb: Callboard, bellhop: FakeBellhop, monkeypatch: pytest.MonkeyPatch, accept_first: bool

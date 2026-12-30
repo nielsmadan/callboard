@@ -1482,6 +1482,53 @@ def test_deadline_expired_reports_ring_not_sent_and_not_attempted() -> None:
     )
 
 
+def test_bellhop_not_started_reports_ring_not_sent_and_not_attempted(tmp_path: Path) -> None:
+    ring = Ring("cb_000000000001", "nanna", SESSION, "idle", "enki", "text")
+    missing_path_caller = caller_for(["bellhop"], {"PATH": str(tmp_path)}, budget=5.0)
+    from_path = ring_one(ring, missing_path_caller)
+    assert (from_path.failed, from_path.attempted, from_path.bellhop) == (False, False, None)
+    assert from_path.warnings == (
+        "ring not sent for nanna (cb_000000000001); message stored: bellhop not found on PATH",
+    )
+
+    missing_exec_caller = caller_for([str(tmp_path / "no-such-bellhop")], {}, budget=5.0)
+    from_spawn = ring_one(ring, missing_exec_caller)
+    assert (from_spawn.failed, from_spawn.attempted, from_spawn.bellhop) == (False, False, None)
+    assert from_spawn.warnings[0].startswith(
+        "ring not sent for nanna (cb_000000000001); message stored: cannot run bellhop send:"
+    )
+
+
+def test_malformed_ok_reply_without_message_preserves_non_routine_warnings(
+    cb: Callboard, bellhop: FakeBellhop
+) -> None:
+    envelope = {
+        "schema_version": 1,
+        "status": "ok",
+        "warnings": [
+            "not confirmed within 5s",
+            "cannot reach pi sessions: timed out",
+        ],
+        "message": {"id": 7},
+    }
+    bellhop.behave(raw=json.dumps(envelope))
+    result = cb("--as", "enki", "dm", "nanna", "hello", "--json")
+    expected = [
+        (
+            "ring outcome unclear for nanna (cb_000000000001); message stored:"
+            " bellhop send returned no message"
+        ),
+        (
+            "ring outcome unclear for nanna (cb_000000000001); warning:"
+            " cannot reach pi sessions: timed out"
+        ),
+    ]
+    assert result.code == 0
+    assert result.json()["warnings"] == expected
+    assert result.err == "".join(f"callboard: {line}\n" for line in expected)
+    assert _receipt("cb_000000000001", "nanna")[:2] == (None, "pending")
+
+
 def test_deletion_notice_key_mismatch_still_records_key_mismatch(
     cb: Callboard, bellhop: FakeBellhop, tmp_path: Path
 ) -> None:
