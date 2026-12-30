@@ -31,6 +31,8 @@ mail always, a group only on a mention. A group with members could not be remove
   and `search --in` has its own pair that walks `messages_conversation`; an earlier form that let the planner choose was about a thousand times slower on a 400,000-message
   store. `history` stays out of the private commands: its filters are handles, days and message
   ids, so `trace.jsonl` records them, while `search` keeps its query and filters out.
+- Amended 2026-12-09 by [0009](0009-threads.md): `thread` marks the thread read; `--peek` leaves it
+  unread.
 - **Attention is per recipient and per conversation: `all`, `mentions` or `mute`.** It is a
   pure function (`receipts.attended`) of the conversation kind's level, the ring the sender
   asked for (a group's unmentioned members `idle`, since a group `--now` interrupts only the

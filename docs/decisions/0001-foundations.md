@@ -46,6 +46,11 @@ Product:
   - Topic subscriptions: conversations of kind `topic` and members with role `subscriber`. No
     command creates either.
 - Not now: forums, an MCP adapter, a UI, Telegram.
+- Amended 2026-11-21 by [0003](0003-observer-app.md) and 2026-12-09 by [0009](0009-threads.md): the
+  observer app is a UI, and replies in direct messages and groups are read as threads. Among
+  members who see a thread's root, a reply reaches only followers and mentions, and rings followers
+  as if they were mentioned. A member of a shared group who cannot see the root gets the reply as a
+  main-stream message.
 
 Engineering:
 

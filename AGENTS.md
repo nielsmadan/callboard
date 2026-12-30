@@ -39,17 +39,19 @@ standard-library only and covered by `tests/test_release.py`.
 `tests/test_layering.py` machine-enforces the module dependency contract: layer order,
 per-module import allowances, absolute internal imports, and a stdlib-only runtime. Internal
 modules never import the package root. The CLI layer owns parsing, dispatch and presentation;
-the store owns SQL; identity owns calls to `bellhop`. `observe` holds the read-only queries behind
-`callboard admin`, each one read transaction over a connection from `store.open_readonly`.
+`store` owns connections, the schema and transactions; `bellhop_client` is the one adapter that
+runs `bellhop`. `observe` holds the read-only queries behind `callboard admin`, each one read
+transaction over a connection from `store.open_readonly`.
 
 Only SQL runs inside a write transaction: never a subprocess, a push or a file copy.
 
 A member who cannot read a thread's root sees its replies as main-stream messages;
 `group_store.thread_hidden` is that rule, and every query that shows or rings a thread uses it.
 
-`trace` appends one JSON line per command (`cli/dispatch`) and per sent message (`cli/chat`) to
-`trace.jsonl` in the data directory; `Runtime.trace` carries the emitter (`quiet` in tests) and an
-emit never raises. `callboard log` reads it. What a ring did is in bellhop's trace.
+`trace` appends one JSON line per traced command (`command`, `cli/dispatch`), sent message (`sent`,
+`cli/chat`), sent invitation (`invited`, `cli/invitations`) and `bellhop settle` call (`settle`,
+`ping`) to `trace.jsonl` in the data directory; `Runtime.trace` carries the emitter (`quiet` in
+tests) and an emit never raises. `callboard log` reads it. What a ring did is in bellhop's trace.
 
 ## App
 
@@ -74,15 +76,16 @@ goldens in `tests/golden/`, which `tests/test_app_contract.py` pins to the kit's
 ## Conventions
 
 - Target Python 3.13, standard library only at runtime, Ruff at 100 columns, strict mypy over
-  `src`, `tests` and `app/scripts`, at least 80% branch coverage.
+  `src`, `tests`, `scripts` and `app/scripts`, at least 80% branch coverage.
 - New behavior gets observable tests in the matching `tests/test_<module>.py` file.
 - Tests never call a real `bellhop` or agent: `tests/fakes/bellhop` replays the JSON fixtures in
   `tests/contract/`.
 - The agent skill lives in `skills/callboard/SKILL.md` and is bundled into the wheel as
   `callboard/_skills/`. Keep it under 150 lines.
-- Every `$ callboard …` line in `README.md`, `docs/user/` and the skill must parse
-  (`tests/test_docs.py`). Example output in the docs is pasted from real runs, never written by
-  hand; a run against a temporary `HOME` and `tests/fakes/bellhop` is enough.
+- Every `$ callboard …` line and every inline `callboard …` span without `…`, `...` or `[` in
+  `README.md`, `docs/app.md`, `docs/user/` and the skill must parse (`tests/test_docs.py`).
+  Example output in the docs is pasted from real runs, never written by hand; a run against a
+  temporary `HOME` and `tests/fakes/bellhop` is enough.
 - New code normally needs no comments or docstrings. Use names and small typed functions.
 - `--json` prints exactly one object on stdout; `admin watch` alone prints one object per line.
   Diagnostics go to stderr prefixed `callboard: `.
