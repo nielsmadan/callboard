@@ -10,6 +10,7 @@ from collections.abc import Buffer, Callable, Iterator
 from contextlib import closing
 from datetime import datetime
 from pathlib import Path
+from typing import IO, Any
 
 import pytest
 
@@ -599,6 +600,7 @@ def test_a_read_failure_during_the_copy_names_the_stored_file(
 ) -> None:
     out = tmp_path / "copy.bin"
     copied: list[bytes] = []
+    real_open = Path.open
 
     class Source(io.FileIO):
         def read(self, size: int | None = -1, /) -> bytes:
@@ -607,8 +609,17 @@ def test_a_read_failure_during_the_copy_names_the_stored_file(
                 raise OSError(errno.EIO, "Input/output error")
             return super().read(10) or b""
 
-    def opened(path: Path, mode: str) -> io.FileIO:
-        return Source(path, mode)
+    def opened(
+        path: Path,
+        mode: str = "r",
+        buffering: int = -1,
+        encoding: str | None = None,
+        errors: str | None = None,
+        newline: str | None = None,
+    ) -> IO[Any]:
+        if path == sent:
+            return Source(path, mode)
+        return real_open(path, mode, buffering, encoding, errors, newline)
 
     monkeypatch.setattr(Path, "open", opened)
     failed = cb(*GET, "--out", str(out))
