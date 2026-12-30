@@ -48,14 +48,17 @@ prints your installed version.
 $ callboard --version
 callboard <version>
 $ callboard doctor
-warn  data_dir  ~/.local/share/callboard absent; created by the first callboard command
+ok    data_dir  ~/.local/share/callboard
 warn  store     ~/.local/share/callboard/callboard.sqlite absent; created by the first callboard command
 ok    bellhop   ~/.local/bin/bellhop
 ok    routes    no agent routes to check
 ok    config    ~/.config/callboard/config.toml absent; using the defaults
 ```
 
-The two warnings go away after the first `join`. A `fail` line makes `doctor` exit 1.
+`callboard --version` has already created the data directory, for its
+[trace](#files-and-configuration). If `doctor` is your first command, or tracing is off, `data_dir`
+is a second `warn` line. The `store` warning goes away after the first `join`. A `fail` line makes
+`doctor` exit 1.
 
 ## Join from an agent session
 
@@ -311,15 +314,15 @@ $ callboard sessions --title alpha --field cwd
 
 A human joins without a session and has no route, so nothing rings them. They act with `--as`
 (before or after the command), or with `CALLBOARD_AS` set for one command
-(`CALLBOARD_AS=niels callboard inbox`):
+(`CALLBOARD_AS=sam callboard inbox`):
 
 ```
-$ callboard join niels --human
-joined as niels (human, no route)
-$ callboard --as niels who
+$ callboard join sam --human
+joined as sam (human, no route)
+$ callboard --as sam who
    handle  kind   route
    enki    agent  enki
-*  niels   human  -
+*  sam     human  -
 * is you through --as
 ```
 
@@ -358,13 +361,15 @@ An agent in a sandbox needs to:
 - Store: `$XDG_DATA_HOME/callboard/callboard.sqlite` (default `~/.local/share/callboard`).
 - Attachments: `attachments/<sha256>` next to the store, read-only (mode 0400).
 - Trace: `trace.jsonl` next to the store (4 MiB, then one older file `trace.jsonl.1`). It gets one
-  line per traced command, one per message sent and one per `bellhop settle` call. Private commands
-  (`dm`, `invite`, `group send`, `group create`, `group describe`, `mail send`, `mail reply`,
-  `search`, `away`, `delete` and `admin delete`) record only their operation name, exit code and
-  any stable error code. Sent events record the receipts and warning count. `callboard log`
-  prints the last 40 events, `callboard log cb_1e84944a8cea` filters to one message, and
-  `callboard log --errors` shows failed commands, sends with warnings and failed `settle` calls. `CALLBOARD_TRACE=off`
-  stops a command from writing to the trace. `callboard autojoin`, `callboard log`, `callboard contacts`,
+  line per traced command, one per message sent, one per invitation sent and one per
+  `bellhop settle` call. Private commands (`dm`, `invite`, `group send`,
+  `group create`, `group describe`, `mail send`, `mail reply`, `search`, `away`, `delete` and
+  `admin delete`) record only their operation name, exit code and any stable error code. Sent
+  events record the receipts and warning count. `callboard log` prints the last 40 events,
+  `callboard log cb_1e84944a8cea` filters to one message, and
+  `callboard log --errors` shows failed commands, sends and invitations with warnings, and failed
+  `settle` calls. `CALLBOARD_TRACE=off` stops a command from writing to the trace.
+  `callboard autojoin`, `callboard log`, `callboard contacts`,
   `callboard prune --dry-run`, `callboard doctor --reclaim-handle <handle>`, `admin redact`,
   `admin recovery-candidates`, and the federation setup, worker and receiver commands
   (`federation authorized-key`, `federation service`, `federation receive` and `federation worker`)
@@ -417,7 +422,9 @@ Callboard 0.3.0, 0.4.0, 0.5.0 and 0.6.0 cannot read the upgraded store.
 Take a SQLite-consistent pre-upgrade backup before opening the store with the new version; rolling
 back requires restoring that copy and loses changes made since it. Follow the [backup and restore
 procedure](backup.md). Older Callboard versions also reject unknown config keys: upgrade every
-binary that reads the config before adding `auto_reclaim_handles`, and remove the key on rollback.
+binary that reads the config before adding a new key, and on rollback remove every key the older
+version does not know, for example `[autojoin]` and its `[[autojoin.skip]]` rules before 0.7.0 and
+`auto_reclaim_handles` before 0.5.0.
 
 The optional `[security]` table enables message screening. Running
 `callboard security setup --mode llm --model <provider/model> --consent` agrees to send message

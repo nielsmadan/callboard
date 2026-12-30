@@ -107,5 +107,8 @@ PY
 
 Do not put old `-wal` or `-shm` files beside the restored database. The moved
 `.before-restore` directory is retained for recovery if restore is interrupted or later data is
-needed. Restore the matching config, removing `auto_reclaim_handles` before starting an older
-binary. Verify it with `callboard --version`; only then restart the appropriate Callboard processes.
+needed. Restore the matching config. Before starting an older binary, remove every key it does not
+know, for example `[autojoin]` and its `[[autojoin.skip]]` rules before 0.7.0 and
+`auto_reclaim_handles` before 0.5.0. Check the binary's version with
+`callboard --version`, which does not read the config, and check the config with
+`callboard doctor`; only then restart the appropriate Callboard processes.
