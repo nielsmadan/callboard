@@ -53,6 +53,7 @@ MAX_HOOK_STDIN_BYTES = 1_048_576
 MIN_BUSY_TIMEOUT = 0.05
 POST_BACK_BUSY_TIMEOUT = 0.5
 DEFAULT_SKIP_NOTE = "Startup autojoin skipped by configuration."
+AWAY_PRESERVED_NOTE = " It remains marked away; run `callboard back` when you want all rings again."
 DISCOVERY_RETRY_CODES = frozenset({"not_in_session", "hls_unavailable"})
 
 type AutojoinOutcome = Literal[
@@ -692,12 +693,17 @@ def _resolve_target(
     return _JoinTarget(base, group_project)
 
 
+def _preserves_away(config: Config, handle: str) -> bool:
+    return any(rule.recipient == handle for rule in config.away.allow_group_rings)
+
+
 def _join_new_session(
     ctx: _Context,
     session: BellhopSession,
     claimant_harness: str | None,
     target: _JoinTarget,
     taken: Mapping[str, str],
+    options: AutojoinOptions,
 ) -> AutojoinResult:
     base = target.base
     held = (
@@ -723,6 +729,7 @@ def _join_new_session(
             ctx.config,
             ctx.now_stamp,
             busy_timeout=ctx.busy_timeout(),
+            preserve_away=_preserves_away(ctx.config, handle) and options.end_away is not True,
         )
         try:
             outcome = join_agent(ctx.path, handle, request)
@@ -755,6 +762,7 @@ def _join_new_session(
             )
         else:
             group_result, group_text, group_warnings = None, "has no project group here", ()
+        away_note = AWAY_PRESERVED_NOTE if outcome.still_away else ""
         return AutojoinResult(
             outcome="joined",
             handle=member.handle,
@@ -763,7 +771,7 @@ def _join_new_session(
             away_ended=outcome.ended_away,
             group=group_result,
             reason=None,
-            note=f"This session joined callboard as `{member.handle}` and {group_text}.",
+            note=f"This session joined callboard as `{member.handle}` and {group_text}.{away_note}",
             warnings=group_warnings,
         )
     return _failure_result("failed", last_reason, last_note)
@@ -773,10 +781,13 @@ def _handle_existing(
     ctx: _Context, current: Participant, absent: Mapping[str, Away], options: AutojoinOptions
 ) -> AutojoinResult:
     should_end_away = (
-        options.end_away if options.end_away is not None else ctx.config.autojoin.end_away
+        options.end_away
+        if options.end_away is not None
+        else (ctx.config.autojoin.end_away and not _preserves_away(ctx.config, current.handle))
     )
     if current.handle in absent and should_end_away:
         return _return_from_away(ctx, current)
+    suffix = AWAY_PRESERVED_NOTE if current.handle in absent else ""
     return AutojoinResult(
         outcome="already_joined",
         handle=current.handle,
@@ -785,7 +796,7 @@ def _handle_existing(
         away_ended=False,
         group=None,
         reason=None,
-        note=f"This session is on callboard as `{current.handle}`.",
+        note=f"This session is on callboard as `{current.handle}`.{suffix}",
     )
 
 
@@ -844,4 +855,4 @@ def run_autojoin(
         for member in members
         if member.kind == "human" or member.route is not None
     }
-    return _join_new_session(ctx, session, claimant_harness, target, taken)
+    return _join_new_session(ctx, session, claimant_harness, target, taken, options)

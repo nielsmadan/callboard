@@ -80,6 +80,9 @@ For builders:
   lives in Callboard with generic `[autojoin]` and ordered `[[autojoin.skip]]` settings, a single
   end-to-end startup deadline, fail-closed hook advisories on malformed config, and shared guarded
   join semantics.
+- [0018 — Opt-in group rings through away](decisions/0018-away-group-rings.md): narrow
+  `[[away.allow_group_rings]]` exceptions for exact local human group mentions at `idle`, fail-closed
+  rechecks, and preserving away on startup `autojoin`.
 - [Live smoke](tests/smoke.md): the end-to-end run against real agents, and its record.
 - [Isolated OpenCode QA](tests/opencode.md): credential-free multi-root OpenCode exact-claim and delivery verification.
 - [Federation renderer tests](tests/federation.md): interpreter isolation and trust checks.

@@ -1524,3 +1524,136 @@ def test_opencode_autojoin_fails_closed_on_warning_whoami_and_ends_away_on_exist
         returned.json()["away_ended"],
     ) == ("already_joined", "worker-a", True, True)
     assert rows("SELECT count(*) FROM away") == [(0,)]
+
+
+def test_autojoin_preserves_away_for_configured_away_ring_recipient_on_existing_rejoin_and_rebind(
+    tmp_path: Path, cb: Callboard, bellhop: FakeBellhop
+) -> None:
+    _write_config(
+        'auto_reclaim_handles = ["helper"]\n\n'
+        "[[away.allow_group_rings]]\n"
+        'sender = "bridge"\n'
+        'group = "topic"\n'
+        'recipient = "helper"\n'
+    )
+    bellhop.respond(
+        "whoami",
+        {
+            "schema_version": 1,
+            "status": "ok",
+            "warnings": [],
+            "session": {
+                "session_id": NAMED_SESSION,
+                "harness": "claude",
+                "title": "helper",
+                "agent": "helper",
+            },
+        },
+    )
+    assert cb("join", "helper").code == 0
+    assert cb("--as", "helper", "away", "focus").code == 0
+
+    existing = cb("autojoin", "--wait", "0", "--json")
+    assert existing.code == 0
+    existing_data = existing.json()
+    assert (
+        existing_data["outcome"],
+        existing_data["handle"],
+        existing_data["existing"],
+        existing_data["away_ended"],
+    ) == ("already_joined", "helper", True, False)
+    assert "remains marked away" in existing_data["note"]
+    assert rows("SELECT handle, note FROM away") == [("helper", "focus")]
+
+    with closing(open_store(store_path(os.environ))) as conn:
+        conn.execute("UPDATE participants SET pruned_at = ? WHERE handle = 'helper'", (CLOCK,))
+        conn.commit()
+    rejoined = cb("autojoin", "--wait", "0", "--no-group", "--json")
+    assert rejoined.code == 0
+    rejoined_data = rejoined.json()
+    assert (
+        rejoined_data["outcome"],
+        rejoined_data["handle"],
+        rejoined_data["existing"],
+        rejoined_data["away_ended"],
+    ) == ("joined", "helper", False, False)
+    assert "remains marked away" in rejoined_data["note"]
+    assert rows("SELECT handle, note FROM away") == [("helper", "focus")]
+
+    store_path(os.environ).unlink()
+    repo = _init_repo(tmp_path / "helper", "https://example.org/helper.git")
+    bellhop.respond(
+        "whoami",
+        {
+            "schema_version": 1,
+            "status": "ok",
+            "warnings": [],
+            "session": {
+                "session_id": OLD_NATIVE,
+                "harness": "claude",
+                "title": "helper",
+                "agent": None,
+            },
+        },
+    )
+    assert cb("join", "helper").code == 0
+    assert cb("--as", "helper", "away", "focus").code == 0
+    bellhop.respond(
+        "whoami",
+        {
+            "schema_version": 1,
+            "status": "ok",
+            "warnings": [],
+            "session": {
+                "session_id": UNNAMED_SESSION,
+                "harness": "claude",
+                "title": "helper",
+                "agent": None,
+            },
+        },
+    )
+    bellhop.respond(
+        "sessions",
+        {
+            "schema_version": 1,
+            "status": "ok",
+            "warnings": [],
+            "sessions": [
+                {
+                    "session_id": UNNAMED_SESSION,
+                    "harness": "claude",
+                    "title": "helper",
+                    "cwd": str(repo),
+                    "agent": None,
+                }
+            ],
+        },
+    )
+    bellhop.respond(
+        "agents",
+        {"schema_version": 1, "status": "ok", "warnings": [], "agents": []},
+    )
+    rebound = cb("autojoin", "--cwd", str(repo), "--wait", "0", "--no-group", "--json")
+    assert rebound.code == 0
+    rebound_data = rebound.json()
+    assert (
+        rebound_data["outcome"],
+        rebound_data["handle"],
+        rebound_data["route"],
+        rebound_data["away_ended"],
+    ) == ("joined", "helper", UNNAMED_SESSION, False)
+    assert "remains marked away" in rebound_data["note"]
+    assert rows("SELECT handle, note FROM away") == [("helper", "focus")]
+
+    explicit_back = cb("--as", "helper", "back", "--json")
+    assert explicit_back.code == 0
+    assert explicit_back.json()["was_away"] is True
+    assert rows("SELECT count(*) FROM away") == [(0,)]
+
+    bellhop.replay("whoami", "whoami.json")
+    assert cb("join", "enki").code == 0
+    assert cb("--as", "enki", "away", "other").code == 0
+    other_returned = cb("autojoin", "--wait", "0", "--json")
+    assert other_returned.code == 0
+    assert other_returned.json()["away_ended"] is True
+    assert rows("SELECT count(*) FROM away") == [(0,)]

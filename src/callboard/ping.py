@@ -28,9 +28,10 @@ from callboard.bellhop_client import (
     require_ok,
     warnings_of,
 )
-from callboard.config import Federation, Peer
+from callboard.config import AwayGroupRingRule, Federation, Peer
 from callboard.errors import CallboardError
 from callboard.group_store import thread_hidden
+from callboard.messages import exempt_pending_rings
 from callboard.models import (
     SCREENING_WARNING,
     STAMP,
@@ -52,6 +53,7 @@ from callboard.store import (
     hold_away_rings,
     invitation_with_current_receipt,
     pinned_machine,
+    read_transaction,
     write,
 )
 from callboard.text import (
@@ -121,6 +123,15 @@ WHERE {PENDING_RING}
   AND p.route IS NOT NULL AND p.peer IS NULL AND p.kind = 'agent'
   AND p.pruned_at IS NULL
   AND {CURRENT_ADMISSION}"""
+
+
+@dataclass(frozen=True)
+class AwayPolicy:
+    rules: tuple[AwayGroupRingRule, ...] = ()
+    reload: Callable[[], Sequence[AwayGroupRingRule]] | None = None
+
+
+NO_AWAY_POLICY = AwayPolicy()
 
 
 @dataclass(frozen=True)
@@ -352,12 +363,24 @@ def _refresh_hold(
     row: sqlite3.Row,
     now: str,
     fetch: Callable[[], sqlite3.Row | None],
+    away_rules: Sequence[AwayGroupRingRule] = (),
 ) -> sqlite3.Row | None:
     recipient = row["recipient"]
     if row["ping"] in {"idle", "now"} and away_of(conn, [recipient], now):
+        if row["ping"] == "idle":
+            with read_transaction(conn):
+                refreshed = fetch()
+                if refreshed is None:
+                    return None
+                if refreshed["ping"] == "idle" and (message_id, recipient) in exempt_pending_rings(
+                    conn, [message_id], [recipient], away_rules
+                ):
+                    return refreshed
         with write(conn):
-            hold_away_rings(conn, [message_id], now, recipients=[recipient])
-        clear_exact_opencode_holds(conn, [message_id], recipients=[recipient])
+            exempt = exempt_pending_rings(conn, [message_id], [recipient], away_rules)
+            hold_away_rings(conn, [message_id], now, recipients=[recipient], exempt=exempt)
+        if (message_id, recipient) not in exempt:
+            clear_exact_opencode_holds(conn, [message_id], recipients=[recipient])
         return fetch()
     if row["ping"] == "hold" and _is_exact_opencode(row):
         clear_exact_opencode_holds(conn, [message_id], recipients=[recipient])
@@ -365,7 +388,12 @@ def _refresh_hold(
     return row
 
 
-def _recheck_ring(conn: sqlite3.Connection, ring: Ring, now: str) -> Ring | None:
+def _recheck_ring(
+    conn: sqlite3.Connection,
+    ring: Ring,
+    now: str,
+    away: AwayPolicy = NO_AWAY_POLICY,
+) -> Ring | Rung | None:
     if ring.invitation:
         with closing(
             conn.execute(PENDING_INVITATIONS + " AND id = ?", (ring.message_id,))
@@ -375,12 +403,27 @@ def _recheck_ring(conn: sqlite3.Connection, ring: Ring, now: str) -> Ring | None
     row = _fetch_pending_message(conn, ring.message_id, ring.recipient)
     if row is None:
         return None
+    current_rules: Sequence[AwayGroupRingRule] = () if away.reload is not None else away.rules
+    if (
+        away.rules
+        and away.reload is not None
+        and row["ping"] in {"idle", "now"}
+        and away_of(conn, [ring.recipient], now)
+    ):
+        try:
+            current_rules = away.reload()
+        except CallboardError as error:
+            return Rung(_message_ring(row), None, False, (str(error),), attempted=False)
+        row = _fetch_pending_message(conn, ring.message_id, ring.recipient)
+        if row is None:
+            return None
     row = _refresh_hold(
         conn,
         ring.message_id,
         row,
         now,
         lambda: _fetch_pending_message(conn, ring.message_id, ring.recipient),
+        current_rules,
     )
     return None if row is None else _message_ring(row)
 
@@ -763,14 +806,32 @@ def record(conn: sqlite3.Connection, rungs: Sequence[Rung], now: str) -> set[tup
     return anonymous_read
 
 
-def _hold_away(conn: sqlite3.Connection, message_ids: Sequence[str] | None, now: str) -> None:
+def _hold_away(
+    conn: sqlite3.Connection,
+    message_ids: Sequence[str] | None,
+    now: str,
+    away_rules: Sequence[AwayGroupRingRule] = (),
+    *,
+    remote_only: bool = False,
+) -> None:
     if away_now(conn, now):
         with write(conn):
-            hold_away_rings(conn, message_ids, now)
+            away = list(away_now(conn, now))
+            exempt = (
+                frozenset()
+                if remote_only
+                else exempt_pending_rings(conn, message_ids, away, away_rules)
+            )
+            hold_away_rings(conn, message_ids, now, exempt=exempt, remote_only=remote_only)
 
 
-def _due_rings(conn: sqlite3.Connection, message_ids: Sequence[str] | None, now: str) -> list[Ring]:
-    _hold_away(conn, message_ids, now)
+def _due_rings(
+    conn: sqlite3.Connection,
+    message_ids: Sequence[str] | None,
+    now: str,
+    away_rules: Sequence[AwayGroupRingRule] = (),
+) -> list[Ring]:
+    _hold_away(conn, message_ids, now, away_rules)
     clear_exact_opencode_holds(conn, message_ids)
     return pending_rings(conn, message_ids)
 
@@ -932,11 +993,13 @@ def ring_messages(
     caller: Caller,
     now: str,
     trace: Emit = quiet,
+    *,
+    away: AwayPolicy = NO_AWAY_POLICY,
 ) -> tuple[int, list[str]]:
     return _ring_and_record(
         conn,
-        _due_rings(conn, message_ids, now),
-        lambda ring: _recheck_ring(conn, ring, now),
+        _due_rings(conn, message_ids, now, away.rules),
+        lambda ring: _recheck_ring(conn, ring, now, away),
         caller,
         now,
         trace,
@@ -955,7 +1018,7 @@ def ring_remote_messages(
     policies = {peer.name: peer for peer in federation.peers}
     if not policies or pinned_machine(conn) != federation.machine:
         return 0, []
-    _hold_away(conn, None, now)
+    _hold_away(conn, None, now, remote_only=True)
     clear_exact_opencode_holds(conn, None)
     rows = conn.execute(
         REMOTE_PENDING + " AND o.relay_peer IN (SELECT value FROM json_each(?))"

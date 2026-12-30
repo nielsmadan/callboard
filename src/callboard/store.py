@@ -4,7 +4,7 @@ import os
 import sqlite3
 import stat
 import time
-from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager, nullcontext, suppress
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -2104,6 +2104,7 @@ class Session:
     reclaim_revision: int | None = None
     native_route: str | None = None
     opencode_session: bool = False
+    preserve_away: bool = False
 
 
 def check_route_replacement(
@@ -2530,25 +2531,47 @@ def join_participant(
             )
         returning = previous is not None and previous.pruned_at is not None
         ended = (
-            _end_away(conn, handle, now) if returning or rebinds(previous, kind, route) else None
+            _end_away(conn, handle, now)
+            if not session.preserve_away and (returning or rebinds(previous, kind, route))
+            else None
         )
+        still_away = session.preserve_away and ended is None and bool(away_of(conn, [handle], now))
     created_at = previous.created_at if previous else now
     return JoinOutcome(
-        Participant(handle, kind, route, created_at), previous, displaced, ended is not None
+        Participant(handle, kind, route, created_at),
+        previous,
+        displaced,
+        ended is not None,
+        still_away,
     )
 
 
+CAP_EXEMPT_AWAY_RINGS = (
+    "UPDATE receipts SET ping = 'idle'"
+    " WHERE ping = 'now' AND ping_state = 'pending' AND bellhop_id IS NULL AND read_at IS NULL"
+    " AND recipient IN (SELECT value FROM json_each(:handles))"
+    " AND (message_id || ':' || recipient) IN (SELECT value FROM json_each(:exempt))"
+)
+NOT_EXEMPT_AWAY = (
+    " AND (message_id || ':' || recipient) NOT IN (SELECT value FROM json_each(:exempt))"
+)
 HOLD_AWAY_RINGS = (
     "UPDATE receipts SET ping = 'hold', inline = 0"
-    " WHERE ping IN ('idle', 'now') AND ping_state = 'pending' AND bellhop_id IS NULL"
+    " WHERE ping IN ('idle', 'now') AND ping_state = 'pending'"
+    " AND bellhop_id IS NULL AND read_at IS NULL"
     " AND recipient IN (SELECT value FROM json_each(:handles))"
 )
 DROP_EXACT_AWAY_RINGS = (
     "UPDATE receipts SET ping = 'none', ping_state = NULL, inline = 0"
-    " WHERE ping IN ('idle', 'now') AND ping_state = 'pending' AND bellhop_id IS NULL"
+    " WHERE ping IN ('idle', 'now') AND ping_state = 'pending'"
+    " AND bellhop_id IS NULL AND read_at IS NULL"
     " AND recipient IN (SELECT value FROM json_each(:handles))"
 )
 HOLD_SCOPE = " AND message_id IN (SELECT value FROM json_each(:ids))"
+REMOTE_HOLD_SCOPE = (
+    " AND EXISTS (SELECT 1 FROM message_origins AS o"
+    " WHERE o.message_id = receipts.message_id AND o.relay_peer IS NOT NULL)"
+)
 
 
 def away_now(conn: sqlite3.Connection, now: str) -> dict[str, Away]:
@@ -2597,17 +2620,32 @@ def hold_away_rings(
     now: str,
     *,
     recipients: Sequence[str] | None = None,
+    exempt: Collection[tuple[str, str]] = (),
+    remote_only: bool = False,
 ) -> None:
     handles = list(away_now(conn, now) if recipients is None else away_of(conn, recipients, now))
     if not handles:
         return
     exact = exact_opencode_handles(conn, handles)
     regular = [handle for handle in handles if handle not in exact]
-    scope = "" if message_ids is None else HOLD_SCOPE
+    scope = ("" if message_ids is None else HOLD_SCOPE) + (REMOTE_HOLD_SCOPE if remote_only else "")
     ids = json.dumps(list(message_ids or []))
+    exempt_json = json.dumps(
+        [f"{message_id}:{recipient}" for message_id, recipient in sorted(exempt)]
+    )
+    exclude = NOT_EXEMPT_AWAY if exempt else ""
+    if exempt:
+        conn.execute(
+            CAP_EXEMPT_AWAY_RINGS + scope,
+            {"handles": json.dumps(handles), "ids": ids, "exempt": exempt_json},
+        )
     if regular:
-        conn.execute(HOLD_AWAY_RINGS + scope, {"handles": json.dumps(regular), "ids": ids})
+        conn.execute(
+            HOLD_AWAY_RINGS + scope + exclude,
+            {"handles": json.dumps(regular), "ids": ids, "exempt": exempt_json},
+        )
     if exact:
         conn.execute(
-            DROP_EXACT_AWAY_RINGS + scope, {"handles": json.dumps(sorted(exact)), "ids": ids}
+            DROP_EXACT_AWAY_RINGS + scope + exclude,
+            {"handles": json.dumps(sorted(exact)), "ids": ids, "exempt": exempt_json},
         )
