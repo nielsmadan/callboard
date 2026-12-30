@@ -161,7 +161,8 @@ def _inventory_lines(
 
 def _unnotified(message_id: str, recipients: Sequence[DeletionRecipient]) -> list[str]:
     return [
-        f"{message_id} for {item.recipient}: notice {item.notice} ({item.notice_detail})"
+        f"{message_id} for {item.recipient}: notice {item.notice}"
+        f"{f' ({item.notice_detail})' if item.notice_detail else ''}"
         for item in recipients
         if item.notice not in (None, "stored")
     ]
