@@ -1376,6 +1376,92 @@ def test_redaction_scan_prioritizes_conversation_then_recent_messages(
         assert redaction_scan(conn, "target", "synthetic canary") == (2, 0, True)
 
 
+def seed_scan_messages(conn: sqlite3.Connection, layout: str) -> None:
+    conn.execute(
+        "INSERT INTO participants (handle, kind, created_at) VALUES ('alice', 'human', ?)",
+        (CLOCK,),
+    )
+    for conversation_id in ("same", "other", "third"):
+        conn.execute(
+            "INSERT INTO conversations (id, kind, created_by, created_at) VALUES (?, 'dm', 'alice', ?)",
+            (conversation_id, CLOCK),
+        )
+    conversations = {"t": "same", "s": "same", "o": "other", "x": "third"}
+    for index, mark in enumerate(layout):
+        conn.execute(
+            "INSERT INTO messages (id, conversation_id, sender, body, created_at) VALUES (?, ?, 'alice', ?, ?)",
+            (
+                "target" if mark == "T" else f"message-{index}",
+                conversations[mark.lower()],
+                "synthetic canary" if mark.isupper() else "harmless",
+                CLOCK,
+            ),
+        )
+
+
+# Oldest first: T is the target, s its conversation, o and x two others; uppercase holds the canary.
+@pytest.mark.parametrize(
+    ("layout", "expected"),
+    [
+        pytest.param("T", (0, 0, False), id="target-only"),
+        pytest.param("Ts", (0, 0, False), id="far-below-limit"),
+        pytest.param("Tss", (0, 0, False), id="same-half-of-limit"),
+        pytest.param("TSSSS", (4, 0, False), id="same-exactly-limit"),
+        pytest.param("SSSST", (4, 0, False), id="same-exactly-limit-target-newest"),
+        pytest.param("TOOOO", (4, 0, False), id="elsewhere-exactly-limit"),
+        pytest.param("OOOOT", (4, 0, False), id="elsewhere-exactly-limit-target-newest"),
+        pytest.param("OTsss", (1, 0, False), id="older-match-behind-newer-same"),
+        pytest.param("OsTxS", (2, 0, False), id="interleaved-exactly-limit"),
+        pytest.param("TSssss", (0, 0, True), id="same-over-limit-drops-oldest"),
+        pytest.param("TOoooo", (0, 0, True), id="elsewhere-over-limit-drops-oldest"),
+        pytest.param("OTssss", (0, 0, True), id="same-fills-limit-match-elsewhere"),
+        pytest.param("OXTsss", (1, 0, True), id="one-slot-left-for-elsewhere"),
+        pytest.param("SToXoxOs", (2, 0, True), id="interleaved-over-limit"),
+        pytest.param("SSTOoooo", (2, 0, True), id="older-same-before-newer-elsewhere"),
+    ],
+)
+def test_redaction_scan_spends_row_limit_once_per_distinct_message(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, layout: str, expected: tuple[int, int, bool]
+) -> None:
+    with closing(open_store(tmp_path / "synthetic.sqlite")) as conn:
+        seed_scan_messages(conn, layout)
+        conn.execute("PRAGMA query_only = ON")
+        monkeypatch.setattr(store, "REDACTION_SCAN_LIMIT", 4)
+        assert redaction_scan(conn, "target", "synthetic canary") == expected
+
+
+@pytest.mark.parametrize(
+    ("payloads", "spare_bytes", "expected"),
+    [
+        pytest.param(2, 0, (2, 2, False), id="both-row-limits-and-bytes-exact"),
+        pytest.param(3, 100, (2, 2, True), id="outbox-over-its-own-row-limit"),
+        pytest.param(2, -1, (2, 1, True), id="one-byte-short"),
+    ],
+)
+def test_redaction_scan_keeps_outbox_and_byte_limits_independent(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    payloads: int,
+    spare_bytes: int,
+    expected: tuple[int, int, bool],
+) -> None:
+    payload = json.dumps({"body": "synthetic canary"})
+    with closing(open_store(tmp_path / "synthetic.sqlite")) as conn:
+        seed_scan_messages(conn, "TSO")
+        conn.executemany(
+            "INSERT INTO federation_outbox (peer, operation, payload) VALUES ('peer', 'group_event', ?)",
+            [(payload,)] * payloads,
+        )
+        conn.execute("PRAGMA query_only = ON")
+        monkeypatch.setattr(store, "REDACTION_SCAN_LIMIT", 2)
+        monkeypatch.setattr(
+            store,
+            "REDACTION_SCAN_BYTES",
+            2 * len("synthetic canary") + 2 * len(payload) + spare_bytes,
+        )
+        assert redaction_scan(conn, "target", "synthetic canary") == expected
+
+
 def test_prune_candidates_and_participants_guard_shared_audience_and_invitation_states(
     tmp_path: Path,
 ) -> None:
