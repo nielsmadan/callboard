@@ -589,18 +589,26 @@ With `--prune`, the object also has
 `"repinged": 2`, the number of receipts bellhop accepted or refused when rung again. Retries use
 pending receipts of unread messages with a ping level, an active recipient with a route, and no
 `bellhop_id`, plus pending unread invitations with no `bellhop_id`.
-Eligible remote notices also count. The value is `null` when the store check prevents a retry. Ringing problems go to `warnings`.
+Eligible remote notices also count. The value is `null` when the `config`, `bellhop` or `store`
+check is not `ok`, in which case `--reping` skips all retries (including deletion notices) instead
+of sending with fallback defaults. Ringing problems go to `warnings`.
 `deletion_notices` counts the deletion notices bellhop accepted in this run, and is `null` without a
-retry. An explicit `--reping` upgrades a supported older store before retrying its receipts.
+retry. An explicit `--reping` upgrades a supported older store before retrying its receipts when the
+`config` and `bellhop` checks are `ok`.
 
 Each check's `status` is `ok`, `warn` or `fail`. A `config` file that cannot be read or has an
-invalid value is a failed check; the other checks then run with the defaults. When any check fails, the object is the error
+invalid value is a failed check; the other diagnostic checks then run with the defaults. When any check fails, the object is the error
 envelope (`doctor_failed`, exit 1) with `checks` and route information still present. `routes`
 lists each local active agent route with status `configured`, `listed`, `not_listed`, or `unknown`.
 A configured name is wakeable; a bound-only alias counts as listed only when its session appears
-in the snapshot. An incomplete inventory yields `unknown` for routes not positively identified.
+in the snapshot. A verified unnamed OpenCode binding counts as `listed` only when the snapshot has
+a unique unnamed `opencode` session with that `session_id` and no live Bellhop agent
+binding claims it; it never infers `configured` from a same-named Bellhop agent. An incomplete,
+duplicate or contradictory inventory yields `unknown` for affected routes and sets the `routes`
+check to `warn`.
 `unresolved` retains the routes classified `not_listed`. `failed_receipts` lists message identifiers,
-recipients, states and Bellhop identifiers without message bodies. A configured agent that is not
+recipients, states and Bellhop identifiers without message bodies; with `--reping`, it reflects the
+store after retries complete so newly failed receipts appear immediately. A configured agent that is not
 running can be started by an `idle` or `now` ping (`--wake`), with the ping as its first prompt. The receipt
 is `pending` until the agent is up, `sent` once it is, and `confirmed` when bellhop finds the
 ping in the new session's transcript; an inline ping that started its recipient is then read.

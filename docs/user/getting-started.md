@@ -467,8 +467,11 @@ Unknown configuration keys produce `invalid_config`.
 Next: [chat](chat.md), [mail](mail.md), and the [JSON output](json.md).
 
 Doctor lists local agent routes as `configured` (a wakeable configured name), `listed` in the
-session snapshot, `not_listed` in a complete snapshot, or `unknown` when inventory is incomplete.
-On Bellhop versions without read-only inventory flags, doctor reports `unknown` and does not
+session snapshot, `not_listed` in a complete snapshot, or `unknown` when inventory is incomplete,
+duplicate or contradictory. Verified unnamed OpenCode bindings only count as `listed` when a
+matching unnamed OpenCode session appears in the snapshot, and never infer `configured` from a
+same-named Bellhop agent. On Bellhop versions without read-only inventory flags, doctor reports `unknown` and does not
 fall back to the older inventory commands. These are diagnostics, not proof of ownership. It also lists failed receipt identifiers without
-message bodies. The default check changes no routes and sends no rings. After an operator verifies
-and transfers a stale binding, read the inbox; `doctor --reping` retries eligible pending rings only.
+message bodies (including receipts that failed during `--reping`). The default check changes no routes and sends no rings. After an operator verifies
+and transfers a stale binding, read the inbox; `doctor --reping` retries eligible pending rings and
+deletion notices only when the `config`, `bellhop` and `store` checks are all `ok`.

@@ -358,7 +358,9 @@ def parse_session_inventory(payload: Mapping[str, object]) -> list[BellhopSessio
             raise CallboardError(
                 "bellhop sessions returned an invalid session", code="bellhop_failed"
             )
-        sessions.append(BellhopSession(session_id, agent))
+        sessions.append(
+            BellhopSession(session_id, agent, reported_harness=_text(row.get("harness")))
+        )
     return sessions
 
 
@@ -551,6 +553,13 @@ def agent_inventory_issues(payload: Mapping[str, object]) -> list[str]:
         for row in rows
     ):
         issues.append("bellhop agents returned a binding without session_id")
+    if any(
+        isinstance(binding := row.get("binding"), dict)
+        and (session_id := binding.get("session_id")) is not None
+        and (not isinstance(session_id, str) or not session_id)
+        for row in rows
+    ):
+        issues.append("bellhop agents returned an invalid session")
     return issues
 
 
@@ -561,6 +570,17 @@ def listed_agent_bindings(payload: Mapping[str, object], session_ids: set[str]) 
         if isinstance(binding := row.get("binding"), dict)
         and binding.get("state") == "live"
         and binding.get("session_id") in session_ids
+    }
+
+
+def claimed_agent_sessions(payload: Mapping[str, object]) -> set[str]:
+    return {
+        session_id
+        for row in _inventory_rows(payload, "agents")
+        if isinstance(binding := row.get("binding"), dict)
+        and binding.get("state") == "live"
+        and isinstance(session_id := binding.get("session_id"), str)
+        and bool(session_id)
     }
 
 
