@@ -21,6 +21,7 @@ from callboard.federation import (
     MAX_WORK_PER_PEER,
     DrainBudget,
     DrainResult,
+    ReceiveOptions,
     direct_destination,
     drain_peer,
     receive_direct,
@@ -822,9 +823,12 @@ def _receive_message(conn: sqlite3.Connection, event: IncomingMessage, inbound: 
             conn,
             event,
             message_id,
-            intake_space=has_space,
-            flag=flag,
-            intake_reserved=attempt is not None,
+            options=ReceiveOptions(
+                now=inbound.runtime.clock(),
+                intake_space=has_space,
+                flag=flag,
+                intake_reserved=attempt is not None,
+            ),
         )
     else:
         receive_group(

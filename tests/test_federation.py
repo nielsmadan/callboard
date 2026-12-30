@@ -7,6 +7,7 @@ from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
 from functools import partial
 from pathlib import Path
 from typing import Any
@@ -2360,3 +2361,413 @@ def test_drain_peer_and_cli_report_edit_rejections_without_description_text(
             "laptop/taken",
         ),
     )
+
+
+OPENCODE_DM_ROUTE = "ses_f1e2d3c4b5a697887766554433221100"
+
+
+def _join_exact_opencode_dm(cb: Callboard, bellhop: FakeBellhop, handle: str, route: str) -> None:
+    bellhop.respond(
+        "whoami",
+        {
+            "schema_version": 1,
+            "status": "ok",
+            "warnings": [],
+            "session": {
+                "session_id": route,
+                "harness": "opencode",
+                "title": None,
+                "agent": None,
+            },
+        },
+    )
+    assert cb("join", handle, "--native-session", route).code == 0
+
+
+def _reply_direct(
+    config_path_: Path,
+    store: Path,
+    payload: dict[str, object],
+    *,
+    receiver_clock: str,
+    suffix: str,
+) -> None:
+    config = load_config(config_path_)
+    runtime = Runtime(os.environ, lambda: receiver_clock, lambda: suffix, lambda: "")
+    frame = encode_request("laptop", DELIVER_DM, payload)
+    assert decode_response(cli._reply(frame, "laptop", config, store, runtime), "studio") == (
+        accepted(Request(DELIVER_DM, payload))
+    )
+
+
+def test_paired_dm_timed_away_normal_controls_and_metadata(
+    cb: Callboard, bellhop: FakeBellhop
+) -> None:
+    config = _config("studio", "laptop")
+    store = store_path(os.environ).resolve()
+    seed(("sam", "sam-route"), ("rita", "rita-route"))
+    _join_exact_opencode_dm(cb, bellhop, "oc", OPENCODE_DM_ROUTE)
+
+    assert (
+        cb(
+            "--as",
+            "sam",
+            "away",
+            "offline",
+            "--until",
+            "2026-11-15T12:30:00Z",
+            clock="2026-11-15T12:00:00Z",
+        ).code
+        == 0
+    )
+    assert (
+        cb(
+            "--as",
+            "oc",
+            "away",
+            "offline",
+            "--until",
+            "2026-11-15T12:30:00Z",
+            clock="2026-11-15T12:00:00Z",
+        ).code
+        == 0
+    )
+
+    sam_payload = _direct(origin=FIRST_ORIGIN, recipient="studio/sam", ping="idle") | {
+        "created_at": "2026-11-15T12:10:00Z",
+        "body": "matching clock sam",
+    }
+    oc_payload = _direct(origin=SECOND_ORIGIN, recipient="studio/oc", ping="idle") | {
+        "created_at": "2026-11-15T12:10:00Z",
+        "body": "matching clock oc",
+    }
+    rita_idle = _direct(
+        origin={"machine": "laptop", "id": "33333333333333333333333333333333"},
+        recipient="studio/rita",
+        ping="idle",
+    ) | {"created_at": "2026-11-15T12:10:00Z", "body": "normal idle"}
+    rita_silent = _direct(
+        origin={"machine": "laptop", "id": "44444444444444444444444444444444"},
+        recipient="studio/rita",
+        ping="none",
+    ) | {"created_at": "2026-11-15T12:11:00Z", "body": "normal silent"}
+
+    _reply_direct(
+        config, store, sam_payload, receiver_clock="2026-11-15T12:10:00Z", suffix="aa0000000001"
+    )
+    _reply_direct(
+        config, store, sam_payload, receiver_clock="2026-11-15T12:10:00Z", suffix="aa0000000002"
+    )
+    _reply_direct(
+        config, store, oc_payload, receiver_clock="2026-11-15T12:10:00Z", suffix="aa0000000003"
+    )
+    _reply_direct(
+        config, store, rita_idle, receiver_clock="2026-11-15T12:10:00Z", suffix="aa0000000004"
+    )
+    _reply_direct(
+        config, store, rita_silent, receiver_clock="2026-11-15T12:11:00Z", suffix="aa0000000005"
+    )
+
+    assert (
+        cb("--as", "rita", "attention", "@laptop/alex", "mute", clock="2026-11-15T12:12:00Z").code
+        == 0
+    )
+    rita_muted = _direct(
+        origin={"machine": "laptop", "id": "55555555555555555555555555555555"},
+        recipient="studio/rita",
+        ping="idle",
+    ) | {"created_at": "2026-11-15T12:13:00Z", "body": "muted dm"}
+    _reply_direct(
+        config, store, rita_muted, receiver_clock="2026-11-15T12:13:00Z", suffix="aa0000000006"
+    )
+
+    assert (
+        cb(
+            "--as", "sam", "thread", "cb_aa0000000001", "--unfollow", clock="2026-11-15T12:14:00Z"
+        ).code
+        == 0
+    )
+    sam_unfollowed = _direct(
+        origin={"machine": "laptop", "id": "66666666666666666666666666666666"},
+        recipient="studio/sam",
+        ping="idle",
+        parent=FIRST_ORIGIN,
+    ) | {"created_at": "2026-11-15T12:15:00Z", "body": "unfollowed reply"}
+    _reply_direct(
+        config, store, sam_unfollowed, receiver_clock="2026-11-15T12:15:00Z", suffix="aa0000000007"
+    )
+
+    assert rows(
+        "SELECT m.id, m.sender, m.body, m.created_at, m.parent_id, m.thread_id"
+        " FROM messages AS m ORDER BY m.seq"
+    ) == [
+        (
+            "cb_aa0000000001",
+            "laptop/alex",
+            "matching clock sam",
+            "2026-11-15T12:10:00Z",
+            None,
+            None,
+        ),
+        ("cb_aa0000000003", "laptop/alex", "matching clock oc", "2026-11-15T12:10:00Z", None, None),
+        ("cb_aa0000000004", "laptop/alex", "normal idle", "2026-11-15T12:10:00Z", None, None),
+        ("cb_aa0000000005", "laptop/alex", "normal silent", "2026-11-15T12:11:00Z", None, None),
+        ("cb_aa0000000006", "laptop/alex", "muted dm", "2026-11-15T12:13:00Z", None, None),
+        (
+            "cb_aa0000000007",
+            "laptop/alex",
+            "unfollowed reply",
+            "2026-11-15T12:15:00Z",
+            "cb_aa0000000001",
+            "cb_aa0000000001",
+        ),
+    ]
+    assert rows(
+        "SELECT m.body, r.recipient, r.ping, r.ping_state"
+        " FROM receipts AS r JOIN messages AS m ON m.id = r.message_id ORDER BY m.seq"
+    ) == [
+        ("matching clock sam", "sam", "hold", "pending"),
+        ("matching clock oc", "oc", "none", None),
+        ("normal idle", "rita", "idle", "pending"),
+        ("normal silent", "rita", "none", None),
+        ("muted dm", "rita", "none", None),
+    ]
+
+
+def test_paired_dm_evaluates_timed_away_at_receiver_clock_when_expired_in_transit(
+    cb: Callboard, bellhop: FakeBellhop
+) -> None:
+    config = _config("studio", "laptop")
+    store = store_path(os.environ).resolve()
+    seed(("sam", "sam-route"))
+    _join_exact_opencode_dm(cb, bellhop, "oc", OPENCODE_DM_ROUTE)
+
+    assert (
+        cb(
+            "--as",
+            "sam",
+            "away",
+            "restarting",
+            "--until",
+            "2026-11-15T12:30:00Z",
+            clock="2026-11-15T12:00:00Z",
+        ).code
+        == 0
+    )
+    assert (
+        cb(
+            "--as",
+            "oc",
+            "away",
+            "restarting",
+            "--until",
+            "2026-11-15T12:30:00Z",
+            clock="2026-11-15T12:00:00Z",
+        ).code
+        == 0
+    )
+
+    sam_delayed = _direct(origin=FIRST_ORIGIN, recipient="studio/sam", ping="idle") | {
+        "created_at": "2026-11-15T12:10:00Z",
+        "body": "delayed sam dm",
+    }
+    oc_boundary = _direct(origin=SECOND_ORIGIN, recipient="studio/oc", ping="idle") | {
+        "created_at": "2026-11-15T12:12:00Z",
+        "body": "boundary oc dm",
+    }
+
+    _reply_direct(
+        config, store, sam_delayed, receiver_clock="2026-11-15T12:45:00Z", suffix="bb0000000001"
+    )
+    _reply_direct(
+        config, store, sam_delayed, receiver_clock="2026-11-15T12:45:00Z", suffix="bb0000000002"
+    )
+    _reply_direct(
+        config, store, oc_boundary, receiver_clock="2026-11-15T12:30:00Z", suffix="bb0000000003"
+    )
+
+    assert rows(
+        "SELECT m.id, m.sender, m.body, m.created_at FROM messages AS m ORDER BY m.seq"
+    ) == [
+        ("cb_bb0000000001", "laptop/alex", "delayed sam dm", "2026-11-15T12:10:00Z"),
+        ("cb_bb0000000003", "laptop/alex", "boundary oc dm", "2026-11-15T12:12:00Z"),
+    ]
+    assert rows(
+        "SELECT m.body, r.recipient, r.ping, r.ping_state"
+        " FROM receipts AS r JOIN messages AS m ON m.id = r.message_id ORDER BY m.seq"
+    ) == [
+        ("delayed sam dm", "sam", "idle", "pending"),
+        ("boundary oc dm", "oc", "idle", "pending"),
+    ]
+
+    bellhop.respond(
+        "send",
+        {
+            "schema_version": 1,
+            "status": "ok",
+            "warnings": [],
+            "message": {
+                "id": "bh_000000000001",
+                "key": None,
+                "sender": "callboard",
+                "urgency": "idle",
+                "state": "confirmed",
+                "degraded_from": None,
+                "route": "opencode-plugin",
+                "detail": None,
+                "created_at": CLOCK,
+                "sent_at": CLOCK,
+                "confirmed_at": CLOCK,
+                "target": {
+                    "kind": "session",
+                    "agent": None,
+                    "session_id": OPENCODE_DM_ROUTE,
+                    "harness": "opencode",
+                    "title": None,
+                },
+            },
+        },
+    )
+    federation = load_config(config).federation
+    assert federation is not None
+    before = len(bellhop.calls())
+    with closing(open_store(store)) as conn:
+        sent, warnings = ring_remote_messages(
+            conn, federation, caller_for(("bellhop",), os.environ, 20.0), "2026-11-15T12:45:00Z"
+        )
+    assert (sent, warnings) == (2, [])
+    sends = [argv for argv in bellhop.calls()[before:] if argv[0] == "send"]
+    by_target = {argv[-1] if argv[1] == "--session-only" else argv[1]: argv for argv in sends}
+    assert sorted(by_target) == ["sam-route", OPENCODE_DM_ROUTE]
+    assert by_target["sam-route"][by_target["sam-route"].index("--urgency") + 1] == "idle"
+    assert by_target[OPENCODE_DM_ROUTE][1] == "--session-only"
+    assert (
+        by_target[OPENCODE_DM_ROUTE][by_target[OPENCODE_DM_ROUTE].index("--urgency") + 1] == "idle"
+    )
+
+
+def test_paired_dm_holds_or_suppresses_when_receiver_still_away_under_ahead_sender_clock(
+    cb: Callboard, bellhop: FakeBellhop
+) -> None:
+    config = _config("studio", "laptop")
+    store = store_path(os.environ).resolve()
+    seed(("sam", "sam-route"))
+    _join_exact_opencode_dm(cb, bellhop, "oc", OPENCODE_DM_ROUTE)
+
+    assert (
+        cb(
+            "--as",
+            "sam",
+            "away",
+            "busy",
+            "--until",
+            "2026-11-15T12:30:00Z",
+            clock="2026-11-15T12:00:00Z",
+        ).code
+        == 0
+    )
+    assert (
+        cb(
+            "--as",
+            "oc",
+            "away",
+            "busy",
+            "--until",
+            "2026-11-15T12:30:00Z",
+            clock="2026-11-15T12:00:00Z",
+        ).code
+        == 0
+    )
+
+    sam_ahead = _direct(origin=FIRST_ORIGIN, recipient="studio/sam", ping="now") | {
+        "created_at": "2026-11-15T12:45:00Z",
+        "body": "ahead clock sam",
+    }
+    oc_ahead = _direct(origin=SECOND_ORIGIN, recipient="studio/oc", ping="idle") | {
+        "created_at": "2026-11-15T12:46:00Z",
+        "body": "ahead clock oc",
+    }
+    sam_second = _direct(
+        origin={"machine": "laptop", "id": "77777777777777777777777777777777"},
+        recipient="studio/sam",
+        ping="idle",
+    ) | {"created_at": "2026-11-15T12:20:00Z", "body": "second arrival"}
+
+    _reply_direct(
+        config, store, sam_ahead, receiver_clock="2026-11-15T12:15:00Z", suffix="cc0000000001"
+    )
+    _reply_direct(
+        config, store, oc_ahead, receiver_clock="2026-11-15T12:15:00Z", suffix="cc0000000002"
+    )
+    _reply_direct(
+        config, store, sam_second, receiver_clock="2026-11-15T12:16:00Z", suffix="cc0000000003"
+    )
+
+    assert rows(
+        "SELECT m.id, m.sender, m.body, m.created_at FROM messages AS m ORDER BY m.seq"
+    ) == [
+        ("cb_cc0000000001", "laptop/alex", "ahead clock sam", "2026-11-15T12:45:00Z"),
+        ("cb_cc0000000002", "laptop/alex", "ahead clock oc", "2026-11-15T12:46:00Z"),
+        ("cb_cc0000000003", "laptop/alex", "second arrival", "2026-11-15T12:20:00Z"),
+    ]
+    assert rows(
+        "SELECT m.body, r.recipient, r.ping, r.ping_state"
+        " FROM receipts AS r JOIN messages AS m ON m.id = r.message_id ORDER BY m.seq"
+    ) == [
+        ("ahead clock sam", "sam", "hold", "pending"),
+        ("ahead clock oc", "oc", "none", None),
+        ("second arrival", "sam", "hold", "pending"),
+    ]
+
+    bellhop.replay("send", "send-confirmed.json")
+    federation = load_config(config).federation
+    assert federation is not None
+    before = len(bellhop.calls())
+    with closing(open_store(store)) as conn:
+        sent, warnings = ring_remote_messages(
+            conn, federation, caller_for(("bellhop",), os.environ, 20.0), "2026-11-15T12:16:00Z"
+        )
+    assert (sent, warnings) == (2, [])
+    sends = [argv for argv in bellhop.calls()[before:] if argv[0] == "send"]
+    assert [(argv[1], argv[argv.index("--urgency") + 1]) for argv in sends] == [
+        ("sam-route", "hold"),
+        ("sam-route", "hold"),
+    ]
+
+
+def test_paired_dm_receive_cli_evaluates_timed_away_at_wall_clock(cb: Callboard) -> None:
+    config = _config("studio", "laptop")
+    store = store_path(os.environ).resolve()
+    seed(("sam", "sam-route"), ("rita", "rita-route"))
+
+    now_utc = datetime.now(UTC)
+    now_iso = now_utc.strftime("%Y-%m-%dT%H:%M:%SZ")
+    until_future = (now_utc + timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    ahead_author = (now_utc + timedelta(hours=2)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    past_start = (now_utc - timedelta(hours=2)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    past_until = (now_utc - timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    delayed_author = (now_utc - timedelta(minutes=90)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    assert cb("--as", "sam", "away", "busy", "--until", until_future, clock=now_iso).code == 0
+    assert cb("--as", "rita", "away", "old", "--until", past_until, clock=past_start).code == 0
+
+    _accepted(
+        store,
+        config,
+        _direct(origin=FIRST_ORIGIN, recipient="studio/sam", ping="idle")
+        | {"created_at": ahead_author, "body": "cli ahead"},
+    )
+    _accepted(
+        store,
+        config,
+        _direct(origin=SECOND_ORIGIN, recipient="studio/rita", ping="idle")
+        | {"created_at": delayed_author, "body": "cli expired"},
+    )
+
+    assert rows(
+        "SELECT m.body, m.created_at, r.recipient, r.ping, r.ping_state"
+        " FROM receipts AS r JOIN messages AS m ON m.id = r.message_id ORDER BY m.seq"
+    ) == [
+        ("cli ahead", ahead_author, "sam", "hold", "pending"),
+        ("cli expired", delayed_author, "rita", "idle", "pending"),
+    ]
