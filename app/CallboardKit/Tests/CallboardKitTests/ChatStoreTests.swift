@@ -1,5 +1,6 @@
 import CallboardKit
 import Foundation
+import Observation
 import Synchronization
 import Testing
 
@@ -658,6 +659,692 @@ struct ChatStoreTests {
         await harness.stop()
     }
 
+    private struct LatestPage: Sendable {
+        let page: HistoryPage?
+        let arrived = Gate()
+        let release = Gate()
+
+        init(_ page: HistoryPage?, held: Bool = false) {
+            self.page = page
+            if !held { release.open() }
+        }
+    }
+
+    private func reader(_ latest: [LatestPage], all: [Int64], older: LatestPage? = nil) -> FakeReader {
+        let calls = Mutex(0)
+        return FakeReader { request in
+            let id = request.conversationId
+            if let before = request.before {
+                older?.arrived.open()
+                await older?.release.wait()
+                let earlier = all.filter { $0 < before }
+                return Make.page(
+                    Make.conversation(id, seqs: all),
+                    earlier.suffix(50).map { Make.message($0, in: id) },
+                    more: earlier.count > 50
+                )
+            }
+            let call = calls.withLock { count in
+                defer { count += 1 }
+                return count
+            }
+            let step = latest[min(call, latest.count - 1)]
+            step.arrived.open()
+            await step.release.wait()
+            guard let page = step.page else {
+                throw CallboardError.commandFailed(
+                    command: "admin history", exitCode: 1, code: "busy", message: "synthetic failure"
+                )
+            }
+            return page
+        }
+    }
+
+    private func opsSnapshot(_ seqs: [Int64], store: String = Make.store) -> WatchEvent {
+        Make.snapshot([Make.conversation(ops, seqs: seqs)], store: store)
+    }
+
+    private func opened(_ harness: Harness, _ seqs: [Int64]) async throws -> FakeSource.Feed {
+        let feed = try await harness.start()
+        #expect(await harness.send(opsSnapshot(seqs), on: feed) { harness.store.state == .live })
+        await harness.store.select(ops)
+        #expect(harness.store.thread.messages.map(\.seq) == seqs.suffix(50))
+        return feed
+    }
+
+    @Test func aLiveMessageBeforeTheReloadPageDoesNotHideTheMissedOnes() async throws {
+        let reload = LatestPage(opsPage(Array(62 ... 111), more: true), held: true)
+        let harness = Harness(reader: reader([LatestPage(opsPage(Array(1 ... 50))), reload], all: Array(1 ... 112)))
+        let feed = try await opened(harness, Array(1 ... 50))
+        feed.finish()
+        let next = try await harness.feed(1)
+        next.yield(opsSnapshot(Array(1 ... 111)))
+        try #require(await reload.arrived.wait(releasing: reload.release))
+        #expect(await harness.send(opsBatch([112], total: Array(1 ... 112)), on: next) {
+            harness.store.thread.messages.last?.seq == 112
+        })
+        reload.release.open()
+        #expect(await eventually { harness.store.thread.messages.contains { $0.seq == 111 } })
+        #expect(harness.store.thread.messages.map(\.seq) == Array(62 ... 112))
+        #expect(harness.store.thread.more)
+        await harness.store.loadOlder()
+        #expect(harness.store.thread.messages.map(\.seq) == Array(12 ... 112))
+        await harness.store.loadOlder()
+        #expect(harness.store.thread.messages.map(\.seq) == Array(1 ... 112))
+        #expect(harness.store.thread.more == false)
+        #expect(await harness.reader.requests.map(\.before) == [nil, nil, 62, 12])
+        await harness.stop()
+    }
+
+    @Test func liveBatchesThatOverlapASparseReloadPageAllSurviveTheGap() async throws {
+        let all = (1 ... 115).map { Int64($0 * 7) }
+        let reload = LatestPage(opsPage(Array(all[63 ..< 113]), more: true), held: true)
+        let harness = Harness(reader: reader([LatestPage(opsPage(Array(all[..<50]))), reload], all: all))
+        let feed = try await opened(harness, Array(all[..<50]))
+        feed.yield(opsSnapshot(Array(all[..<111])))
+        try #require(await reload.arrived.wait(releasing: reload.release))
+        feed.yield(opsBatch(Array(all[111 ..< 113]), total: Array(all[..<113])))
+        #expect(await harness.send(opsBatch(Array(all[113...]), total: all), on: feed) {
+            harness.store.thread.messages.last?.seq == all.last
+        })
+        reload.release.open()
+        #expect(await eventually { harness.store.thread.messages.contains { $0.seq == all[110] } })
+        #expect(harness.store.thread.messages.map(\.seq) == Array(all[63...]))
+        #expect(harness.store.thread.more)
+        await harness.store.loadOlder()
+        #expect(harness.store.thread.messages.map(\.seq) == Array(all[13...]))
+        await harness.stop()
+    }
+
+    @Test func aSecondSnapshotDropsLiveMessagesThatItsPageSkips() async throws {
+        let first = LatestPage(opsPage(Array(62 ... 111), more: true), held: true)
+        let second = LatestPage(opsPage(Array(151 ... 200), more: true), held: true)
+        let harness = Harness(reader: reader(
+            [LatestPage(opsPage(Array(1 ... 50))), first, second], all: Array(1 ... 201)
+        ))
+        let feed = try await opened(harness, Array(1 ... 50))
+        feed.yield(opsSnapshot(Array(1 ... 111)))
+        try #require(await first.arrived.wait(releasing: first.release))
+        feed.yield(opsBatch([112], total: Array(1 ... 112)))
+        feed.yield(opsSnapshot(Array(1 ... 200)))
+        try #require(await second.arrived.wait(releasing: second.release))
+        #expect(await harness.send(opsBatch([201], total: Array(1 ... 201)), on: feed) {
+            harness.store.thread.messages.last?.seq == 201
+        })
+        first.release.open()
+        second.release.open()
+        #expect(await eventually { harness.store.thread.messages.contains { $0.seq == 200 } })
+        #expect(harness.store.thread.messages.map(\.seq) == Array(151 ... 201))
+        await harness.store.loadOlder()
+        #expect(harness.store.thread.messages.map(\.seq) == Array(101 ... 201))
+        await harness.stop()
+    }
+
+    @Test func aSecondSnapshotKeepsTheGapFromBeforeTheFirst() async throws {
+        let first = LatestPage(opsPage(Array(62 ... 111), more: true), held: true)
+        let second = LatestPage(opsPage(Array(101 ... 150), more: true), held: true)
+        let harness = Harness(reader: reader(
+            [LatestPage(opsPage(Array(1 ... 50))), first, second], all: Array(1 ... 150)
+        ))
+        let feed = try await opened(harness, Array(1 ... 50))
+        feed.yield(opsSnapshot(Array(1 ... 111)))
+        try #require(await first.arrived.wait(releasing: first.release))
+        feed.yield(opsBatch([112], total: Array(1 ... 112)))
+        feed.yield(opsSnapshot(Array(1 ... 150)))
+        try #require(await second.arrived.wait(releasing: second.release))
+        first.release.open()
+        try #require(await merge(harness, releasing: second))
+        #expect(harness.store.thread.messages.map(\.seq) == Array(101 ... 150))
+        #expect(harness.store.thread.more)
+        await harness.stop()
+    }
+
+    @Test func aGapAfterTheFirstLiveMessagesOfAnEmptyThreadIsDetected() async throws {
+        let second = LatestPage(opsPage(Array(151 ... 200), more: true), held: true)
+        let harness = Harness(reader: reader(
+            [LatestPage(opsPage([1, 2])), LatestPage(nil), second], all: Array(1 ... 201)
+        ))
+        let other = "/stores/demo/callboard.sqlite"
+        let feed = try await opened(harness, [1, 2])
+        #expect(await harness.send(opsSnapshot(Array(1 ... 111), store: other), on: feed) {
+            harness.store.thread.error != nil
+        })
+        feed.yield(opsBatch([112], total: Array(1 ... 112)))
+        feed.yield(opsSnapshot(Array(1 ... 200), store: other))
+        try #require(await second.arrived.wait(releasing: second.release))
+        #expect(await harness.send(opsBatch([201], total: Array(1 ... 201)), on: feed) {
+            harness.store.thread.messages.map(\.seq) == [112, 201]
+        })
+        try #require(await merge(harness, releasing: second))
+        #expect(harness.store.thread.messages.map(\.seq) == Array(151 ... 201))
+        #expect(harness.store.thread.more)
+        await harness.stop()
+    }
+
+    @Test func aFailedReloadKeepsTheGapForTheNextSnapshot() async throws {
+        let retry = LatestPage(opsPage(Array(63 ... 112), more: true))
+        let harness = Harness(reader: reader(
+            [LatestPage(opsPage(Array(1 ... 50))), LatestPage(nil), retry], all: Array(1 ... 112)
+        ))
+        let feed = try await opened(harness, Array(1 ... 50))
+        #expect(await harness.send(opsSnapshot(Array(1 ... 111)), on: feed) { harness.store.thread.error != nil })
+        #expect(await harness.send(opsBatch([112], total: Array(1 ... 112)), on: feed) {
+            harness.store.thread.messages.last?.seq == 112
+        })
+        #expect(await harness.send(opsSnapshot(Array(1 ... 112)), on: feed) { harness.store.thread.error == nil })
+        #expect(harness.store.thread.messages.map(\.seq) == Array(63 ... 112))
+        #expect(harness.store.thread.more)
+        await harness.stop()
+    }
+
+    @Test func aFirstPageLandingAfterASnapshotDoesNotHideTheMissedOnes() async throws {
+        let initial = LatestPage(opsPage(Array(1 ... 50)), held: true)
+        let reload = LatestPage(opsPage(Array(62 ... 111), more: true), held: true)
+        let harness = Harness(reader: reader([initial, reload], all: Array(1 ... 112)))
+        let feed = try await harness.start()
+        #expect(await harness.send(opsSnapshot(Array(1 ... 50)), on: feed) { harness.store.state == .live })
+        let pending = Task { await harness.store.select(ops) }
+        try #require(await initial.arrived.wait(releasing: initial.release))
+        feed.yield(opsSnapshot(Array(1 ... 111)))
+        try #require(await reload.arrived.wait(releasing: reload.release))
+        #expect(await harness.send(opsBatch([112], total: Array(1 ... 112)), on: feed) {
+            harness.store.thread.messages.map(\.seq) == [112]
+        })
+        initial.release.open()
+        await pending.value
+        reload.release.open()
+        #expect(await eventually { harness.store.thread.messages.contains { $0.seq == 111 } })
+        #expect(harness.store.thread.messages.map(\.seq) == Array(62 ... 112))
+        #expect(harness.store.thread.more)
+        #expect(harness.store.thread.loading == false)
+        await harness.stop()
+    }
+
+    struct UnbrokenFirstLoad: Sendable, CustomTestStringConvertible {
+        let testDescription: String
+        let liveBefore: Range<Int64>
+        let snapshotEnd: Int64
+        let firstPage: ClosedRange<Int64>
+        let liveAfter: ClosedRange<Int64>
+    }
+
+    @Test(arguments: [
+        UnbrokenFirstLoad(testDescription: "snapshot reports nothing new", liveBefore: 51 ..< 51,
+                          snapshotEnd: 50, firstPage: 1 ... 50, liveAfter: 51 ... 111),
+        UnbrokenFirstLoad(testDescription: "snapshot reports only live messages", liveBefore: 51 ..< 61,
+                          snapshotEnd: 60, firstPage: 1 ... 50, liveAfter: 61 ... 120),
+        UnbrokenFirstLoad(testDescription: "first page reaches the snapshot's end", liveBefore: 51 ..< 51,
+                          snapshotEnd: 111, firstPage: 62 ... 111, liveAfter: 112 ... 170)
+    ])
+    func aLateFirstPageWithoutAGapSurvivesTheReloadPage(_ load: UnbrokenFirstLoad) async throws {
+        let seq = { (index: Int64) in index * 7 }
+        let end = load.liveAfter.upperBound
+        let initial = LatestPage(opsPage(load.firstPage.map(seq), more: load.firstPage.lowerBound > 1), held: true)
+        let reload = LatestPage(opsPage((end - 49 ... end).map(seq), more: true), held: true)
+        let harness = Harness(reader: reader([initial, reload], all: (1 ... end).map(seq)))
+        let feed = try await harness.start()
+        #expect(await harness.send(opsSnapshot((1 ... 50).map(seq)), on: feed) { harness.store.state == .live })
+        let pending = Task { await harness.store.select(ops) }
+        try #require(await initial.arrived.wait(releasing: initial.release))
+        feed.yield(opsBatch(load.liveBefore.map(seq), total: (1 ..< load.liveBefore.upperBound).map(seq)))
+        feed.yield(opsSnapshot((1 ... load.snapshotEnd).map(seq)))
+        try #require(await reload.arrived.wait(releasing: reload.release))
+        initial.release.open()
+        await pending.value
+        #expect(await harness.send(opsBatch(load.liveAfter.map(seq), total: (1 ... end).map(seq)), on: feed) {
+            harness.store.thread.messages.last?.seq == seq(end)
+        })
+        try #require(await merge(harness, releasing: reload))
+        #expect(harness.store.thread.messages.map(\.seq) == (load.firstPage.lowerBound ... end).map(seq))
+        #expect(harness.store.thread.more == (load.firstPage.lowerBound > 1))
+        await harness.stop()
+    }
+
+    struct FirstLoadSnapshot: Sendable, CustomTestStringConvertible {
+        let testDescription: String
+        let end: Int64
+    }
+
+    @Test(arguments: [
+        FirstLoadSnapshot(testDescription: "first snapshot reports nothing new", end: 100),
+        FirstLoadSnapshot(testDescription: "first snapshot reports missed messages", end: 160)
+    ])
+    func aFirstPageThatReachesTheFirstSnapshotSurvivesASecondOne(_ snapshot: FirstLoadSnapshot) async throws {
+        let end = snapshot.end
+        let initial = LatestPage(opsPage(Array(end - 49 ... end), more: true), held: true)
+        let first = LatestPage(opsPage(Array(end - 49 ... end), more: true), held: true)
+        let second = LatestPage(opsPage(Array(end + 2 ... end + 51), more: true), held: true)
+        let harness = Harness(reader: reader([initial, first, second], all: Array(1 ... end + 51)))
+        let feed = try await harness.start()
+        #expect(await harness.send(opsSnapshot(Array(1 ... 100)), on: feed) { harness.store.state == .live })
+        let pending = Task { await harness.store.select(ops) }
+        try #require(await initial.arrived.wait(releasing: initial.release))
+        feed.yield(opsSnapshot(Array(1 ... end)))
+        try #require(await first.arrived.wait(releasing: first.release))
+        feed.yield(opsBatch([end + 1], total: Array(1 ... end + 1)))
+        feed.yield(opsSnapshot(Array(1 ... end + 1)))
+        try #require(await second.arrived.wait(releasing: second.release))
+        initial.release.open()
+        await pending.value
+        first.release.open()
+        #expect(await harness.send(opsBatch(Array(end + 2 ... end + 51), total: Array(1 ... end + 51)), on: feed) {
+            harness.store.thread.messages.last?.seq == end + 51
+        })
+        try #require(await merge(harness, releasing: second))
+        #expect(harness.store.thread.messages.map(\.seq) == Array(end - 49 ... end + 51))
+        #expect(harness.store.thread.more)
+        await harness.stop()
+    }
+
+    @Test func aFirstPageLandingAfterTwoSnapshotsDoesNotHideTheMissedOnes() async throws {
+        let initial = LatestPage(opsPage(Array(1 ... 50)), held: true)
+        let first = LatestPage(opsPage(Array(62 ... 111), more: true), held: true)
+        let second = LatestPage(opsPage(Array(63 ... 112), more: true), held: true)
+        let harness = Harness(reader: reader([initial, first, second], all: Array(1 ... 112)))
+        let feed = try await harness.start()
+        #expect(await harness.send(opsSnapshot(Array(1 ... 50)), on: feed) { harness.store.state == .live })
+        let pending = Task { await harness.store.select(ops) }
+        try #require(await initial.arrived.wait(releasing: initial.release))
+        feed.yield(opsSnapshot(Array(1 ... 111)))
+        try #require(await first.arrived.wait(releasing: first.release))
+        feed.yield(opsBatch([112], total: Array(1 ... 112)))
+        feed.yield(opsSnapshot(Array(1 ... 112)))
+        try #require(await second.arrived.wait(releasing: second.release))
+        #expect(harness.store.thread.messages.map(\.seq) == [112])
+        initial.release.open()
+        await pending.value
+        first.release.open()
+        try #require(await merge(harness, releasing: second))
+        #expect(harness.store.thread.messages.map(\.seq) == Array(63 ... 112))
+        #expect(harness.store.thread.more)
+        await harness.store.loadOlder()
+        #expect(harness.store.thread.messages.map(\.seq) == Array(13 ... 112))
+        await harness.stop()
+    }
+
+    @Test func aFirstPageLandingBeforeAFailedReloadKeepsTheGapForTheNextSnapshot() async throws {
+        let initial = LatestPage(opsPage(Array(1 ... 50)), held: true)
+        let failing = LatestPage(nil, held: true)
+        let retry = LatestPage(opsPage(Array(63 ... 112), more: true))
+        let harness = Harness(reader: reader([initial, failing, retry], all: Array(1 ... 112)))
+        let feed = try await harness.start()
+        #expect(await harness.send(opsSnapshot(Array(1 ... 50)), on: feed) { harness.store.state == .live })
+        let pending = Task { await harness.store.select(ops) }
+        try #require(await initial.arrived.wait(releasing: initial.release))
+        feed.yield(opsSnapshot(Array(1 ... 111)))
+        try #require(await failing.arrived.wait(releasing: failing.release))
+        initial.release.open()
+        await pending.value
+        failing.release.open()
+        #expect(await eventually { harness.store.thread.error != nil })
+        #expect(await harness.send(opsBatch([112], total: Array(1 ... 112)), on: feed) {
+            harness.store.thread.messages.last?.seq == 112
+        })
+        #expect(await harness.send(opsSnapshot(Array(1 ... 112)), on: feed) { harness.store.thread.error == nil })
+        #expect(harness.store.thread.messages.map(\.seq) == Array(63 ... 112))
+        #expect(harness.store.thread.more)
+        await harness.stop()
+    }
+
+    @Test func aFirstPageThatSkipsALiveMessageFromBeforeTheSnapshotDropsIt() async throws {
+        let initial = LatestPage(opsPage(Array(63 ... 112), more: true), held: true)
+        let reload = LatestPage(opsPage(Array(63 ... 112), more: true), held: true)
+        let harness = Harness(reader: reader([initial, reload], all: Array(1 ... 112)))
+        let feed = try await harness.start()
+        #expect(await harness.send(opsSnapshot(Array(1 ... 50)), on: feed) { harness.store.state == .live })
+        let pending = Task { await harness.store.select(ops) }
+        try #require(await initial.arrived.wait(releasing: initial.release))
+        feed.yield(opsBatch([51], total: Array(1 ... 51)))
+        feed.yield(opsSnapshot(Array(1 ... 111)))
+        try #require(await reload.arrived.wait(releasing: reload.release))
+        #expect(await harness.send(opsBatch([112], total: Array(1 ... 112)), on: feed) {
+            harness.store.thread.messages.map(\.seq) == [51, 112]
+        })
+        initial.release.open()
+        await pending.value
+        #expect(harness.store.thread.messages.map(\.seq) == Array(63 ... 112))
+        #expect(harness.store.thread.more)
+        reload.release.open()
+        await harness.stop()
+    }
+
+    private func expectOlderMessagesBefore101(_ harness: Harness) async {
+        #expect(await eventually { harness.store.thread.messages.last?.seq == 152 })
+        #expect(harness.store.thread.messages.map(\.seq) == Array(101 ... 152))
+        #expect(harness.store.thread.more)
+        await harness.store.loadOlder()
+        #expect(harness.store.thread.messages.map(\.seq) == Array(51 ... 152))
+    }
+
+    @Test func aFirstPageThatStartsInsideTheLiveMessagesOffersOlderOnes() async throws {
+        let initial = LatestPage(opsPage(Array(103 ... 152), more: true), held: true)
+        let harness = Harness(reader: reader([initial], all: Array(1 ... 152)))
+        let feed = try await harness.start()
+        #expect(await harness.send(opsSnapshot(Array(1 ... 100)), on: feed) { harness.store.state == .live })
+        let pending = Task { await harness.store.select(ops) }
+        try #require(await initial.arrived.wait(releasing: initial.release))
+        #expect(await harness.send(opsBatch(Array(101 ... 151), total: Array(1 ... 151)), on: feed) {
+            harness.store.thread.messages.last?.seq == 151
+        })
+        initial.release.open()
+        await pending.value
+        await expectOlderMessagesBefore101(harness)
+        await harness.stop()
+    }
+
+    @Test func aReloadPageThatStartsInsideTheLiveMessagesOffersOlderOnes() async throws {
+        let other = "/stores/demo/callboard.sqlite"
+        let harness = Harness(reader: reader([
+            LatestPage(opsPage([1, 2])), LatestPage(nil), LatestPage(opsPage(Array(103 ... 152), more: true))
+        ], all: Array(1 ... 152)))
+        let feed = try await opened(harness, [1, 2])
+        #expect(await harness.send(opsSnapshot(Array(1 ... 100), store: other), on: feed) {
+            harness.store.thread.error != nil
+        })
+        #expect(await harness.send(opsBatch(Array(101 ... 151), total: Array(1 ... 151)), on: feed) {
+            harness.store.thread.messages.last?.seq == 151
+        })
+        feed.yield(opsSnapshot(Array(1 ... 151), store: other))
+        await expectOlderMessagesBefore101(harness)
+        await harness.stop()
+    }
+
+    private func merge(_ harness: Harness, releasing page: LatestPage) async -> Bool {
+        let merged = Gate()
+        withObservationTracking {
+            _ = harness.store.thread
+        } onChange: { merged.open() }
+        page.release.open()
+        return await merged.wait(releasing: page.release)
+    }
+
+    struct EmptiedThread: Sendable, CustomTestStringConvertible {
+        let testDescription: String
+        let opened: ClosedRange<Int64>
+        let store: String
+        let page: ClosedRange<Int64>
+    }
+
+    @Test(arguments: [
+        EmptiedThread(testDescription: "new store, page ends before the live message", opened: 1 ... 2,
+                      store: "/stores/demo/callboard.sqlite", page: 62 ... 111),
+        EmptiedThread(testDescription: "new store, page holds the live message", opened: 1 ... 2,
+                      store: "/stores/demo/callboard.sqlite", page: 63 ... 112),
+        EmptiedThread(testDescription: "shrunken history, page ends before the live message", opened: 151 ... 200,
+                      store: Make.store, page: 62 ... 111),
+        EmptiedThread(testDescription: "shrunken history, page holds the live message", opened: 151 ... 200,
+                      store: Make.store, page: 63 ... 112)
+    ])
+    func pagesLoadedWhileAnEmptiedThreadReloadsSurviveItsPage(_ emptied: EmptiedThread) async throws {
+        let all = Array(Int64(1) ... 112)
+        let reload = LatestPage(opsPage(Array(emptied.page), more: true), held: true)
+        let harness = Harness(reader: reader([LatestPage(opsPage(Array(emptied.opened))), reload], all: all))
+        let feed = try await opened(harness, Array(1 ... emptied.opened.upperBound))
+        feed.yield(opsSnapshot(Array(all.dropLast()), store: emptied.store))
+        try #require(await reload.arrived.wait(releasing: reload.release))
+        #expect(await harness.send(opsBatch([112], total: all), on: feed) {
+            harness.store.thread.messages.map(\.seq) == [112]
+        })
+        await harness.store.loadOlder()
+        await harness.store.loadOlder()
+        #expect(harness.store.thread.messages.map(\.seq) == Array(12 ... 112))
+        try #require(await merge(harness, releasing: reload))
+        #expect(harness.store.thread.messages.map(\.seq) == Array(12 ... 112))
+        #expect(harness.store.thread.more)
+        await harness.stop()
+    }
+
+    @Test func anOlderPagePendingWhileAnEmptiedThreadReloadsStillLands() async throws {
+        let all = Array(Int64(1) ... 112)
+        let older = LatestPage(nil, held: true)
+        let reload = LatestPage(opsPage(Array(63 ... 112), more: true), held: true)
+        let harness = Harness(reader: reader([LatestPage(opsPage([1, 2])), reload], all: all, older: older))
+        let feed = try await opened(harness, [1, 2])
+        feed.yield(opsSnapshot(Array(all.dropLast()), store: "/stores/demo/callboard.sqlite"))
+        try #require(await reload.arrived.wait(releasing: reload.release))
+        #expect(await harness.send(opsBatch([112], total: all), on: feed) {
+            harness.store.thread.messages.map(\.seq) == [112]
+        })
+        let paging = Task { await harness.store.loadOlder() }
+        try #require(await older.arrived.wait(releasing: older.release))
+        try #require(await merge(harness, releasing: reload))
+        #expect(harness.store.thread.messages.map(\.seq) == Array(63 ... 112))
+        #expect(harness.store.thread.loading)
+        older.release.open()
+        await paging.value
+        #expect(harness.store.thread.messages.map(\.seq) == Array(62 ... 112))
+        #expect(harness.store.thread.loading == false)
+        await harness.stop()
+    }
+
+    @Test func anEmptiedThreadStillDetectsAPageThatSkipsItsLiveMessages() async throws {
+        let all = Array(Int64(1) ... 219)
+        let reload = LatestPage(opsPage(Array(170 ... 219), more: true), held: true)
+        let harness = Harness(reader: reader([LatestPage(opsPage([1, 2])), reload], all: all))
+        let feed = try await opened(harness, [1, 2])
+        feed.yield(opsSnapshot(Array(1 ... 111), store: "/stores/demo/callboard.sqlite"))
+        try #require(await reload.arrived.wait(releasing: reload.release))
+        #expect(await harness.send(opsBatch([112], total: Array(1 ... 112)), on: feed) {
+            harness.store.thread.messages.map(\.seq) == [112]
+        })
+        try #require(await merge(harness, releasing: reload))
+        #expect(harness.store.thread.messages.map(\.seq) == Array(170 ... 219))
+        await harness.store.loadOlder()
+        #expect(harness.store.thread.messages.map(\.seq) == Array(120 ... 219))
+        await harness.stop()
+    }
+
+    @Test func aFailedReloadThatMissedNothingKeepsThePagesLoadedOlder() async throws {
+        let harness = Harness(reader: reader([
+            LatestPage(opsPage(Array(51 ... 100), more: true)),
+            LatestPage(nil),
+            LatestPage(opsPage(Array(112 ... 161), more: true))
+        ], all: Array(1 ... 161)))
+        let feed = try await opened(harness, Array(1 ... 100))
+        await harness.store.loadOlder()
+        #expect(await harness.send(opsSnapshot(Array(1 ... 100)), on: feed) { harness.store.thread.error != nil })
+        #expect(await harness.send(opsBatch(Array(101 ... 160), total: Array(1 ... 160)), on: feed) {
+            harness.store.thread.messages.last?.seq == 160
+        })
+        #expect(await harness.send(opsSnapshot(Array(1 ... 161)), on: feed) {
+            harness.store.thread.messages.last?.seq == 161
+        })
+        #expect(harness.store.thread.messages.map(\.seq) == Array(1 ... 161))
+        #expect(harness.store.thread.more == false)
+        await harness.stop()
+    }
+
+    @Test func liveMessagesThatStartTheConversationOfferNoOlderOnes() async throws {
+        let harness = Harness(reader: reader([LatestPage(opsPage([]))], all: [1, 2]))
+        let feed = try await harness.start()
+        #expect(await harness.send(opsSnapshot([]), on: feed) { harness.store.state == .live })
+        await harness.store.select(ops)
+        #expect(await harness.send(opsBatch([1, 2], total: [1, 2]), on: feed) {
+            harness.store.thread.messages.map(\.seq) == [1, 2]
+        })
+        #expect(harness.store.thread.more == false)
+        await harness.stop()
+    }
+
+    @Test func aGapBehindALiveMessageDropsThePendingOlderPage() async throws {
+        let older = LatestPage(nil, held: true)
+        let reload = LatestPage(opsPage(Array(162 ... 211), more: true), held: true)
+        let harness = Harness(reader: reader(
+            [LatestPage(opsPage(Array(51 ... 100), more: true)), reload], all: Array(1 ... 212), older: older
+        ))
+        let feed = try await opened(harness, Array(1 ... 100))
+        let paging = Task { await harness.store.loadOlder() }
+        try #require(await older.arrived.wait(releasing: older.release))
+        feed.yield(opsSnapshot(Array(1 ... 211)))
+        try #require(await reload.arrived.wait(releasing: reload.release))
+        #expect(await harness.send(opsBatch([212], total: Array(1 ... 212)), on: feed) {
+            harness.store.thread.messages.last?.seq == 212
+        })
+        reload.release.open()
+        #expect(await eventually { harness.store.thread.messages.contains { $0.seq == 211 } })
+        #expect(harness.store.thread.loading == false)
+        older.release.open()
+        await paging.value
+        #expect(harness.store.thread.messages.map(\.seq) == Array(162 ... 212))
+        await harness.store.loadOlder()
+        #expect(harness.store.thread.messages.map(\.seq) == Array(112 ... 212))
+        #expect(await harness.reader.requests.map(\.before) == [nil, 51, nil, 162])
+        await harness.stop()
+    }
+
+    @Test func aGapKeepsTheNewestStatusOfPageAndLiveMessages() async throws {
+        let queued = Make.page(
+            Make.conversation(ops, seqs: Array(1 ... 112)),
+            (63 ... 112).map { submitted($0, state: "queued", revision: 1) },
+            more: true
+        )
+        let reload = LatestPage(queued, held: true)
+        let harness = Harness(reader: reader([LatestPage(opsPage(Array(1 ... 50))), reload], all: Array(1 ... 113)))
+        let feed = try await opened(harness, Array(1 ... 50))
+        feed.yield(Make.snapshot([Make.conversation(ops, seqs: Array(1 ... 111))], statusCursor: 1))
+        try #require(await reload.arrived.wait(releasing: reload.release))
+        feed.yield(Make.batch(
+            [112, 113].map { submitted($0, state: "queued", revision: 1) },
+            touching: [Make.conversation(ops, seqs: Array(1 ... 113))]
+        ))
+        let acknowledged = Make.status([111, 112, 113].map { submitted($0, state: "received", revision: 2) }, cursor: 2)
+        #expect(await harness.send(acknowledged, on: feed) {
+            harness.store.thread.messages.last?.submission?.label == "Received"
+        })
+        reload.release.open()
+        #expect(await eventually { harness.store.thread.messages.contains { $0.seq == 111 } })
+        #expect(harness.store.thread.messages.map(\.seq) == Array(63 ... 113))
+        #expect(harness.store.thread.messages.suffix(4).map { $0.submission?.label }
+            == ["Queued", "Received", "Received", "Received"])
+        await harness.stop()
+    }
+
+    private func threadWithAnUnresolvedGapAt500(_ harness: Harness) async throws -> FakeSource.Feed {
+        let feed = try await opened(harness, Array(1 ... 500))
+        #expect(await harness.send(opsSnapshot(Array(1 ... 600)), on: feed) { harness.store.thread.error != nil })
+        return feed
+    }
+
+    private func expectAGapBehindALiveMessage(
+        _ harness: Harness, on feed: FakeSource.Feed, store: String = Make.store
+    ) async {
+        #expect(await harness.send(opsBatch([4], total: [1, 2, 3, 4]), on: feed) {
+            harness.store.thread.messages.last?.seq == 4
+        })
+        #expect(await harness.send(opsSnapshot(Array(1 ... 600), store: store), on: feed) {
+            harness.store.thread.messages.last?.seq == 100
+        })
+        #expect(harness.store.thread.messages.map(\.seq) == Array(51 ... 100))
+        #expect(harness.store.thread.more)
+    }
+
+    private var readerWithTwoFailedLoads: FakeReader {
+        reader([
+            LatestPage(opsPage(Array(451 ... 500), more: true)),
+            LatestPage(nil),
+            LatestPage(nil),
+            LatestPage(opsPage(Array(51 ... 100), more: true))
+        ], all: Array(1 ... 100))
+    }
+
+    @Test(arguments: [Make.store, "/stores/demo/callboard.sqlite"])
+    func anEmptiedThreadForgetsTheGapBeforeIt(store: String) async throws {
+        let harness = Harness(reader: readerWithTwoFailedLoads)
+        let feed = try await threadWithAnUnresolvedGapAt500(harness)
+        #expect(await harness.send(opsSnapshot([1, 2, 3], store: store), on: feed) {
+            harness.store.thread.messages.isEmpty && harness.store.thread.error != nil
+        })
+        await expectAGapBehindALiveMessage(harness, on: feed, store: store)
+        await harness.stop()
+    }
+
+    @Test func aNewSelectionForgetsTheGapBeforeIt() async throws {
+        let harness = Harness(reader: readerWithTwoFailedLoads)
+        let feed = try await threadWithAnUnresolvedGapAt500(harness)
+        await harness.store.select(nil)
+        await harness.store.select(ops)
+        await expectAGapBehindALiveMessage(harness, on: feed)
+        await harness.stop()
+    }
+
+    @Test func aRenameDuringTheReloadKeepsTheGap() async throws {
+        let renamed = "group:operations"
+        let first = LatestPage(opsPage(Array(62 ... 111), more: true), held: true)
+        let current = Make.page(
+            Make.conversation(renamed, seqs: Array(1 ... 112)),
+            (63 ... 112).map { Make.message($0, in: renamed) },
+            more: true
+        )
+        let harness = Harness(reader: reader(
+            [LatestPage(opsPage(Array(1 ... 50))), first, LatestPage(current)], all: Array(1 ... 112)
+        ))
+        let feed = try await opened(harness, Array(1 ... 50))
+        feed.yield(opsSnapshot(Array(1 ... 111)))
+        try #require(await first.arrived.wait(releasing: first.release))
+        feed.yield(opsBatch([112], total: Array(1 ... 112)))
+        let rename = Make.snapshot([Make.conversation(renamed, seqs: Array(1 ... 112), aliases: [ops])])
+        #expect(await harness.send(rename, on: feed) { harness.store.thread.messages.contains { $0.seq == 111 } })
+        first.release.open()
+        #expect(harness.store.selectedId == renamed)
+        #expect(harness.store.thread.messages.map(\.seq) == Array(63 ... 112))
+        await harness.stop()
+    }
+
+    @Test func aReloadPageThatReachesTheThreadKeepsIt() async throws {
+        let reload = LatestPage(opsPage(Array(11 ... 60), more: true), held: true)
+        let harness = Harness(reader: reader([LatestPage(opsPage(Array(1 ... 50))), reload], all: Array(1 ... 61)))
+        let feed = try await opened(harness, Array(1 ... 50))
+        feed.yield(opsSnapshot(Array(1 ... 60)))
+        try #require(await reload.arrived.wait(releasing: reload.release))
+        #expect(await harness.send(opsBatch([61], total: Array(1 ... 61)), on: feed) {
+            harness.store.thread.messages.last?.seq == 61
+        })
+        try #require(await merge(harness, releasing: reload))
+        #expect(harness.store.thread.messages.map(\.seq) == Array(1 ... 61))
+        #expect(harness.store.thread.more == false)
+        await harness.stop()
+    }
+
+    @Test func aMergedReloadEndsItsGapCheck() async throws {
+        let harness = Harness(reader: reader([
+            LatestPage(opsPage(Array(1 ... 50))),
+            LatestPage(opsPage(Array(11 ... 60), more: true)),
+            LatestPage(opsPage(Array(72 ... 121), more: true))
+        ], all: Array(1 ... 121)))
+        let feed = try await opened(harness, Array(1 ... 50))
+        #expect(await harness.send(opsSnapshot(Array(1 ... 60)), on: feed) {
+            harness.store.thread.messages.last?.seq == 60
+        })
+        feed.yield(opsBatch(Array(61 ... 120), total: Array(1 ... 120)))
+        #expect(await harness.send(opsSnapshot(Array(1 ... 121)), on: feed) {
+            harness.store.thread.messages.last?.seq == 121
+        })
+        #expect(harness.store.thread.messages.map(\.seq) == Array(1 ... 121))
+        await harness.stop()
+    }
+
+    @Test func pagesLoadedBehindALiveMessageSurviveTheNextSnapshot() async throws {
+        let failing = LatestPage(nil)
+        let harness = Harness(reader: reader(
+            [LatestPage(nil), failing, LatestPage(opsPage(Array(64 ... 113), more: true))], all: Array(1 ... 113)
+        ))
+        let feed = try await harness.start()
+        #expect(await harness.send(opsSnapshot(Array(1 ... 111)), on: feed) { harness.store.state == .live })
+        await harness.store.select(ops)
+        feed.yield(opsSnapshot(Array(1 ... 111)))
+        try #require(await failing.arrived.wait(releasing: failing.release))
+        #expect(await harness.send(opsBatch([112], total: Array(1 ... 112)), on: feed) {
+            harness.store.thread.messages.map(\.seq) == [112]
+        })
+        await harness.store.loadOlder()
+        #expect(harness.store.thread.messages.map(\.seq) == Array(62 ... 112))
+        #expect(await harness.send(opsSnapshot(Array(1 ... 113)), on: feed) {
+            harness.store.thread.messages.last?.seq == 113
+        })
+        #expect(harness.store.thread.messages.map(\.seq) == Array(62 ... 113))
+        await harness.stop()
+    }
+
     private func pagedReader() -> FakeReader {
         FakeReader { [ops] request in
             request.before == nil
@@ -1072,10 +1759,13 @@ struct ChatStoreTests {
         await harness.store.select(ops)
         #expect(await harness.reader.requests.count == 1)
         let changed = Make.snapshot([Make.conversation(ops, name: "ops", seqs: [1, 2], preview: "changed")])
-        #expect(await harness.send(changed, on: feed) {
-            harness.store.conversations.contains { $0.last?.preview == "changed" }
-        })
-        harness.store.show(.archive)
+        withObservationTracking {
+            _ = harness.store.conversations
+        } onChange: { [store = harness.store] in
+            Task { @MainActor in store.show(.archive) }
+        }
+        #expect(await harness.send(changed, on: feed) { harness.store.tab == .archive })
+        #expect(harness.store.conversations.contains { $0.last?.preview == "changed" })
         for _ in 0 ..< 50 {
             await Task.yield()
         }

@@ -57,6 +57,9 @@ public struct ThreadState: Equatable, Sendable {
     @ObservationIgnored private var loadedLimit: Int
     @ObservationIgnored private var reload: Task<Void, Never>?
     @ObservationIgnored private var reconcileOlder = false
+    // Where the thread ended when an unmerged snapshot reported newer messages; Int64.min when it was empty.
+    @ObservationIgnored private var reloadBoundary: Int64?
+    @ObservationIgnored private var snapshotEnd = Int64.min
     @ObservationIgnored private var storeIdentity: String?
     @ObservationIgnored private var statusCursor: Int64?
     @ObservationIgnored private var snapshotStatusCursor: Int64?
@@ -142,6 +145,7 @@ public struct ThreadState: Equatable, Sendable {
         guard !Task.isCancelled, conversationId.map(isEligible) ?? true else { return }
         reload?.cancel()
         reconcileOlder = false
+        reloadBoundary = nil
         statusDuringHistory.removeAll()
         generation += 1
         let token = generation
@@ -161,7 +165,11 @@ public struct ThreadState: Equatable, Sendable {
             let page = try await readPage(conversationId, before: nil)
             guard token == generation, epoch == pagingEpoch, isEligible(conversationId) else { return }
             loadingSelection = false
-            thread = Self.trimmed(Self.merging(withCurrentStatus(page), into: thread), limit: loadedLimit)
+            let gap = Self.skips(thread, to: page, after: reloadBoundary)
+            thread = Self.trimmed(Self.merging(withCurrentStatus(page), into: thread, gap: gap), limit: loadedLimit)
+            if reloadBoundary != nil, let last = page.messages.last?.seq {
+                reloadBoundary = last < snapshotEnd ? last : nil
+            }
             if isViewing { markSelectedViewed() }
             if revision != snapshotStatusCursor {
                 _ = try await refreshStatuses(page.messages.map(\.id), in: conversationId, token: token)
@@ -241,6 +249,7 @@ public struct ThreadState: Equatable, Sendable {
             loadingSelection = false
             thread = .empty
             reconcileOlder = false
+            reloadBoundary = nil
             statusDuringHistory.removeAll()
         } else if refreshOlder {
             reconcileOlder = true
@@ -249,6 +258,11 @@ public struct ThreadState: Equatable, Sendable {
             .messages
         if isViewing, pathChanged || countChanged {
             markSelectedViewed()
+        }
+        let threadEnd = thread.messages.last?.seq ?? .min
+        if let end = summary.last?.seq, end > threadEnd {
+            snapshotEnd = end
+            if (reloadBoundary ?? .min) == .min { reloadBoundary = threadEnd }
         }
         reload?.cancel()
         let token = generation
@@ -268,6 +282,9 @@ public struct ThreadState: Equatable, Sendable {
                 thread.messages = Self.union(thread.messages, changed)
             }
             if !appended.isEmpty {
+                if thread.messages.isEmpty, let summary = selectedInTab, summary.messages > appended.count {
+                    thread.more = true
+                }
                 thread.messages += appended
                 if !thread.loading { thread = Self.trimmed(thread, limit: loadedLimit) }
             }
@@ -350,14 +367,15 @@ public struct ThreadState: Equatable, Sendable {
         do {
             let page = try await readPage(conversationId, before: nil)
             guard isCurrent(conversationId, token: token) else { return }
-            let gap = Self.replaces(thread, with: page)
+            let gap = Self.skips(thread, to: page, after: reloadBoundary)
+            reloadBoundary = nil
             let finishesSelection = loadingSelection
             if gap || finishesSelection {
                 pagingEpoch += 1
                 loadingSelection = false
                 thread.loading = false
             }
-            thread = Self.merging(withCurrentStatus(page), into: thread)
+            thread = Self.merging(withCurrentStatus(page), into: thread, gap: gap)
             if !thread.loading { thread = Self.trimmed(thread, limit: loadedLimit) }
             thread.error = nil
             if finishesSelection, isViewing { markSelectedViewed() }
@@ -396,6 +414,7 @@ public struct ThreadState: Equatable, Sendable {
         reload?.cancel()
         loadingSelection = false
         reconcileOlder = false
+        reloadBoundary = nil
         statusDuringHistory.removeAll()
         selectedId = nil
         thread = .empty
@@ -435,21 +454,22 @@ public struct ThreadState: Equatable, Sendable {
         }.values.sorted { $0.seq < $1.seq }
     }
 
-    static func merging(_ page: MessagePage, into thread: ThreadState) -> ThreadState {
+    private static func merging(_ page: MessagePage, into thread: ThreadState, gap: Bool) -> ThreadState {
         var merged = thread
-        guard replaces(thread, with: page) else {
-            merged.messages = union(thread.messages, page.messages)
-            merged.more = reachesFurther(thread, than: page) ? thread.more : page.more
-            return merged
+        if gap, let first = page.messages.first {
+            merged.messages = thread.messages.filter { $0.seq >= first.seq }
         }
-        merged.messages = page.messages
-        merged.more = page.more
+        merged.more = reachesFurther(merged, than: page) ? thread.more : page.more
+        merged.messages = union(merged.messages, page.messages)
         return merged
     }
 
-    private static func replaces(_ thread: ThreadState, with page: MessagePage) -> Bool {
-        guard let last = thread.messages.last, let pageFirst = page.messages.first else { return false }
-        return page.more && pageFirst.seq > last.seq
+    private static func skips(_ thread: ThreadState, to page: MessagePage, after boundary: Int64?) -> Bool {
+        let known = boundary == .min ? nil : boundary
+        guard page.more, let first = page.messages.first, let last = known ?? thread.messages.last?.seq else {
+            return false
+        }
+        return first.seq > last
     }
 
     private static func reachesFurther(_ thread: ThreadState, than page: MessagePage) -> Bool {
