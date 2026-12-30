@@ -81,7 +81,8 @@ in this envelope too, whenever `--json` appears on the command line.
   or concurrent join conflict.
 - `attachment_missing`: an attachment row exists but its file in `attachments/` is gone or cannot
   be read.
-- `screening_rejected`: the score reached the rejection threshold.
+- `screening_rejected`: the score reached the rejection threshold. Group descriptions, away notes
+  and deletion reasons are also rejected when the score reaches the flag threshold.
 - `screening_unavailable`: screening could not complete. `screening_failure` identifies the
   failure, for example `timeout`.
 - `screening_input_too_large`: the send exceeds the screening input limits.
@@ -1001,10 +1002,12 @@ oldest first, without cleanup lists. An ID with no record gives `message_not_fou
 `credential_source` is `"app_key"` and omitted when it is `"environment"`. Passing `--as` or
 omitting `--consent` fails with `usage` (exit 2).
 
-If setup stages an application key and then fails or is interrupted before publishing `config.toml`,
-the error envelope includes a top-level `staged_credential` object with `reference`, `service`
+If the helper reports an application key and writing `config.toml` then fails or is interrupted, the
+error envelope includes a top-level `staged_credential` object with `reference`, `service`
 (`camlock:<sha256 of callboard-screening:<reference>>`) and `account` (`"openrouter"`), so an
 operator can identify and clean up the unused OS keyring entry ([Screening setup](security.md#identify-a-staged-application-key)).
+An earlier failure, such as a helper that times out, exits with an error or returns an invalid
+response, has no `staged_credential`. The helper may or may not have stored a key by then.
 
 ## `callboard admin audit --json`
 
@@ -1013,7 +1016,10 @@ order they were stored. Each event has `attempt_id`, `message_id`, `conversation
 `recipients`, `created_at`, `action`, `model`, `score`, `category`, and `error_code`.
 
 `recipients` holds recipient handles, including mail's To and Cc addresses. `action` is `flag`,
-`reject`, or `error`. The `message_id` is the attempt ID for a flag and `null` for a blocked send.
+`reject`, or `error`. A group description, away note or deletion reason that reaches the flag
+threshold is recorded as `reject`, also when a receiving machine screens a shared group's
+description, so its `score` can be below the rejection threshold. `message_id` is the attempt ID
+when `action` is `flag` and `null` otherwise.
 `model`, `score`, and `category` are `null` for checker errors, which carry a stable `error_code`.
 
 ## `callboard admin recovery-candidates --json`
