@@ -115,15 +115,15 @@ A message:
 
 ```json
 {
-  "id": "cb_000000000003",
-  "conversation_id": "group:ops",
-  "sender": "niels",
+  "id": "cb_1a91fcdaf275",
+  "conversation_id": "mail:da136dcb2479",
+  "sender": "robin",
   "body": "on it",
-  "parent_id": "cb_000000000002",
-  "created_at": "2026-11-14T09:00:00Z",
+  "parent_id": "cb_26da3b30eeb7",
+  "created_at": "2026-12-30T09:19:38Z",
   "attachments": [
-    {"id": "at_3c0d9e1f2a4b", "filename": "pixel.png", "media_type": "image/png", "size": 70,
-     "path": "/home/u/.local/share/callboard/attachments/5f0c…"}
+    {"id": "at_33a8abc41094", "filename": "pixel.png", "media_type": "image/png", "size": 70,
+     "path": "/home/u/.local/share/callboard/attachments/6b7f…"}
   ]
 }
 ```
@@ -396,13 +396,16 @@ when all candidate routes are `null`.
 {"schema_version": 1, "status": "ok", "warnings": [], "conversation": "group:release", "name": "release",
  "project": "callboard", "description": "release train", "open": false, "members": ["enki", "nanna"]}
 {"schema_version": 1, "status": "ok", "warnings": [], "conversation": "group:ops", "handle": "utu", "joined": true}
-{"schema_version": 1, "status": "ok", "warnings": [], "conversation": "group:release", "handle": "niels", "added": true}
-{"schema_version": 1, "status": "ok", "warnings": [], "conversation": "group:release", "handle": "niels", "group_deleted": false}
+{"schema_version": 1, "status": "ok", "warnings": [], "conversation": "group:release", "handle": "robin", "added": true}
+{"schema_version": 1, "status": "ok", "warnings": [], "conversation": "group:release", "handle": "robin", "group_deleted": false}
 ```
 
-A top-level `conversation` is a conversation id string, as in the send output below (only
-`admin history` puts a whole summary there); message objects name the same id `conversation_id`. `create` returns the group's name, project,
-description (`null` when none), whether it is `open`, and sorted members. `join` says whether the caller was added (`false` when
+In these results, `conversation` is a conversation id string at the top level. The send output
+below has the id at `message.conversation` and `group info` at `group.conversation`; the shared message
+object names it `conversation_id`, and `admin history` puts a whole summary in its top-level
+`conversation`. `create` returns the group's name, project,
+description (`null` when none), whether it is `open`, and sorted members; with `--remote-open` it adds
+`"remote_open": true`, and otherwise leaves the field out. `join` says whether the caller was added (`false` when
 it was already a member); a closed group fails with `group_closed` (exit 1) and a missing one
 with `conversation_not_found` (exit 3). `add` says whether the handle was added
 (`false` when it was already a member). `remove` and `leave` say whether the group was deleted
@@ -745,8 +748,8 @@ own warnings the same way, as `refreshing receipts: bellhop status: <warning>`, 
 ```json
 {"schema_version": 1, "status": "ok", "warnings": [], "conversations": [
   {"ref": "group:ops", "id": "group:ops", "kind": "group", "name": "ops", "subject": null,
-   "project": "bellhop", "unread": 2, "mentions": 1, "sender": "niels"},
-  {"ref": "mail:3fa9c1d2e4b5", "id": "mail:3fa9c1d2e4b5", "kind": "mail", "name": null,
+   "project": "bellhop", "unread": 2, "mentions": 1, "sender": "robin"},
+  {"ref": "mail:95f05a51791b", "id": "mail:95f05a51791b", "kind": "mail", "name": null,
    "subject": "Release plan", "project": null, "unread": 1, "mentions": 0, "sender": "enki"}
 ], "away": null}
 ```
@@ -1085,21 +1088,20 @@ Shared group history is scoped to messages admitted to local participants.
 ```json
 {"schema_version": 1, "status": "ok", "warnings": [],
  "store": "/home/u/.local/share/callboard/callboard.sqlite", "cursor": 5, "conversations": [
-  {"id": "group:ops", "kind": "group", "name": "ops", "subject": null, "description": "release train",
-   "project": "bellhop", "archived": false, "created_by": "enki", "created_at": "2026-11-20T23:42:15Z",
-   "members": ["enki", "nanna", "niels"], "aliases": ["group:deploys"],
+  {"id": "group:ops", "kind": "group", "name": "ops", "subject": null, "description": "release train", "project": "bellhop",
+   "archived": false, "created_by": "enki", "created_at": "2026-12-30T09:19:37Z", "members": ["enki", "nanna", "robin"], "aliases": ["group:deploys"],
    "messages": 3, "first_seq": 3,
-   "last": {"seq": 5, "id": "cb_b6ec3819a4fa", "sender": "niels",
-            "created_at": "2026-11-20T23:42:15Z", "preview": "on it"}},
+   "last": {"seq": 5, "id": "cb_e392939f30af", "sender": "robin",
+            "created_at": "2026-12-30T09:19:38Z", "preview": "on it"}},
   {"id": "dm:enki:nanna", "kind": "dm", "name": null, "subject": null, "description": null, "project": null,
-   "archived": false, "created_by": "enki", "created_at": "2026-11-20T23:42:15Z", "members": ["enki", "nanna"], "aliases": [],
+   "archived": false, "created_by": "enki", "created_at": "2026-12-30T09:19:37Z", "members": ["enki", "nanna"], "aliases": [],
    "messages": 2, "first_seq": 1,
-   "last": {"seq": 2, "id": "cb_bcf0a84b8008", "sender": "nanna",
-            "created_at": "2026-11-20T23:42:15Z", "preview": "rebased, tests pass"}},
+   "last": {"seq": 2, "id": "cb_5183d77f904a", "sender": "nanna",
+            "created_at": "2026-12-30T09:19:38Z", "preview": "rebased, tests pass"}},
   {"id": "group:release", "kind": "group", "name": "release", "subject": null, "description": null, "project": null,
-   "archived": false, "created_by": "enki", "created_at": "2026-11-20T23:42:15Z", "members": ["enki", "niels"], "aliases": [],
+   "archived": false, "created_by": "enki", "created_at": "2026-12-30T09:19:37Z", "members": ["enki", "robin"], "aliases": [],
    "messages": 0, "first_seq": null, "last": null}
-]}
+], "status_cursor": 0}
 ```
 
 `store` is the store file read. `cursor` is the highest message `seq` the store has ever handed
@@ -1124,16 +1126,17 @@ the message's current `submission`, `deliveries` and `status_revision`.
 ```json
 {"schema_version": 1, "status": "ok", "warnings": [],
  "store": "/home/u/.local/share/callboard/callboard.sqlite",
- "conversation": {"id": "dm:enki:nanna", "kind": "dm", "name": null, "subject": null, "description": null,
-  "project": null, "archived": false, "created_by": "enki", "created_at": "2026-11-20T23:42:15Z",
-  "members": ["enki", "nanna"], "aliases": [], "messages": 2, "first_seq": 1,
-  "last": {"seq": 2, "id": "cb_bcf0a84b8008", "sender": "nanna",
-           "created_at": "2026-11-20T23:42:15Z", "preview": "rebased, tests pass"}},
  "messages": [
-  {"seq": 2, "id": "cb_bcf0a84b8008", "conversation_id": "dm:enki:nanna", "sender": "nanna",
-   "body": "rebased, tests pass", "body_truncated": false, "parent_id": null,
-   "created_at": "2026-11-20T23:42:15Z", "attachments": []}
- ], "more": true}
+  {"seq": 2, "id": "cb_5183d77f904a", "conversation_id": "dm:enki:nanna", "sender": "nanna",
+   "body": "rebased, tests pass", "parent_id": null, "created_at": "2026-12-30T09:19:38Z",
+   "attachments": [], "body_truncated": false}
+ ], "more": true,
+ "conversation":
+  {"id": "dm:enki:nanna", "kind": "dm", "name": null, "subject": null, "description": null, "project": null,
+   "archived": false, "created_by": "enki", "created_at": "2026-12-30T09:19:37Z", "members": ["enki", "nanna"], "aliases": [],
+   "messages": 2, "first_seq": 1,
+   "last": {"seq": 2, "id": "cb_5183d77f904a", "sender": "nanna",
+            "created_at": "2026-12-30T09:19:38Z", "preview": "rebased, tests pass"}}}
 ```
 
 `conversation` is the summary `admin conversations` lists. `messages` are the latest `--limit`
@@ -1184,22 +1187,22 @@ missing store, returns `conversation_not_found` (exit 3).
 {"schema_version": 1, "status": "ok", "warnings": [], "event": "snapshot",
  "store": "/home/u/.local/share/callboard/callboard.sqlite", "cursor": 1, "conversations": [
   {"id": "group:ops", "kind": "group", "name": "ops", "subject": null, "description": null, "project": null,
-   "archived": false, "created_by": "enki", "created_at": "2026-11-21T00:02:17Z", "members": ["enki", "nanna", "niels"], "aliases": [],
+   "archived": false, "created_by": "enki", "created_at": "2026-12-30T09:19:37Z", "members": ["enki", "nanna", "robin"], "aliases": [],
    "messages": 1, "first_seq": 1,
-   "last": {"seq": 1, "id": "cb_6d4063a14921", "sender": "enki",
-            "created_at": "2026-11-21T00:02:17Z", "preview": "@nanna please review the release notes"}}
-]}
+   "last": {"seq": 1, "id": "cb_34344ad623af", "sender": "enki",
+            "created_at": "2026-12-30T09:19:37Z", "preview": "@nanna please review the release notes"}}
+], "status_cursor": 0, "store_identity": "1:2"}
 {"schema_version": 1, "status": "ok", "warnings": [], "event": "messages", "cursor": 2,
  "messages": [
-  {"seq": 2, "id": "cb_0dcb2511f8a5", "conversation_id": "group:ops", "sender": "nanna",
-   "body": "two typos, otherwise fine", "parent_id": null, "created_at": "2026-11-21T00:02:17Z",
+  {"seq": 2, "id": "cb_c4c20f9bff4c", "conversation_id": "group:ops", "sender": "nanna",
+   "body": "two typos, otherwise fine", "parent_id": null, "created_at": "2026-12-30T09:19:38Z",
    "attachments": [], "body_truncated": false}
  ], "conversations": [
   {"id": "group:ops", "kind": "group", "name": "ops", "subject": null, "description": null, "project": null,
-   "archived": false, "created_by": "enki", "created_at": "2026-11-21T00:02:17Z", "members": ["enki", "nanna", "niels"], "aliases": [],
+   "archived": false, "created_by": "enki", "created_at": "2026-12-30T09:19:37Z", "members": ["enki", "nanna", "robin"], "aliases": [],
    "messages": 2, "first_seq": 1,
-   "last": {"seq": 2, "id": "cb_0dcb2511f8a5", "sender": "nanna",
-            "created_at": "2026-11-21T00:02:17Z", "preview": "two typos, otherwise fine"}}
+   "last": {"seq": 2, "id": "cb_c4c20f9bff4c", "sender": "nanna",
+            "created_at": "2026-12-30T09:19:38Z", "preview": "two typos, otherwise fine"}}
  ]}
 ```
 

@@ -3,8 +3,10 @@
 Pair one callboard store on each machine to exchange DMs, shared group messages, group names and
 descriptions, and read receipts. Each machine needs the same federation-capable release, an ordinary OpenSSH
 server, and its own stable lowercase machine name. A machine name becomes part of its
-participants' addresses and is pinned when the store first uses federation. The examples
-use `laptop` and `studio`.
+participants' addresses and is pinned when the store first uses federation. With `[federation]`
+configured, any successful `callboard who` or directory refresh pins it, and a different name in
+the config is refused from then on. Check the name before running either. The examples use
+`laptop` and `studio`.
 
 This setup is for machines you control. Sandboxed and ordinary agent sessions that
 share the same user's Callboard store can message each other. Callboard and its
@@ -62,18 +64,18 @@ Callboard menu app closed.
    under directories owned by your account or root and protected from other users'
    writes. Use real absolute paths and keep any existing top-level settings before
    the federation table. This example is for laptop, whose peer's SSH account is
-   `niels`.
+   `sam`.
 
    ```toml
    [federation]
    machine = "laptop"
 
    [federation.peers.studio]
-   user = "niels"
+   user = "sam"
    addresses = ["studio.local", "studio.example.ts.net"]
    port = 22
-   identity_file = "/Users/niels/.ssh/callboard/to-studio"
-   known_hosts_file = "/Users/niels/.ssh/callboard/studio.known_hosts"
+   identity_file = "/Users/sam/.ssh/callboard/to-studio"
+   known_hosts_file = "/Users/sam/.ssh/callboard/studio.known_hosts"
    allow_wake = false
    allow_interrupt = false
    ```
@@ -285,6 +287,10 @@ authorization for this command. Check with `loginctl show-user "$(id -un)" -p Li
   directory about every 30 seconds, polls outgoing queues and pending notifications
   about every 2 seconds when idle, and takes a bounded batch from each peer. Failed
   directory refreshes and outbox batches retry independently with delays of up to 60 seconds.
+  When a notification pass reports a warning, and Bellhop did not accept or refuse a ring or store
+  a deletion notice, the next pass waits 4 seconds, doubling up to 60. Any other pass returns to
+  about 2 seconds.
+  These are waits between attempts, not a limit on how long delivery takes.
   A stopped worker leaves pending work in SQLite and its replacement resumes it.
 - A remote ping names the sender and a local message ID. Read the message with
   callboard. A thread reply's ping says `remote thread in group …` and points to

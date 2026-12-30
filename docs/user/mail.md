@@ -7,7 +7,7 @@ the other active members of the thread.
 ## Send
 
 ```
-$ callboard mail send --to nanna,utu --cc niels --subject "Release plan" < plan.md
+$ callboard mail send --to nanna,utu --cc sam --subject "Release plan" < plan.md
 sent cb_150aa32e4334 to mail:7967eeeda9cd
 $ callboard mail send --to nanna --subject "CI is red" "main fails since 14:02; please look first" --urgent
 sent cb_bceb9f8770c7 to mail:3d00fc950c05
