@@ -437,7 +437,7 @@ the sync result or worker log.
 `describe` returns the stored description, or `null` after an empty text cleared it. A
 description over 1,000 characters is `usage` (exit 2); one that screening flags or rejects is
 `screening_rejected` (exit 1) and is not stored. `rename` returns the new id as `conversation`,
-the id the caller named as `previous` and every former id of the group, sorted, as `aliases`. A
+the group's previous canonical id as `previous` and every former id of the group, sorted, as `aliases`. A
 name that is taken or reserved by another group's former name is `group_exists` (exit 1).
 
 On a remote group, both commands queue the change at its home and return `queued: true` and the
