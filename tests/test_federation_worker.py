@@ -21,10 +21,10 @@ from callboard.config import Peer
 from callboard.deletion import delete_message
 from callboard.federation import receive_direct
 from callboard.federation_wire import DELIVER_DM, READ_ACK, accepted, decode_direct
-from callboard.models import Notification
+from callboard.models import Away, Notification
 from callboard.paths import config_path, store_path
 from callboard.receipts import mark_read
-from callboard.store import durable_write, open_store, pin_machine
+from callboard.store import durable_write, open_store, pin_machine, set_away
 from callboard.transport import DIRECTORY, EXCHANGE_SECONDS, ExchangeError, Request
 from callboard.trusted_paths import FEDERATION_PATH
 from helpers import CLOCK, Callboard, FakeBellhop, fake_path_owner, rows, seed
@@ -1129,6 +1129,31 @@ def test_worker_deduplicates_notice_warnings_and_backs_off_with_fake_clock(
         (second, "lead", "skipped"),
         (second, "sam", "stored"),
     ]
+
+
+def test_idle_worker_with_an_away_handle_reaches_its_peers_beside_another_writer(
+    cb: Callboard, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path.resolve()
+    config = _set_config('[federation]\nmachine = "laptop"\n' + _peer_config("studio", root))
+    store = store_path(os.environ).resolve()
+    seed(("sam", "alpha"))
+    reached: list[str] = []
+
+    def stop_at_peer(_conn: object, _machine: str, scheduled: cli.PeerSchedule, *_: object) -> None:
+        reached.append(scheduled.peer.name)
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(cli, "_worker_peer", stop_at_peer)
+    monkeypatch.setattr("callboard.store.FEDERATION_BUSY_SECONDS", 0.0)
+    with closing(open_store(store)) as writer:
+        pin_machine(writer, "laptop")
+        set_away(writer, Away("sam", "busy", None, CLOCK))
+        writer.execute("BEGIN IMMEDIATE")
+        with pytest.raises(KeyboardInterrupt):
+            cb(*_worker_args(config, store, _executable(root / "bellhop")))
+        writer.execute("ROLLBACK")
+    assert reached == ["studio"]
 
 
 @pytest.mark.parametrize(

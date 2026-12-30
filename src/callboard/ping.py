@@ -50,6 +50,7 @@ from callboard.store import (
     busy_at_most,
     clear_exact_opencode_holds,
     has_deletions,
+    has_remote_away_rings,
     hold_away_rings,
     invitation_with_current_receipt,
     pinned_machine,
@@ -814,7 +815,7 @@ def _hold_away(
     *,
     remote_only: bool = False,
 ) -> None:
-    if away_now(conn, now):
+    if has_remote_away_rings(conn, now) if remote_only else away_now(conn, now):
         with write(conn):
             away = list(away_now(conn, now))
             exempt = (

@@ -9,7 +9,7 @@ import subprocess
 import sys
 import threading
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import ExitStack, closing, suppress
 from pathlib import Path
 from typing import Any, TypedDict
@@ -24,6 +24,7 @@ from callboard.messages import send_direct
 from callboard.models import (
     DEFAULT_ATTENTION,
     Attention,
+    Away,
     BellhopMessage,
     ConversationKind,
     Ping,
@@ -31,6 +32,7 @@ from callboard.models import (
 )
 from callboard.paths import config_path, store_path
 from callboard.ping import (
+    REMOTE_RING_LIMIT,
     Ring,
     Rung,
     record,
@@ -41,8 +43,18 @@ from callboard.ping import (
     send_worst,
 )
 from callboard.receipts import attended, ring_level
-from callboard.store import open_store, pin_machine
+from callboard.store import (
+    Session,
+    clear_exact_opencode_holds,
+    has_remote_away_rings,
+    join_participant,
+    open_store,
+    pin_machine,
+    set_away,
+    write,
+)
 from helpers import (
+    CLOCK,
     FAKES,
     Callboard,
     FakeBellhop,
@@ -2227,3 +2239,237 @@ def test_overlapping_invitation_refusal_never_clobbers_or_blocks_accepted_ring(
     assert rows(
         "SELECT bellhop_id, ping_state, effective_ping FROM invitations WHERE id = ?", identifier
     ) == [("bh_000000000001", "sent", "idle")]
+
+
+NATIVE_SESSION = "11111111-2222-4333-8444-555555555555"
+OPENCODE_SESSION = "ses_away1"
+PAIRED = Federation("studio", (Peer("laptop", "u", ("127.0.0.1",), 22, Path("/id"), Path("/kh")),))
+
+
+@pytest.fixture
+def paired() -> Iterator[sqlite3.Connection]:
+    with closing(open_store(store_path(os.environ), check_same_thread=False)) as conn:
+        pin_machine(conn, "studio")
+        for handle, route in (("claude", NATIVE_SESSION), ("oc", OPENCODE_SESSION)):
+            join_participant(conn, handle, "agent", route, CLOCK, Session(native_route=route))
+        conn.execute(
+            "INSERT INTO conversations (id, kind, name, created_by, created_at)"
+            " VALUES ('group:ops', 'group', 'ops', 'niels', ?)",
+            (CLOCK,),
+        )
+        for handle in ("nanna", "claude", "oc"):
+            set_away(conn, Away(handle, "busy", None, CLOCK))
+        conn.execute("PRAGMA busy_timeout = 0")
+        yield conn
+
+
+@pytest.fixture
+def other_writer(paired: sqlite3.Connection) -> Iterator[sqlite3.Connection]:
+    with closing(open_store(store_path(os.environ))) as conn:
+        yield conn
+
+
+def _pending_ring(
+    conn: sqlite3.Connection,
+    number: int,
+    recipient: str,
+    ping: str = "idle",
+    *,
+    relay: str | None = None,
+) -> str:
+    message_id = f"cb_{number:012x}"
+    conn.execute(
+        "INSERT INTO messages (id, conversation_id, sender, body, created_at)"
+        " VALUES (?, 'group:ops', 'niels', 'hi', ?)",
+        (message_id, CLOCK),
+    )
+    if relay is not None:
+        conn.execute(
+            "INSERT INTO message_origins (machine, wire_id, message_id, fingerprint, relay_peer)"
+            " VALUES (?, ?, ?, 'fp', ?)",
+            (relay, message_id, message_id, relay),
+        )
+    conn.execute(
+        "INSERT INTO receipts (message_id, recipient, ping, ping_state, inline)"
+        " VALUES (?, ?, ?, 'pending', ?)",
+        (message_id, recipient, ping, ping != "hold"),
+    )
+    return message_id
+
+
+def _sweep(conn: sqlite3.Connection) -> tuple[int, list[str]]:
+    caller = caller_for([str(FAKES / "bellhop")], os.environ, budget=10.0)
+    return ring_remote_messages(conn, PAIRED, caller, CLOCK)
+
+
+@pytest.mark.parametrize(
+    ("recipient", "ping", "relay", "change"),
+    [
+        (None, "idle", None, None),
+        ("nanna", "idle", None, None),
+        ("claude", "hold", None, None),
+        ("claude", "hold", "tower", None),
+        ("enki", "idle", "tower", None),
+        ("nanna", "idle", "tower", "UPDATE receipts SET read_at = '2026-11-14T09:00:00Z'"),
+        ("nanna", "idle", "tower", "UPDATE receipts SET bellhop_id = 'bh_1', ping_state = 'sent'"),
+        ("nanna", "idle", "tower", "UPDATE away SET ends_at = '2000-01-01T00:00:00Z'"),
+    ],
+    ids=[
+        "no-messages",
+        "local-ring",
+        "local-hold-for-native-session",
+        "remote-hold-for-native-session",
+        "recipient-present",
+        "already-read",
+        "already-submitted",
+        "away-ended",
+    ],
+)
+def test_remote_sweep_with_nothing_to_hold_runs_beside_another_writer(
+    paired: sqlite3.Connection,
+    other_writer: sqlite3.Connection,
+    recipient: str | None,
+    ping: str,
+    relay: str | None,
+    change: str | None,
+) -> None:
+    if recipient is not None:
+        _pending_ring(paired, 1, recipient, ping, relay=relay)
+    if change is not None:
+        paired.execute(change)
+    before = rows("SELECT * FROM receipts")
+    other_writer.execute("BEGIN IMMEDIATE")
+    assert _sweep(paired) == (0, [])
+    other_writer.execute("ROLLBACK")
+    assert rows("SELECT * FROM receipts") == before
+
+
+def test_remote_sweep_holds_every_remote_ring_beyond_the_batch_and_configured_peers(
+    paired: sqlite3.Connection, bellhop: FakeBellhop
+) -> None:
+    count = REMOTE_RING_LIMIT + 2
+    for number in range(count):
+        _pending_ring(paired, number, "nanna", "now" if number % 2 else "idle", relay="tower")
+    _pending_ring(paired, count, "oc", relay="tower")
+    _pending_ring(paired, count + 1, "enki", relay="tower")
+    _pending_ring(paired, count + 2, "nanna")
+    assert _sweep(paired) == (0, [])
+    assert rows(
+        "SELECT recipient, ping, ping_state, inline, count(*) FROM receipts"
+        " GROUP BY 1, 2, 3, 4 ORDER BY 1, 2"
+    ) == [
+        ("enki", "idle", "pending", 1, 1),
+        ("nanna", "hold", "pending", 0, count),
+        ("nanna", "idle", "pending", 1, 1),
+        ("oc", "none", None, 0, 1),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("recipient", "ping"), [("nanna", "idle"), ("nanna", "now"), ("oc", "hold")]
+)
+def test_remote_sweep_reports_a_locked_store_when_it_has_a_ring_to_change(
+    paired: sqlite3.Connection, other_writer: sqlite3.Connection, recipient: str, ping: str
+) -> None:
+    _pending_ring(paired, 1, recipient, ping, relay="tower")
+    other_writer.execute("BEGIN IMMEDIATE")
+    with pytest.raises(sqlite3.OperationalError, match="database is locked"):
+        _sweep(paired)
+    other_writer.execute("ROLLBACK")
+    assert rows("SELECT ping, ping_state FROM receipts") == [(ping, "pending")]
+
+
+def _once_before(
+    conn: sqlite3.Connection, statement: str, change: Callable[[], object]
+) -> list[str]:
+    changed: list[str] = []
+
+    def trace(sql: str) -> None:
+        if not changed and sql.startswith(statement):
+            changed.append(sql)
+            change()
+
+    conn.set_trace_callback(trace)
+    return changed
+
+
+def test_remote_sweep_decides_again_once_it_has_the_lock(
+    paired: sqlite3.Connection, other_writer: sqlite3.Connection
+) -> None:
+    _pending_ring(paired, 1, "nanna", relay="tower")
+    _pending_ring(paired, 2, "claude", relay="tower")
+
+    def change() -> None:
+        _pending_ring(other_writer, 3, "nanna", relay="tower")
+        other_writer.execute("DELETE FROM away WHERE handle = 'claude'")
+
+    changed = _once_before(paired, "BEGIN IMMEDIATE", change)
+    assert _sweep(paired) == (0, [])
+    assert changed
+    assert rows("SELECT recipient, ping FROM receipts ORDER BY message_id") == [
+        ("nanna", "hold"),
+        ("claude", "idle"),
+        ("nanna", "hold"),
+    ]
+
+
+def test_remote_ring_arriving_after_the_sweep_is_held_before_it_is_sent(
+    paired: sqlite3.Connection, other_writer: sqlite3.Connection, bellhop: FakeBellhop
+) -> None:
+    changed = _once_before(
+        paired,
+        "SELECT r.message_id, r.recipient, p.route FROM receipts",
+        lambda: _pending_ring(other_writer, 1, "nanna", relay="laptop"),
+    )
+    assert _sweep(paired)[0] == 1
+    assert changed
+    [sent] = [call for call in bellhop.calls() if call[0] == "send"]
+    assert sent[sent.index("--urgency") + 1] == "hold"
+    assert rows("SELECT ping, inline FROM receipts") == [("hold", 0)]
+
+
+@pytest.mark.parametrize("recipient", ["nanna", "claude", "oc"])
+def test_remote_sweep_checks_do_not_walk_unread_history(
+    paired: sqlite3.Connection, recipient: str
+) -> None:
+    unread = 500
+    with write(paired):
+        for number in range(unread):
+            _pending_ring(paired, number, recipient, relay="tower")
+        paired.execute("UPDATE receipts SET ping_state = 'sent', bellhop_id = 'bh_' || message_id")
+    steps = itertools.count()
+    paired.set_progress_handler(lambda: next(steps) < 0, 1)
+    assert not has_remote_away_rings(paired, CLOCK)
+    clear_exact_opencode_holds(paired, None)
+    paired.set_progress_handler(None, 1)
+    assert next(steps) < unread
+
+
+def test_opencode_holds_are_cleared_among_other_native_sessions_and_within_scope(
+    paired: sqlite3.Connection,
+) -> None:
+    _pending_ring(paired, 1, "claude", "hold")
+    first = _pending_ring(paired, 2, "oc", "hold")
+    _pending_ring(paired, 3, "oc", "hold")
+    clear_exact_opencode_holds(paired, [first])
+    query = "SELECT recipient, ping, ping_state FROM receipts ORDER BY message_id"
+    kept = ("claude", "hold", "pending")
+    assert rows(query) == [kept, ("oc", "none", None), ("oc", "hold", "pending")]
+    clear_exact_opencode_holds(paired, None)
+    assert rows(query) == [kept, ("oc", "none", None), ("oc", "none", None)]
+
+
+def test_opencode_hold_stays_when_the_route_changes_before_the_lock(
+    paired: sqlite3.Connection, other_writer: sqlite3.Connection
+) -> None:
+    _pending_ring(paired, 1, "oc", "hold")
+    changed = _once_before(
+        paired,
+        "BEGIN IMMEDIATE",
+        lambda: other_writer.execute(
+            "UPDATE participants SET route = 'sess-new' WHERE handle = 'oc'"
+        ),
+    )
+    clear_exact_opencode_holds(paired, None)
+    assert changed
+    assert rows("SELECT ping, ping_state FROM receipts") == [("hold", "pending")]
