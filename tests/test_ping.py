@@ -2,6 +2,7 @@ import itertools
 import json
 import os
 import select
+import shlex
 import signal
 import sqlite3
 import subprocess
@@ -9,7 +10,7 @@ import sys
 import threading
 import time
 from collections.abc import Mapping, Sequence
-from contextlib import ExitStack, closing
+from contextlib import ExitStack, closing, suppress
 from pathlib import Path
 from typing import Any, TypedDict
 
@@ -768,12 +769,18 @@ def test_storing_the_message_does_not_spend_the_bellhop_deadline(
 
 def test_a_timeout_kills_the_whole_bellhop_process_group(cb: Callboard, tmp_path: Path) -> None:
     pidfile = tmp_path / "grandchild.pid"
+    tmp_pidfile = tmp_path / "grandchild.pid.tmp"
     wrapper = tmp_path / "wrapper"
-    wrapper.write_text(f"#!/bin/sh\n/bin/sleep 30 >/dev/null 2>&1 &\necho $! > {pidfile}\nwait\n")
+    wrapper.write_text(
+        "#!/bin/sh\n/bin/sleep 30 >/dev/null 2>&1 &\n"
+        f"echo $! > {shlex.quote(str(tmp_pidfile))} && "
+        f"mv {shlex.quote(str(tmp_pidfile))} {shlex.quote(str(pidfile))}\n"
+        "wait\n"
+    )
     wrapper.chmod(0o755)
     config = Path(os.environ["XDG_CONFIG_HOME"]) / "callboard" / "config.toml"
     config.parent.mkdir(parents=True)
-    config.write_text(f'ping_command = ["{wrapper}"]\n')
+    config.write_text(f"ping_command = {json.dumps([str(wrapper)])}\n")
     started = time.monotonic()
     result = cb("--as", "enki", "dm", "nanna", "hello", deadline=3)
     assert (result.code, time.monotonic() - started < 10) == (0, True)
@@ -990,30 +997,109 @@ def test_a_kill_refused_for_an_exited_child_still_reports_the_timeout(
     ]
 
 
+def _read_fifo_line(fd: int, *, timeout: float = 5.0) -> bytes:
+    deadline = time.monotonic() + timeout
+    line = bytearray()
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError(
+                f"timed out after {timeout}s waiting for FIFO line; partial={bytes(line)!r}"
+            )
+        ready, _, _ = select.select([fd], [], [], min(0.05, remaining))
+        if not ready:
+            continue
+        try:
+            chunk = os.read(fd, 1)
+        except BlockingIOError:
+            continue
+        if not chunk:
+            return bytes(line)
+        line.extend(chunk)
+        if chunk == b"\n":
+            return bytes(line)
+
+
+DESCENDANT_PIPE_HOLDER_SOURCE = """
+import os
+import select
+import stat
+import sys
+
+ready_path, control_path = sys.argv[1], sys.argv[2]
+if os.fork() == 0:
+    os.setsid()
+    if os.getsid(0) != os.getpid():
+        os._exit(2)
+    try:
+        control = os.open(control_path, os.O_RDONLY | os.O_NONBLOCK)
+        if select.select([control], [], [], 0)[0]:
+            os._exit(0)
+        ready = os.open(ready_path, os.O_WRONLY | os.O_NONBLOCK)
+        os.write(ready, b"ready\\n")
+        select.select([control], [], [], 30.0)
+        holding_pipes = stat.S_ISFIFO(os.fstat(1).st_mode) and stat.S_ISFIFO(os.fstat(2).st_mode)
+        os.write(ready, b"released\\n" if holding_pipes else b"no-pipes\\n")
+        os.close(ready)
+        os.close(control)
+    except OSError:
+        pass
+    os._exit(0)
+try:
+    control = os.open(control_path, os.O_RDONLY | os.O_NONBLOCK)
+    select.select([control], [], [], 30.0)
+    os.close(control)
+except OSError:
+    pass
+"""
+
+
 def test_a_descendant_holding_the_pipe_cannot_stretch_the_deadline(
     cb: Callboard, tmp_path: Path
 ) -> None:
-    pidfile = tmp_path / "escaped.pid"
-    spawn = (
-        "import subprocess, sys; "
-        "p = subprocess.Popen(['/bin/sleep', '30'], start_new_session=True); "
-        "open(sys.argv[1], 'w').write(str(p.pid))"
+    wrapper = tmp_path / "wrapper.py"
+    wrapper.write_text(DESCENDANT_PIPE_HOLDER_SOURCE, encoding="utf-8")
+    ready_fifo = tmp_path / "descendant-ready.fifo"
+    control_fifo = tmp_path / "descendant-control.fifo"
+    os.mkfifo(ready_fifo)
+    os.mkfifo(control_fifo)
+    config = config_path(os.environ)
+    config.parent.mkdir(parents=True, exist_ok=True)
+    config.write_text(
+        f"ping_command = {json.dumps([sys.executable, '-S', str(wrapper), str(ready_fifo), str(control_fifo)])}\n",
+        encoding="utf-8",
     )
-    wrapper = tmp_path / "wrapper"
-    wrapper.write_text(
-        f'#!/bin/sh\n"{sys.executable}" -c "{spawn}" {pidfile}\nexec /bin/sleep 30\n'
-    )
-    wrapper.chmod(0o755)
-    config = Path(os.environ["XDG_CONFIG_HOME"]) / "callboard" / "config.toml"
-    config.parent.mkdir(parents=True)
-    config.write_text(f'ping_command = ["{wrapper}"]\n')
-    started = time.monotonic()
-    try:
+    with ExitStack() as stack:
+        stack.callback(control_fifo.unlink, missing_ok=True)
+        stack.callback(ready_fifo.unlink, missing_ok=True)
+        ready_r = os.open(ready_fifo, os.O_RDONLY | os.O_NONBLOCK)
+        stack.callback(os.close, ready_r)
+        ready_w: int | None = os.open(ready_fifo, os.O_WRONLY | os.O_NONBLOCK)
+        stack.callback(lambda: os.close(ready_w) if ready_w is not None else None)
+        control_fd: int | None = os.open(control_fifo, os.O_RDWR | os.O_NONBLOCK)
+
+        def release_control() -> None:
+            nonlocal control_fd
+            control_fifo.unlink(missing_ok=True)
+            if control_fd is not None:
+                fd = control_fd
+                control_fd = None
+                with suppress(OSError):
+                    os.write(fd, b"1")
+                os.close(fd)
+
+        stack.callback(release_control)
+        started = time.monotonic()
         result = cb("--as", "enki", "dm", "nanna", "hello", deadline=0.5)
         elapsed = time.monotonic() - started
-    finally:
-        if pidfile.exists():
-            os.kill(int(pidfile.read_text()), signal.SIGKILL)
+        assert _read_fifo_line(ready_r, timeout=5.0) == b"ready\n"
+        if ready_w is not None:
+            os.close(ready_w)
+            ready_w = None
+        assert select.select([ready_r], [], [], 0)[0] == []
+        release_control()
+        assert _read_fifo_line(ready_r, timeout=5.0) == b"released\n"
+        assert wait_for_eof(ready_r, timeout=2.0)
     assert (result.code, elapsed < 5) == (0, True)
 
 

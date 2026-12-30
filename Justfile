@@ -1,5 +1,6 @@
 bellhop_commit := "f6eef6e157de96eca5bbd52c9bb0538da08504ce"
 bellhop_repo := env("BELLHOP_REPO", justfile_directory() / "../../bellhop/dev1")
+pytest_max_workers := "2"
 
 [private]
 default:
@@ -10,10 +11,10 @@ setup:
     @lefthook install
 
 test:
-    @uv run --locked pytest -q
+    @uv run --locked pytest -n auto --maxprocesses={{pytest_max_workers}} -q
 
 coverage:
-    @uv run --locked pytest --cov --cov-report=term-missing --cov-report=html --cov-report=xml -q
+    @uv run --locked pytest -n auto --maxprocesses={{pytest_max_workers}} --cov --cov-report=term-missing --cov-report=html --cov-report=xml -q
 
 smoke:
     #!/usr/bin/env bash
@@ -177,4 +178,4 @@ app *args:
     @cd app && just "$@"
 
 clean:
-    @rm -rf dist build .pytest_cache .mypy_cache .ruff_cache htmlcov .coverage coverage.xml
+    @rm -rf dist build .pytest_cache .mypy_cache .ruff_cache htmlcov .coverage .coverage.* coverage.xml

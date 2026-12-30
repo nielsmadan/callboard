@@ -418,9 +418,16 @@ def test_ssh_output_has_separate_bounds(stream: str, limit: int) -> None:
 
 def test_ssh_pump_kills_and_reaps_a_stalled_child(tmp_path: Path) -> None:
     started = tmp_path / "child-pid"
-    program = f"import os, pathlib, time; pathlib.Path({str(started)!r}).write_text(str(os.getpid())); time.sleep(30)"
+    tmp = tmp_path / "child-pid.tmp"
+    program = (
+        "import os, time; "
+        f"fd = os.open({str(tmp)!r}, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600); "
+        "os.write(fd, str(os.getpid()).encode()); os.close(fd); "
+        f"os.replace({str(tmp)!r}, {str(started)!r}); "
+        "time.sleep(30)"
+    )
     with pytest.raises(ExchangeError, match="timed out"):
-        _ssh([sys.executable, "-c", program], b"x", time.monotonic() + 1)
+        _ssh([sys.executable, "-S", "-c", program], b"x", time.monotonic() + 1)
     with pytest.raises(ProcessLookupError):
         os.kill(int(started.read_text()), 0)
 
