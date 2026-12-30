@@ -63,8 +63,8 @@ remote machine. History uses the same machine as its watch.
   object per line. The first line is a `snapshot` of the conversations. The `messages` lines
   carry new messages and their updated conversation summaries, or no messages and the summary of
   a conversation that was archived or restored. The `message_status` lines
-  update delivery and submission for messages in an open thread. A rename, a description change or
-  a deleted group arrives as a new snapshot. A new snapshot replaces
+  update delivery and submission for messages in an open thread. A rename, a description change, a
+  deleted message or a deleted group arrives as a new snapshot. A new snapshot replaces
   what the app knew. An event kind it does not know is skipped, and a line over 64 MB counts as
   unreadable output.
 - **The lifeline.** The app keeps the child's standard input open. Closing that pipe tells

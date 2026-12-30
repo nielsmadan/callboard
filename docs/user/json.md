@@ -1138,8 +1138,8 @@ the message's current `submission`, `deliveries` and `status_revision`.
 
 `conversation` is the summary `admin conversations` lists. `messages` are the latest `--limit`
 messages (default 50, 1 to 500) with a `seq` below `--before`, oldest first: the shared message
-object plus `seq` and `body_truncated`. A page stops early once its bodies, cut as below, pass
-4,000,000 bytes as JSON, but always holds the latest message. A body longer than 65,536 characters is cut to that length
+object plus `seq` and `body_truncated`, without `thread_id` and `replies`.
+A page stops early once its bodies, cut as below, pass 4,000,000 bytes as JSON, but always holds the latest message. A body longer than 65,536 characters is cut to that length
 and has `body_truncated` true. `more` is true when older messages exist before `messages[0]`.
 An unknown conversation id, or a missing store, is `conversation_not_found` (exit 3).
 
@@ -1209,9 +1209,9 @@ missing store, returns `conversation_not_found` (exit 3).
   Its `store_identity` identifies the open file across watch reconnects and changes when the
   file is replaced at the same path. It is null when there is no readable store.
   A missing store, or one with no schema yet, is a snapshot with `cursor` 0 and no
-  conversations. A fresh snapshot follows whenever a conversation is created or dropped, a group is renamed or
-  its description changes, its members change, or the store file appears, disappears or is replaced. It covers the messages
-  read with it, which do not appear in a `messages` line.
+  conversations. A fresh snapshot follows whenever a conversation is created or dropped or gets its first message, a group is renamed or
+  its description changes, its members change, a message is deleted, or the store file
+  appears, disappears or is replaced. It covers the messages read with it, which do not appear in a `messages` line.
 - A `messages` line has 0 to 200 new messages (0 only on an archive change), oldest first, whose
   bodies, cut to 65,536 characters as in `admin history`, come to at most 4,000,000 bytes as
   JSON. Each is the message object of `admin history`. `cursor` is the `seq` of the last one.
