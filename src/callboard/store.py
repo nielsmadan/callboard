@@ -1412,15 +1412,16 @@ def _redaction_message_rows(conn: sqlite3.Connection, message_id: str) -> tuple[
         if index == REDACTION_SCAN_LIMIT:
             return selected, True
         selected.append(found[0])
-    known = set(selected)
     budget = REDACTION_SCAN_LIMIT - len(selected)
     for index, found in enumerate(
-        conn.execute("SELECT seq, id FROM messages ORDER BY seq DESC LIMIT ?", (budget + 1,))
+        conn.execute(
+            "SELECT seq FROM messages WHERE conversation_id != ? ORDER BY seq DESC LIMIT ?",
+            (row[0], budget + 1),
+        )
     ):
         if index == budget:
             return selected, True
-        if found[0] not in known and found[1] != message_id:
-            selected.append(found[0])
+        selected.append(found[0])
     return selected, False
 
 
