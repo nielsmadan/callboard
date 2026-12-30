@@ -607,8 +607,11 @@ def _worker_loop(
                         reload=lambda: _configured_federation(paths.config),
                         trace=runtime.trace,
                     )
-                    for warning in ring_notices(conn, caller, runtime.clock(), unsent=True)[1]:
-                        report(warning)
+                    notice_sent, notice_warnings = ring_notices(
+                        conn, caller, runtime.clock(), unsent=True
+                    )
+                    notified += notice_sent
+                    warnings.extend(notice_warnings)
                 for warning in dict.fromkeys(warnings):
                     report(warning)
                 notify_backoff = _backoff(notify_backoff) if warnings and not notified else 0
