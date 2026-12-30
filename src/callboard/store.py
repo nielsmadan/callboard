@@ -5,7 +5,7 @@ import sqlite3
 import stat
 import time
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
-from contextlib import contextmanager, nullcontext, suppress
+from contextlib import closing, contextmanager, nullcontext, suppress
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Literal, Protocol, cast
@@ -2239,10 +2239,11 @@ def suppress_exact_opencode_holds(
     }
 
 
+# +r.recipient selects a partial index of pending rings, not all unread history.
 EXACT_OPENCODE_HOLD_ALL = (
     "SELECT r.message_id, r.recipient, p.route FROM receipts AS r"
     " JOIN messages AS m ON m.id = r.message_id"
-    " JOIN participants AS p ON p.handle = r.recipient"
+    " JOIN participants AS p ON p.handle = +r.recipient"
     " JOIN binding_guard AS bg ON bg.handle = p.handle"
     " WHERE r.ping != 'none' AND r.ping = 'hold' AND r.ping_state = 'pending'"
     " AND r.bellhop_id IS NULL AND r.read_at IS NULL AND m.deleted_at IS NULL"
@@ -2276,16 +2277,18 @@ def clear_exact_opencode_holds(
     if recipients is not None:
         query += " AND r.recipient IN (SELECT value FROM json_each(?))"
         params.append(json.dumps(list(recipients)))
-    if conn.execute(query, params).fetchone() is None:
-        return
-    with write(conn):
-        rows = conn.execute(query, params).fetchall()
-        drop = [
+
+    def held() -> list[tuple[str, str]]:
+        return [
             (row["message_id"], row["recipient"])
-            for row in rows
+            for row in conn.execute(query, params).fetchall()
             if is_opencode_session_id(row["route"])
         ]
-        if drop:
+
+    if not held():
+        return
+    with write(conn):
+        if drop := held():
             conn.executemany(
                 "UPDATE receipts SET ping = 'none', ping_state = NULL, inline = 0"
                 " WHERE message_id = ? AND recipient = ?"
@@ -2581,6 +2584,13 @@ REMOTE_HOLD_SCOPE = (
     " AND EXISTS (SELECT 1 FROM message_origins AS o"
     " WHERE o.message_id = receipts.message_id AND o.relay_peer IS NOT NULL)"
 )
+# ping != 'none' and +recipient select a partial index of pending rings, not all unread history.
+REMOTE_AWAY_RINGS = (
+    "SELECT 1 FROM receipts"
+    " WHERE ping != 'none' AND ping IN ('idle', 'now') AND ping_state = 'pending'"
+    " AND bellhop_id IS NULL AND read_at IS NULL"
+    " AND +recipient IN (SELECT value FROM json_each(:handles))"
+)
 
 
 def away_now(conn: sqlite3.Connection, now: str) -> dict[str, Away]:
@@ -2621,6 +2631,16 @@ def _end_away(conn: sqlite3.Connection, handle: str, now: str) -> Away | None:
 def end_away(conn: sqlite3.Connection, handle: str, now: str) -> Away | None:
     with write(conn):
         return _end_away(conn, handle, now)
+
+
+def has_remote_away_rings(conn: sqlite3.Connection, now: str) -> bool:
+    handles = list(away_now(conn, now))
+    if not handles:
+        return False
+    with closing(
+        conn.execute(REMOTE_AWAY_RINGS + REMOTE_HOLD_SCOPE, {"handles": json.dumps(handles)})
+    ) as found:
+        return found.fetchone() is not None
 
 
 def hold_away_rings(
