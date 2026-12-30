@@ -19,6 +19,7 @@ from callboard.cli.admin import Seams, file_identity, json_formats, open_watched
 from callboard.cli.dispatch import run
 from callboard.cli.federation import _reply
 from callboard.config import Config, Peer, load_config
+from callboard.conversations import group_info, list_groups
 from callboard.errors import CallboardError
 from callboard.federation_store import DeliveryKey, Work, next_work, report_group_delivery
 from callboard.federation_wire import READ_ACK, Origin
@@ -42,11 +43,15 @@ from callboard.observe import batch, status_changes
 from callboard.paths import attachments_dir, config_path, store_path
 from callboard.security import ScreenResult
 from callboard.store import (
+    MIGRATIONS,
     Session,
+    connect,
     join_participant,
+    migrate,
     open_readonly,
     open_store,
     replace_peer_snapshot,
+    schema_version,
 )
 from callboard.transport import (
     ExchangeError,
@@ -4410,3 +4415,524 @@ def test_replica_group_conflict_reports_metadata_rejection_without_description_t
     home.ok("federation", "sync")
     info = studio.as_("sam", "group", "info", "laptop/ops-free")["group"]
     assert (info["name"], info["description"]) == ("laptop/ops-free", canary_two)
+
+
+def test_retired_open_shared_and_formerly_shared_groups_are_not_joinable_or_listed(
+    nodes: tuple[Network, Machine, Machine, Machine],
+) -> None:
+    _, home, _studio, _ = nodes
+    home.join("lee", "home-lee")
+    home.join("outsider", "home-out")
+    home.ok("federation", "sync")
+
+    home.as_("sam", "group", "create", "open-shared", "--open", "--members", "lee,studio/sam")
+    home.ok("federation", "sync")
+    m1 = _send(home, "v1 open shared post", group="open-shared")
+    m1_reply = _send(home, "v1 reply", "--reply-to", m1, group="open-shared")
+    home.ok("federation", "sync")
+    home.as_("sam", "group", "remove", "open-shared", "studio/sam")
+    home.as_("sam", "group", "remove", "open-shared", "lee")
+    home.as_("sam", "group", "leave", "open-shared")
+
+    assert home.rows("SELECT open FROM conversations WHERE id = 'group:open-shared'") == [(0,)]
+    for actor in ("sam", "lee", "outsider"):
+        assert home.as_(actor, "group", "list")["groups"] == []
+        assert home.as_(actor, "group", "list", "--include-archived")["groups"] == []
+        _error(home, "conversation_not_found", "--as", actor, "group", "info", "open-shared")
+        _error(home, "conversation_not_found", "--as", actor, "group", "join", "open-shared")
+
+    for actor in ("sam", "lee"):
+        assert [m["id"] for m in home.history(actor, "group:open-shared")] == [m1]
+        assert [m["id"] for m in home.thread(actor, m1)] == [m1, m1_reply]
+        assert [
+            m["message_id"] for m in home.as_(actor, "search", "v1 open shared")["matches"]
+        ] == [m1]
+        assert [
+            m["message_id"]
+            for m in home.as_(actor, "search", "v1 open", "--in", "group:open-shared")["matches"]
+        ] == [m1]
+        assert home.as_(actor, "read", m1, "--peek")["messages"][0]["id"] == m1
+
+    home.as_("sam", "group", "create", "open-shared", "--open", "--members", "lee")
+    home.as_("sam", "group", "send", "open-shared", "local v2 post")
+    home.as_("sam", "group", "remove", "open-shared", "lee")
+    home.as_("sam", "group", "leave", "open-shared")
+
+    assert home.rows("SELECT open FROM conversations WHERE id = 'group:open-shared'") == [(0,)]
+    for actor in ("sam", "outsider"):
+        assert home.as_(actor, "group", "list")["groups"] == []
+        _error(home, "conversation_not_found", "--as", actor, "group", "info", "open-shared")
+        _error(home, "conversation_not_found", "--as", actor, "group", "join", "open-shared")
+    assert [m["id"] for m in home.history("sam", "group:open-shared")] == [m1]
+
+    home.as_("sam", "group", "create", "old-open", "--open", "--members", "studio/sam")
+    home.ok("federation", "sync")
+    m2 = _send(home, "renamed retired post", group="old-open")
+    home.as_("sam", "group", "rename", "old-open", "new-open")
+    home.as_("sam", "group", "remove", "new-open", "studio/sam")
+    home.as_("sam", "group", "leave", "new-open")
+
+    with closing(open_store(home.store)) as conn:
+        conn.execute(
+            "UPDATE conversations SET open = 1, archived = 1"
+            " WHERE id IN ('group:open-shared', 'group:new-open')"
+        )
+        conn.commit()
+
+    for actor in ("sam", "outsider"):
+        assert home.as_(actor, "group", "list")["groups"] == []
+        assert home.as_(actor, "group", "list", "--include-archived")["groups"] == []
+        for name in ("open-shared", "new-open", "old-open"):
+            for action in ("info", "join"):
+                refused = home.call("--as", actor, "group", action, name)
+                assert refused.code == 3
+                error = refused.json()["error"]
+                assert error["code"] == "conversation_not_found"
+                assert error["message"] == f"no conversation group:{name}"
+
+    assert [m["id"] for m in home.history("sam", "group:new-open")] == [m2]
+    assert [m["id"] for m in home.history("sam", "group:old-open")] == [m2]
+    assert [
+        m["message_id"]
+        for m in home.as_("sam", "search", "renamed retired", "--include-archived")["matches"]
+    ] == [m2]
+    assert [
+        m["message_id"]
+        for m in home.as_("sam", "search", "renamed retired", "--in", "group:old-open")["matches"]
+    ] == [m2]
+    assert home.as_("sam", "read", m2, "--peek")["messages"][0]["id"] == m2
+
+
+def test_recreating_retired_archived_group_starts_unarchived_at_home_and_replica(
+    nodes: tuple[Network, Machine, Machine, Machine],
+) -> None:
+    _, home, studio, _ = nodes
+    home.join("pat")
+    home.join("lee", "home-lee")
+    studio.join("pat")
+    home.ok("federation", "sync")
+
+    _create(home, "studio/sam")
+    home.ok("federation", "sync")
+    home.as_("pat", "archive", LOCAL)
+    studio.as_("pat", "archive", REMOTE)
+    assert home.as_("sam", "group", "list")["groups"] == []
+    assert studio.as_("sam", "group", "list")["groups"] == []
+
+    home.as_("sam", "group", "remove", "ops", "studio/sam")
+    home.ok("federation", "sync")
+    home.as_("sam", "group", "add", "ops", "studio/sam")
+    home.ok("federation", "sync")
+    assert home.as_("sam", "group", "info", "ops")["group"]["archived"] is True
+    assert studio.as_("sam", "group", "info", "laptop/ops")["group"]["archived"] is True
+
+    home.as_("sam", "group", "remove", "ops", "studio/sam")
+    home.as_("sam", "group", "leave", "ops")
+    home.ok("federation", "sync")
+
+    home.as_("sam", "group", "create", "ops", "--members", "lee")
+    info_local = home.as_("sam", "group", "info", "ops")["group"]
+    assert info_local["archived"] is False
+    assert [g["name"] for g in home.as_("sam", "group", "list")["groups"]] == ["ops"]
+    assert [c["id"] for c in home.as_("sam", "conversations")["conversations"]] == [LOCAL]
+
+    home.as_("pat", "archive", LOCAL)
+    assert home.as_("sam", "group", "list")["groups"] == []
+    home.as_("sam", "group", "remove", "ops", "lee")
+    home.as_("sam", "group", "leave", "ops")
+
+    home.as_("sam", "group", "create", "ops", "--members", "studio/sam")
+    assert home.as_("sam", "group", "info", "ops")["group"]["archived"] is False
+    assert [g["name"] for g in home.as_("sam", "group", "list")["groups"]] == ["ops"]
+
+    home.ok("federation", "sync")
+    info_replica = studio.as_("sam", "group", "info", "laptop/ops")["group"]
+    assert info_replica["archived"] is False
+    assert [g["name"] for g in studio.as_("sam", "group", "list")["groups"]] == ["laptop/ops"]
+    assert [c["id"] for c in studio.as_("sam", "conversations")["conversations"]] == [REMOTE]
+
+    home.as_("sam", "group", "rename", "ops", "crew")
+    home.ok("federation", "sync")
+    studio.as_("pat", "archive", "group:laptop/crew")
+    assert studio.as_("sam", "group", "info", "laptop/crew")["group"]["archived"] is True
+    home.as_("sam", "group", "rename", "crew", "ops")
+    home.as_("sam", "group", "remove", "ops", "studio/sam")
+    home.as_("sam", "group", "leave", "ops")
+    home.as_("sam", "group", "create", "ops", "--members", "studio/sam")
+    home.ok("federation", "sync")
+    assert studio.as_("sam", "group", "info", "laptop/ops")["group"]["archived"] is False
+    assert [g["name"] for g in studio.as_("sam", "group", "list")["groups"]] == ["laptop/ops"]
+
+
+def test_group_info_counts_local_sharing_late_join_and_absence(
+    nodes: tuple[Network, Machine, Machine, Machine],
+) -> None:
+    _, home, studio, _ = nodes
+    home.join("late", "home-late")
+    home.join("former", "home-former")
+    home.join("outsider", "home-out")
+    home.ok("federation", "sync")
+
+    home.as_("sam", "group", "create", "ops", "--open", "--members", "former")
+    _send(home, "local one")
+    _send(home, "local two")
+    assert home.as_("sam", "group", "info", "ops")["group"]["messages"] == 2
+    assert home.as_("outsider", "group", "info", "ops")["group"]["messages"] == 2
+
+    home.as_("former", "group", "leave", "ops")
+    home.as_("sam", "group", "add", "ops", "studio/sam")
+    home.ok("federation", "sync")
+    assert home.as_("sam", "group", "info", "ops")["group"]["messages"] == 2
+    assert home.as_("former", "group", "info", "ops")["group"]["messages"] == 0
+    assert home.as_("outsider", "group", "info", "ops")["group"]["messages"] == 0
+    assert studio.as_("sam", "group", "info", "laptop/ops")["group"]["messages"] == 0
+
+    _send(home, "shared three")
+    home.ok("federation", "sync")
+    assert home.as_("sam", "group", "info", "ops")["group"]["messages"] == 3
+    assert home.as_("outsider", "group", "info", "ops")["group"]["messages"] == 0
+    assert studio.as_("sam", "group", "info", "laptop/ops")["group"]["messages"] == 1
+
+    home.as_("late", "group", "join", "ops")
+    assert home.as_("late", "group", "info", "ops")["group"]["messages"] == 0
+    _send(home, "shared four for late")
+    assert home.as_("late", "group", "info", "ops")["group"]["messages"] == 1
+    assert home.as_("sam", "group", "info", "ops")["group"]["messages"] == 4
+
+    home.as_("late", "group", "leave", "ops")
+    _send(home, "shared five during absence")
+    late_nonmember = home.as_("late", "group", "info", "ops")["group"]
+    assert (late_nonmember["joined"], late_nonmember["members"], late_nonmember["messages"]) == (
+        False,
+        None,
+        1,
+    )
+    assert home.as_("outsider", "group", "info", "ops")["group"]["messages"] == 0
+
+    home.as_("late", "group", "join", "ops")
+    assert home.as_("late", "group", "info", "ops")["group"]["messages"] == 1
+    _send(home, "shared six after rejoin")
+    assert home.as_("late", "group", "info", "ops")["group"]["messages"] == 2
+    assert home.as_("sam", "group", "info", "ops")["group"]["messages"] == 6
+
+
+def test_group_info_counts_recreation_and_sharing_transition(
+    nodes: tuple[Network, Machine, Machine, Machine],
+) -> None:
+    _, home, studio, _ = nodes
+    home.join("lee", "home-lee")
+    home.join("late", "home-late")
+    home.join("outsider", "home-out")
+    home.ok("federation", "sync")
+
+    home.as_("sam", "group", "create", "ops", "--open", "--members", "late,studio/sam")
+    home.ok("federation", "sync")
+    p1 = _send(home, "v1 one")
+    p2 = _send(home, "v1 two")
+    home.as_("sam", "group", "remove", "ops", "studio/sam")
+    home.as_("sam", "group", "remove", "ops", "late")
+    home.as_("sam", "group", "leave", "ops")
+    home.ok("federation", "sync")
+
+    home.as_("sam", "group", "create", "ops", "--open", "--members", "lee")
+    for actor in ("sam", "lee", "late", "outsider"):
+        assert home.as_(actor, "group", "info", "ops")["group"]["messages"] == 0
+
+    _send(home, "v2 local one")
+    _send(home, "v2 local two")
+    for actor in ("sam", "lee", "late", "outsider"):
+        assert home.as_(actor, "group", "info", "ops")["group"]["messages"] == 2
+
+    home.as_("sam", "group", "add", "ops", "studio/sam")
+    home.ok("federation", "sync")
+    assert home.as_("sam", "group", "info", "ops")["group"]["messages"] == 2
+    assert home.as_("lee", "group", "info", "ops")["group"]["messages"] == 2
+    assert home.as_("late", "group", "info", "ops")["group"]["messages"] == 0
+    assert home.as_("outsider", "group", "info", "ops")["group"]["messages"] == 0
+    assert studio.as_("sam", "group", "info", "laptop/ops")["group"]["messages"] == 0
+
+    home.as_("late", "group", "join", "ops")
+    _send(home, "v2 shared three")
+    home.as_("late", "group", "leave", "ops")
+    assert home.as_("late", "group", "info", "ops")["group"]["messages"] == 1
+    assert home.as_("sam", "group", "info", "ops")["group"]["messages"] == 3
+
+    home.as_("sam", "group", "remove", "ops", "studio/sam")
+    home.as_("sam", "group", "remove", "ops", "lee")
+    home.as_("sam", "group", "leave", "ops")
+    home.as_("sam", "group", "create", "ops", "--open", "--members", "studio/sam")
+    for actor in ("sam", "late", "outsider"):
+        assert home.as_(actor, "group", "info", "ops")["group"]["messages"] == 0
+
+    assert {p1, p2} <= {m["id"] for m in home.history("sam", LOCAL)}
+    assert len(home.history("late", LOCAL)) == 3
+
+
+def test_group_info_replica_audiences_queued_submissions_and_recreation(
+    nodes: tuple[Network, Machine, Machine, Machine],
+) -> None:
+    _, home, studio, _ = nodes
+    studio.join("lee", "studio-lee")
+    home.ok("federation", "sync")
+
+    _create(home, "studio/sam")
+    home.ok("federation", "sync")
+    _send(home, "before lee joined")
+    home.ok("federation", "sync")
+    assert studio.as_("sam", "group", "info", "laptop/ops")["group"]["messages"] == 1
+    _error(studio, "conversation_not_found", "--as", "lee", "group", "info", "laptop/ops")
+
+    home.as_("sam", "group", "add", "ops", "studio/lee")
+    home.ok("federation", "sync")
+    assert studio.as_("sam", "group", "info", "laptop/ops")["group"]["messages"] == 1
+    assert studio.as_("lee", "group", "info", "laptop/ops")["group"]["messages"] == 0
+
+    _send(home, "visible to both")
+    home.ok("federation", "sync")
+    assert studio.as_("sam", "group", "info", "laptop/ops")["group"]["messages"] == 2
+    assert studio.as_("lee", "group", "info", "laptop/ops")["group"]["messages"] == 1
+
+    _send(studio, "sam queued submission", group="laptop/ops")
+    assert studio.as_("sam", "group", "info", "laptop/ops")["group"]["messages"] == 3
+    assert studio.as_("lee", "group", "info", "laptop/ops")["group"]["messages"] == 1
+
+    studio.ok("federation", "sync")
+    home.ok("federation", "sync")
+    assert studio.as_("sam", "group", "info", "laptop/ops")["group"]["messages"] == 3
+    assert studio.as_("lee", "group", "info", "laptop/ops")["group"]["messages"] == 2
+
+    home.as_("sam", "group", "remove", "ops", "studio/sam")
+    _send(studio, "sam post rejected after removal", group="laptop/ops")
+    failed = studio.call("federation", "sync")
+    assert failed.code == 1
+    assert studio.as_("sam", "group", "info", "laptop/ops")["group"]["messages"] == 4
+    assert studio.as_("lee", "group", "info", "laptop/ops")["group"]["messages"] == 2
+
+    home.as_("sam", "group", "remove", "ops", "studio/lee")
+    home.as_("sam", "group", "leave", "ops")
+    home.ok("federation", "sync")
+
+    home.as_("sam", "group", "create", "ops", "--members", "studio/lee")
+    home.ok("federation", "sync")
+    assert studio.as_("lee", "group", "info", "laptop/ops")["group"]["messages"] == 0
+    _error(studio, "conversation_not_found", "--as", "sam", "group", "info", "laptop/ops")
+
+    _send(home, "v2 post for lee")
+    home.ok("federation", "sync")
+    assert studio.as_("lee", "group", "info", "laptop/ops")["group"]["messages"] == 1
+    assert len(studio.history("sam", REMOTE)) == 4
+
+
+def test_group_list_and_info_on_pre_shared_and_v10_readonly_schemas(tmp_path: Path) -> None:
+    v2_path = tmp_path / "v2.sqlite3"
+    with closing(connect(v2_path)) as conn:
+        migrate(conn, MIGRATIONS[:2])
+        with conn:
+            conn.executemany(
+                "INSERT INTO participants (handle, kind, route, created_at)"
+                " VALUES (?, 'agent', ?, ?)",
+                [("enki", "s-enki", CLOCK), ("outsider", "s-out", CLOCK)],
+            )
+            conn.execute(
+                "INSERT INTO conversations (id, kind, name, created_by, created_at)"
+                " VALUES ('group:lobby', 'group', 'lobby', 'enki', ?)",
+                (CLOCK,),
+            )
+            conn.execute(
+                "INSERT INTO members (conversation_id, handle, role, joined_at)"
+                " VALUES ('group:lobby', 'enki', 'member', ?)",
+                (CLOCK,),
+            )
+            conn.execute(
+                "INSERT INTO messages (id, conversation_id, sender, body, created_at)"
+                " VALUES ('cb_v2_1', 'group:lobby', 'enki', 'hello v2', ?)",
+                (CLOCK,),
+            )
+    v2_ro = open_readonly(v2_path)
+    assert v2_ro is not None
+    with closing(v2_ro):
+        assert schema_version(v2_ro) == 2
+        assert [
+            g.conversation.id
+            for g in list_groups(v2_ro, "enki", project=None, include_archived=False)
+        ] == ["group:lobby"]
+        assert list_groups(v2_ro, "outsider", project=None, include_archived=False) == []
+        assert group_info(v2_ro, "group:lobby", "enki").messages == 1
+
+    v10_path = tmp_path / "v10.sqlite3"
+    with closing(connect(v10_path)) as conn:
+        migrate(conn, MIGRATIONS[:10])
+        with conn:
+            conn.executemany(
+                "INSERT INTO participants (handle, kind, route, created_at, last_active_at)"
+                " VALUES (?, 'agent', ?, ?, ?)",
+                [
+                    ("enki", "s-enki", CLOCK, CLOCK),
+                    ("former", "s-former", CLOCK, CLOCK),
+                    ("outsider", "s-out", CLOCK, CLOCK),
+                ],
+            )
+            conn.executemany(
+                "INSERT INTO conversations (id, kind, name, created_by, created_at, open)"
+                " VALUES (?, 'group', ?, 'enki', ?, 1)",
+                [
+                    ("group:retired-open", "retired-open", CLOCK),
+                    ("group:shared", "shared", CLOCK),
+                    ("group:recreated-local", "recreated-local", CLOCK),
+                    ("group:local", "local", CLOCK),
+                ],
+            )
+            conn.executemany(
+                "INSERT INTO members (conversation_id, handle, role, joined_at)"
+                " VALUES (?, 'enki', 'member', ?)",
+                [("group:shared", CLOCK), ("group:recreated-local", CLOCK), ("group:local", CLOCK)],
+            )
+            conn.executemany(
+                "INSERT INTO group_instances"
+                " (id, conversation_id, home, name, version, shared, remote_open, retired)"
+                " VALUES (?, ?, 'laptop', ?, ?, ?, 0, ?)",
+                [
+                    ("gi_ret", "group:retired-open", "retired-open", 1, 1, 1),
+                    ("gi_sh_v1", "group:shared", "shared", 1, 1, 1),
+                    ("gi_sh_v2", "group:shared", "shared", 2, 1, 0),
+                    ("gi_loc_v1", "group:recreated-local", "recreated-local", 1, 1, 1),
+                    ("gi_loc_v2", "group:recreated-local", "recreated-local", 2, 0, 0),
+                ],
+            )
+            conn.executemany(
+                "INSERT INTO messages (id, conversation_id, sender, body, created_at)"
+                " VALUES (?, ?, 'enki', 'msg', ?)",
+                [
+                    ("cb_v10_1", "group:shared", CLOCK),
+                    ("cb_v10_2", "group:shared", CLOCK),
+                    ("cb_v10_3", "group:shared", CLOCK),
+                    ("cb_v10_4", "group:recreated-local", CLOCK),
+                    ("cb_v10_5", "group:recreated-local", CLOCK),
+                    ("cb_v10_6", "group:local", CLOCK),
+                ],
+            )
+            conn.executemany(
+                "INSERT INTO group_posts (message_id, instance_id, position) VALUES (?, ?, ?)",
+                [
+                    ("cb_v10_1", "gi_sh_v1", 1),
+                    ("cb_v10_2", "gi_sh_v2", 1),
+                    ("cb_v10_3", "gi_sh_v2", 2),
+                    ("cb_v10_4", "gi_loc_v1", 1),
+                    ("cb_v10_5", "gi_loc_v2", 1),
+                ],
+            )
+            conn.executemany(
+                "INSERT INTO group_audience (message_id, handle, revision) VALUES (?, ?, 1)",
+                [
+                    ("cb_v10_1", "enki"),
+                    ("cb_v10_1", "former"),
+                    ("cb_v10_2", "enki"),
+                    ("cb_v10_2", "former"),
+                    ("cb_v10_3", "enki"),
+                ],
+            )
+    v10_ro = open_readonly(v10_path)
+    assert v10_ro is not None
+    with closing(v10_ro):
+        assert schema_version(v10_ro) == 10
+        listed = [
+            g.conversation.id
+            for g in list_groups(v10_ro, "outsider", project=None, include_archived=False)
+        ]
+        assert listed == ["group:local", "group:recreated-local", "group:shared"]
+        with pytest.raises(CallboardError) as retired_err:
+            group_info(v10_ro, "group:retired-open", "outsider")
+        assert retired_err.value.code == "conversation_not_found"
+        assert group_info(v10_ro, "group:shared", "enki").messages == 2
+        assert group_info(v10_ro, "group:shared", "former").messages == 1
+        assert group_info(v10_ro, "group:shared", "outsider").messages == 0
+        assert group_info(v10_ro, "group:recreated-local", "enki").messages == 1
+        assert group_info(v10_ro, "group:recreated-local", "outsider").messages == 1
+        assert group_info(v10_ro, "group:local", "outsider").messages == 1
+
+
+def test_group_list_and_info_on_v13_and_v16_readonly_schemas(tmp_path: Path) -> None:
+    v13_path = tmp_path / "v13.sqlite3"
+    with closing(connect(v13_path)) as conn:
+        migrate(conn, MIGRATIONS[:13])
+        with conn:
+            conn.executemany(
+                "INSERT INTO participants (handle, kind, route, created_at, last_active_at)"
+                " VALUES (?, 'agent', ?, ?, ?)",
+                [("enki", "s-enki", CLOCK, CLOCK), ("outsider", "s-out", CLOCK, CLOCK)],
+            )
+            conn.execute(
+                "INSERT INTO conversations (id, kind, name, created_by, created_at, open)"
+                " VALUES ('group:legacy', 'group', 'legacy', 'enki', ?, 1)",
+                (CLOCK,),
+            )
+            conn.execute(
+                "INSERT INTO members (conversation_id, handle, role, joined_at)"
+                " VALUES ('group:legacy', 'enki', 'member', ?)",
+                (CLOCK,),
+            )
+            conn.execute(
+                "INSERT INTO group_instances"
+                " (id, conversation_id, home, name, version, shared, remote_open, retired,"
+                " legacy_through)"
+                " VALUES ('gi_leg', 'group:legacy', 'laptop', 'legacy', 1, 1, 0, 0, 1)"
+            )
+            conn.execute(
+                "INSERT INTO group_legacy_members (instance_id, handle, revision)"
+                " VALUES ('gi_leg', 'enki', 1)"
+            )
+            conn.execute(
+                "INSERT INTO messages (id, conversation_id, sender, body, created_at)"
+                " VALUES ('cb_v13_1', 'group:legacy', 'enki', 'legacy post', ?)",
+                (CLOCK,),
+            )
+            conn.execute(
+                "INSERT INTO group_posts (message_id, instance_id, position)"
+                " VALUES ('cb_v13_1', 'gi_leg', 1)"
+            )
+    v13_ro = open_readonly(v13_path)
+    assert v13_ro is not None
+    with closing(v13_ro):
+        assert schema_version(v13_ro) == 13
+        assert group_info(v13_ro, "group:legacy", "enki").messages == 1
+        assert group_info(v13_ro, "group:legacy", "outsider").messages == 0
+
+    v16_path = tmp_path / "v16.sqlite3"
+    with closing(connect(v16_path)) as conn:
+        migrate(conn, MIGRATIONS[:16])
+        with conn:
+            conn.execute(
+                "INSERT INTO participants (handle, kind, route, created_at, last_active_at)"
+                " VALUES ('enki', 'agent', 's-enki', ?, ?)",
+                (CLOCK, CLOCK),
+            )
+            conn.executemany(
+                "INSERT INTO conversations (id, kind, name, created_by, created_at, open, archived)"
+                " VALUES (?, 'group', ?, 'enki', ?, 1, 1)",
+                [("group:arch-ret", "arch-ret", CLOCK), ("group:arch-live", "arch-live", CLOCK)],
+            )
+            conn.execute(
+                "INSERT INTO members (conversation_id, handle, role, joined_at)"
+                " VALUES ('group:arch-live', 'enki', 'member', ?)",
+                (CLOCK,),
+            )
+            conn.execute(
+                "INSERT INTO group_instances"
+                " (id, conversation_id, home, name, version, shared, remote_open, retired)"
+                " VALUES ('gi_ar', 'group:arch-ret', 'laptop', 'arch-ret', 1, 1, 0, 1)"
+            )
+    v16_ro = open_readonly(v16_path)
+    assert v16_ro is not None
+    with closing(v16_ro):
+        assert schema_version(v16_ro) == 16
+        assert list_groups(v16_ro, "enki", project=None, include_archived=False) == []
+        assert [
+            g.conversation.id
+            for g in list_groups(v16_ro, "enki", project=None, include_archived=True)
+        ] == ["group:arch-live"]
+        info_v16 = group_info(v16_ro, "group:arch-live", "enki")
+        assert (info_v16.conversation.archived, info_v16.attention, info_v16.messages) == (
+            True,
+            "mentions",
+            0,
+        )

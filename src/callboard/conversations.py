@@ -1,3 +1,4 @@
+# ruff: noqa: S608 — query fragments are fixed; all values are bound.
 import json
 import sqlite3
 from collections.abc import Sequence
@@ -16,9 +17,41 @@ from callboard.models import (
 )
 from callboard.models import DESCRIPTION_LIMIT as _DESCRIPTION_LIMIT
 from callboard.refs import dm_id, ref_of
-from callboard.store import addressable_participant, has_aliases, read_transaction, write
+from callboard.store import (
+    addressable_participant,
+    has_aliases,
+    read_transaction,
+    schema_version,
+    write,
+)
 
 DESCRIPTION_LIMIT = _DESCRIPTION_LIMIT
+_OPEN_GROUP_SCHEMA = 3
+_SHARED_GROUP_SCHEMA = 10
+_COMPACT_ADMISSION_SCHEMA = 13
+_ARCHIVE_SCHEMA = 16
+_ATTENTION_SCHEMA = 17
+_NOT_RETIRED = (
+    "NOT coalesce(("
+    "SELECT i.retired FROM group_instances AS i"
+    " WHERE i.conversation_id = c.id ORDER BY i.version DESC LIMIT 1"
+    "), 0)"
+)
+_LOCAL_INSTANCE_COUNT = (
+    "SELECT count(*) FROM messages AS m"
+    " JOIN group_posts AS g ON g.message_id = m.id"
+    " WHERE m.conversation_id = :conversation AND g.instance_id = :instance_id"
+)
+_SHARED_INSTANCE_COUNT = (
+    _LOCAL_INSTANCE_COUNT
+    + " AND EXISTS (SELECT 1 FROM group_post_audience AS ga"
+    + " WHERE ga.message_id = m.id AND ga.handle = :caller)"
+)
+_SHARED_INSTANCE_COUNT_V10 = (
+    _LOCAL_INSTANCE_COUNT
+    + " AND EXISTS (SELECT 1 FROM group_audience AS ga"
+    + " WHERE ga.message_id = m.id AND ga.handle = :caller)"
+)
 
 
 def conversation_of(row: sqlite3.Row) -> Conversation:
@@ -119,16 +152,28 @@ def set_archived(conn: sqlite3.Connection, conversation_id: str, *, archived: bo
 def list_groups(
     conn: sqlite3.Connection, caller: str, *, project: str | None, include_archived: bool
 ) -> list[ListedGroup]:
+    version = schema_version(conn)
+    open_expr = "c.open" if version >= _OPEN_GROUP_SCHEMA else "0"
+    clauses = [
+        "c.kind = 'group'",
+        (
+            f"({open_expr} = 1 OR EXISTS"
+            " (SELECT 1 FROM members m WHERE m.conversation_id = c.id AND m.handle = :caller))"
+        ),
+        "(:project IS NULL OR c.project = :project)",
+    ]
+    if version >= _ARCHIVE_SCHEMA:
+        clauses.append("(:include_archived OR c.archived = 0)")
+    if version >= _SHARED_GROUP_SCHEMA:
+        clauses.append(_NOT_RETIRED)
     rows = conn.execute(
-        "SELECT c.*,"
-        " EXISTS (SELECT 1 FROM members m WHERE m.conversation_id = c.id AND m.handle = ?)"
-        " AS joined FROM conversations c WHERE c.kind = 'group' AND (c.open = 1 OR"
-        " EXISTS (SELECT 1 FROM members m WHERE m.conversation_id = c.id AND m.handle = ?))"
-        " AND (? IS NULL OR c.project = ?) AND (? OR c.archived = 0) ORDER BY c.name, c.id",
-        (caller, caller, project, project, include_archived),
+        f"SELECT c.*, {open_expr} AS is_open,"
+        " EXISTS (SELECT 1 FROM members m WHERE m.conversation_id = c.id AND m.handle = :caller)"
+        f" AS joined FROM conversations c WHERE {' AND '.join(clauses)} ORDER BY c.name, c.id",
+        {"caller": caller, "project": project, "include_archived": include_archived},
     ).fetchall()
     return [
-        ListedGroup(conversation_of(row), bool(row["open"]), bool(row["joined"])) for row in rows
+        ListedGroup(conversation_of(row), bool(row["is_open"]), bool(row["joined"])) for row in rows
     ]
 
 
@@ -246,7 +291,7 @@ def define_group(
         " VALUES (?, 'group', ?, ?, ?, ?, ?, ?) ON CONFLICT (id) DO UPDATE SET"
         " project = excluded.project, created_by = excluded.created_by,"
         " created_at = excluded.created_at, open = excluded.open,"
-        " description = excluded.description",
+        " description = excluded.description, archived = 0",
         (
             conversation_id,
             group.name,
@@ -329,17 +374,25 @@ class _Visible(NamedTuple):
 
 
 def _visible_group(
-    conn: sqlite3.Connection, conversation_id: str, caller: str, shown: str
+    conn: sqlite3.Connection,
+    conversation_id: str,
+    caller: str,
+    shown: str,
+    *,
+    version: int | None = None,
 ) -> _Visible:
+    schema = schema_version(conn) if version is None else version
+    open_expr = "c.open" if schema >= _OPEN_GROUP_SCHEMA else "0"
+    retired = f" AND {_NOT_RETIRED}" if schema >= _SHARED_GROUP_SCHEMA else ""
     row = conn.execute(
-        "SELECT c.*,"
-        " EXISTS (SELECT 1 FROM members m WHERE m.conversation_id = c.id AND m.handle = ?)"
-        " AS joined FROM conversations c WHERE c.id = ? AND c.kind = 'group'",
-        (caller, conversation_id),
+        f"SELECT c.*, {open_expr} AS is_open,"
+        " EXISTS (SELECT 1 FROM members m WHERE m.conversation_id = c.id AND m.handle = :caller)"
+        f" AS joined FROM conversations c WHERE c.id = :conversation AND c.kind = 'group'{retired}",
+        {"caller": caller, "conversation": conversation_id},
     ).fetchone()
-    if row is None or not (row["open"] or row["joined"]):
+    if row is None or not (row["is_open"] or row["joined"]):
         raise _not_found(shown)
-    return _Visible(conversation_of(row), bool(row["open"]), bool(row["joined"]))
+    return _Visible(conversation_of(row), bool(row["is_open"]), bool(row["joined"]))
 
 
 def visible_group_name(conn: sqlite3.Connection, name: str, caller: str) -> str:
@@ -430,22 +483,54 @@ def delete_group(conn: sqlite3.Connection, conversation_id: str) -> int:
     return int(row[0])
 
 
+def _group_message_count(
+    conn: sqlite3.Connection, conversation_id: str, caller: str, *, version: int
+) -> int:
+    if version >= _SHARED_GROUP_SCHEMA:
+        instance = conn.execute(
+            "SELECT id, shared FROM group_instances"
+            " WHERE conversation_id = ? ORDER BY version DESC LIMIT 1",
+            (conversation_id,),
+        ).fetchone()
+        if instance is not None:
+            params = {
+                "conversation": conversation_id,
+                "instance_id": instance["id"],
+                "caller": caller,
+            }
+            if not instance["shared"]:
+                query = _LOCAL_INSTANCE_COUNT
+            elif version >= _COMPACT_ADMISSION_SCHEMA:
+                query = _SHARED_INSTANCE_COUNT
+            else:
+                query = _SHARED_INSTANCE_COUNT_V10
+            return int(conn.execute(query, params).fetchone()[0])
+    return int(
+        conn.execute(
+            "SELECT count(*) FROM messages WHERE conversation_id = ?", (conversation_id,)
+        ).fetchone()[0]
+    )
+
+
 def group_info(conn: sqlite3.Connection, conversation_id: str, caller: str) -> GroupInfo:
     with read_transaction(conn):
+        version = schema_version(conn)
         current = canonical_id(conn, conversation_id)
-        visible = _visible_group(conn, current, caller, conversation_id)
-        count = conn.execute(
-            "SELECT count(*) FROM messages WHERE conversation_id = ?", (current,)
-        ).fetchone()[0]
+        visible = _visible_group(conn, current, caller, conversation_id, version=version)
+        count = _group_message_count(conn, current, caller, version=version)
         joined = visible.joined
-        level = attention_of(conn, current, [caller])[caller] if joined else None
+        level = (
+            attention_of(conn, current, [caller])[caller]
+            if joined and version >= _ATTENTION_SCHEMA
+            else None
+        )
         return GroupInfo(
             visible.conversation,
             visible.open,
             joined,
             tuple(members(conn, current)) if joined else None,
             aliases_of(conn, [current])[current],
-            int(count),
+            count,
             attention_level(visible.conversation.kind, level) if joined else None,
         )
 

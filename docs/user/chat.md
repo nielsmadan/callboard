@@ -231,8 +231,12 @@ message ordering, and delivery to the other machines.
   queue an edit for the home (`group rename` accepts a bare new name or `home/<name>`). Former
   names keep resolving on every machine, including for remote `--remote-open` joins.
 - `group remove --force` still works only on groups that were never shared.
-- A federated group's name becomes available when its last member leaves. Previously delivered
-  messages belong to the previous group.
+- A federated group's name becomes available when its last member leaves, and the retired group is
+  no longer listed in `group list` (even with `--include-archived`), inspectable with `group info`,
+  or joinable with `group join`, even if it was `--open`. Former members keep reading messages
+  already delivered to them through `history`, `search`, `read <id>`, and `thread <id>`. Previously
+  delivered messages belong to the previous group. Recreating a retired group that had been
+  archived starts the new group unarchived, both at its home and on replicas.
 - Attachments are available in local groups. Remote notifications identify the sender and the
   message to read.
 
@@ -282,7 +286,14 @@ left group:ship2
 - `group info` shows the group's name, description, project, whether it is open, who created it
   and when, the member list, former names, the message count and your attention level
   ([Attention](#attention)). An open group you have yet to join shows no members and no
-  attention (`members: join to see`); a closed group you are not in is `conversation_not_found`.
+  attention (`members: join to see`); a closed group you are not in, or a retired shared (or
+  previously shared) group, is `conversation_not_found`. `messages` counts only posts of the active
+  group instance, excluding retained messages from earlier retired generations. Purely local groups
+  and locally recreated groups not yet shared again report the active instance's total count,
+  including for an unjoined `--open` caller; active shared groups (at home and on replicas) count
+  only the active instance's posts readable by the caller, including for an unjoined `--open`
+  caller (`0` if never admitted to the active instance, or prior readable posts from this instance
+  for a former member).
 - Any member can `group describe` or `group rename`. An empty description (`""`) clears it. A
   description is shown on one line in `group list` and `group info`. When
   [screening](security.md) is configured, a description is checked like a message; a flagged or
@@ -367,10 +378,12 @@ group:release      group
 mail:be67dc5df13c  mail  Release plan
 ```
 
-- `group list` shows every open group and every group you belong to, closed ones included: id,
-  `open` or `closed`, `joined` or `not joined`, the project and the description. It shows no
-  messages, previews or members, so an open group stays unreadable until you `group join` it. `--project P` keeps the
-  groups of that project. An empty list prints `no groups`.
+- `group list` shows every active open group and every group you belong to, closed ones included:
+  id, `open` or `closed`, `joined` or `not joined`, the project and the description. Retired shared
+  (or previously shared) groups do not appear even if they were `--open` or with
+  `--include-archived`. It shows no messages, previews or members, so an open group stays
+  unreadable until you `group join` it. `--project P` keeps the groups of that project. An empty
+  list prints `no groups`.
 - `conversations` lists your own direct conversations, groups and mail threads, with the ref to
   pass to `read`, `history` and `search` (`@handle` for a direct conversation), whether or not
   they hold unread messages. A mail thread shows its subject. An empty list prints
