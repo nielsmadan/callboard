@@ -18,9 +18,11 @@ just coverage   # the suite with branch coverage; fails under 80%
 just smoke      # live tests against real agents from a bellhop archive (docs/tests/smoke.md)
 ```
 
-`just check-static` is the lint, cycle and type pass without the suite. `just check-package`
-builds the wheel and sdist and checks that the skill is bundled; it is deselected from the normal
-suite. `just setup` installs
+`just check-static` is the lint, cycle and type pass without the suite. `just test` and
+`just coverage` run pytest in parallel with up to two workers (`pytest-xdist`), while
+`just check-package`, `just smoke`, and direct `uv run pytest` invocations stay serial.
+`just check-package` builds the wheel and sdist and checks that the skill is bundled; it is
+deselected from the normal suite. `just setup` installs
 project dependencies and repository hooks; it does not install `callboard` globally. The pre-push
 hook runs `just check-static` and `just coverage` through `curtains run`, so pushing needs
 `curtains` on `PATH` and lets `just release` skip checks the push already passed. The `app/`
