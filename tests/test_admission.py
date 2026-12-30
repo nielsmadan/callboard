@@ -1,6 +1,8 @@
+import fcntl
 import json
 import os
 import sqlite3
+from collections.abc import Sequence
 from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
@@ -9,10 +11,16 @@ from typing import Any
 import pytest
 
 from callboard.cli.admin import json_formats, text_formats
-from callboard.config import Config
+from callboard.config import Config, Federation
 from callboard.conversations import add_member, remove_member
-from callboard.groups import rename_group
-from callboard.models import SCREENING_SUBJECT_WARNING, SCREENING_WARNING
+from callboard.groups import rename_group, start_group
+from callboard.models import (
+    SCREENING_SUBJECT_WARNING,
+    SCREENING_WARNING,
+    Conversation,
+    NewGroup,
+    Participant,
+)
 from callboard.observe import batch
 from callboard.paths import attachments_dir, config_path, store_path
 from callboard.security import ScreenResult
@@ -800,3 +808,175 @@ def test_a_rename_during_description_screening_is_followed(
     assert result.code == 0
     assert result.out == "described group:standup: daily\n"
     assert rows("SELECT id, description FROM conversations") == [("group:standup", "daily")]
+
+
+def _try_store_dir_lock() -> bool:
+    directory = os.open(store_path(os.environ).parent, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        try:
+            fcntl.flock(directory, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return False
+        fcntl.flock(directory, fcntl.LOCK_UN)
+        return True
+    finally:
+        os.close(directory)
+
+
+def test_group_create_description_screening_does_not_hold_attachment_guard(
+    cb: Callboard, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seed(("enki", "enki"), ("nanna", "sess-nanna"))
+    observed: list[tuple[str, bool]] = []
+
+    def score(_config: Config, *_args: object) -> ScreenResult:
+        unlocked = _try_store_dir_lock()
+        observed.append(("screen", unlocked))
+        assert unlocked, "group_attachment_guard must not be held during description screening"
+        side = cb("--as", "nanna", "group", "create", "side", "--open")
+        assert side.code == 0
+        return ScreenResult("allow", "test/actual-model", 0.1, None)
+
+    def checked_start(
+        conn: sqlite3.Connection,
+        wanted: NewGroup,
+        caller: Participant,
+        handles: Sequence[str],
+        now: str,
+        federation: Federation | None,
+    ) -> tuple[Conversation, list[str]]:
+        if wanted.name == "ops":
+            observed.append(("start_group", _try_store_dir_lock()))
+        return start_group(conn, wanted, caller, handles, now, federation)
+
+    monkeypatch.setattr("callboard.cli.context.screen", score)
+    monkeypatch.setattr("callboard.cli.chat.start_group", checked_start)
+    enable(Path("unused"))
+    created = cb(
+        "--as",
+        "enki",
+        "group",
+        "create",
+        "ops",
+        "--members",
+        "nanna",
+        "--description",
+        "standup",
+    )
+    assert created.code == 0
+    assert observed == [("screen", True), ("start_group", False)]
+    assert rows("SELECT id, description FROM conversations ORDER BY id") == [
+        ("group:ops", "standup"),
+        ("group:side", None),
+    ]
+
+
+def test_group_create_description_rechecks_name_after_screening(
+    cb: Callboard, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seed(("enki", "enki"), ("nanna", "sess-nanna"))
+
+    def race_create(_config: Config, *_args: object) -> ScreenResult:
+        assert _try_store_dir_lock()
+        racer = cb("--as", "nanna", "group", "create", "ops", "--open")
+        assert racer.code == 0
+        return ScreenResult("allow", "test/actual-model", 0.1, None)
+
+    monkeypatch.setattr("callboard.cli.context.screen", race_create)
+    enable(Path("unused"))
+    refused = cb(
+        "--as",
+        "enki",
+        "group",
+        "create",
+        "ops",
+        "--members",
+        "nanna",
+        "--description",
+        "standup",
+        "--json",
+    )
+    assert refused.code == 1
+    assert refused.json()["error"]["code"] == "group_exists"
+    assert rows("SELECT id, created_by, description FROM conversations") == [
+        ("group:ops", "nanna", None)
+    ]
+
+
+def test_retired_remote_open_reuse_screening_and_concurrent_reclaim(
+    cb: Callboard, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seed(("enki", "enki"), ("nanna", "sess-nanna"))
+    key = tmp_path / "studio.key"
+    pins = tmp_path / "studio.pins"
+    key.touch(mode=0o600)
+    pins.touch(mode=0o600)
+    enable(Path("unused"))
+    config = config_path(os.environ)
+    config.write_text(
+        config.read_text(encoding="utf-8")
+        + '\n[federation]\nmachine = "laptop"\n'
+        + '[federation.peers.studio]\nuser = "tester"\naddresses = ["127.0.0.1"]\nport = 22\n'
+        + f"identity_file = {json.dumps(str(key))}\nknown_hosts_file = {json.dumps(str(pins))}\n",
+        encoding="utf-8",
+    )
+    assert cb("--as", "enki", "group", "create", "fed", "--remote-open").code == 0
+    assert cb("--as", "enki", "group", "leave", "fed").code == 0
+
+    observed: list[tuple[str, bool]] = []
+    race_reclaim = False
+
+    def score(_config: Config, *_args: object) -> ScreenResult:
+        unlocked = _try_store_dir_lock()
+        observed.append(("screen", unlocked))
+        assert unlocked
+        if race_reclaim:
+            assert cb("--as", "nanna", "group", "create", "fed", "--remote-open").code == 0
+        return ScreenResult("allow", "test/actual-model", 0.1, None)
+
+    def checked_start(
+        conn: sqlite3.Connection,
+        wanted: NewGroup,
+        caller: Participant,
+        handles: Sequence[str],
+        now: str,
+        federation: Federation | None,
+    ) -> tuple[Conversation, list[str]]:
+        if caller.handle == "enki" and wanted.name == "fed":
+            observed.append(("start_group", _try_store_dir_lock()))
+        return start_group(conn, wanted, caller, handles, now, federation)
+
+    monkeypatch.setattr("callboard.cli.context.screen", score)
+    monkeypatch.setattr("callboard.cli.chat.start_group", checked_start)
+
+    reused = cb(
+        "--as", "enki", "group", "create", "fed", "--remote-open", "--description", "v2 desc"
+    )
+    assert reused.code == 0
+    assert observed == [("screen", True), ("start_group", False)]
+    assert rows("SELECT version, retired FROM group_instances ORDER BY version") == [
+        (1, 1),
+        (2, 0),
+    ]
+    assert rows("SELECT id, description FROM conversations") == [("group:fed", "v2 desc")]
+
+    assert cb("--as", "enki", "group", "leave", "fed").code == 0
+    observed.clear()
+    race_reclaim = True
+    refused = cb(
+        "--as",
+        "enki",
+        "group",
+        "create",
+        "fed",
+        "--remote-open",
+        "--description",
+        "v3 race",
+        "--json",
+    )
+    assert refused.code == 1
+    assert refused.json()["error"]["code"] == "group_exists"
+    assert observed == [("screen", True), ("start_group", False)]
+    assert rows("SELECT id, created_by, description FROM conversations") == [
+        ("group:fed", "nanna", None)
+    ]

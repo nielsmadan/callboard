@@ -2,6 +2,7 @@
 import json
 import sqlite3
 from collections.abc import Sequence
+from dataclasses import dataclass
 from typing import NamedTuple
 
 from callboard.errors import CallboardError
@@ -467,7 +468,13 @@ def update_description(
     )
 
 
-def delete_group(conn: sqlite3.Connection, conversation_id: str) -> int:
+@dataclass(frozen=True)
+class DeletedGroup:
+    conversation_id: str
+    messages: int
+
+
+def delete_group(conn: sqlite3.Connection, conversation_id: str) -> DeletedGroup:
     with write(conn):
         current = canonical_id(conn, conversation_id)
         row = conn.execute(
@@ -480,7 +487,7 @@ def delete_group(conn: sqlite3.Connection, conversation_id: str) -> int:
             raise _not_found(conversation_id)
         _require_local_group(conn, current, "group remove --force")
         _drop(conn, current)
-    return int(row[0])
+    return DeletedGroup(current, int(row[0]))
 
 
 def _group_message_count(

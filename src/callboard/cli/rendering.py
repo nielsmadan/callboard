@@ -588,7 +588,7 @@ def listed_group_lines(groups: Sequence[ListedGroup], caller: str) -> list[str]:
                 _listed_label(item.conversation, caller).ljust(width),
                 "open" if item.open else "closed",
                 "joined" if item.joined else "not joined",
-                item.conversation.project or "-",
+                one_line(item.conversation.project) if item.conversation.project else "-",
             )
         )
         + _listed_description(item.conversation)
@@ -622,7 +622,7 @@ def group_info_lines(info: GroupInfo) -> list[str]:
     return [
         f"name: {found.name}",
         f"description: {description}",
-        f"project: {found.project or '-'}",
+        f"project: {one_line(found.project) if found.project else '-'}",
         _archived_label("open" if info.open else "closed", found),
         f"created by {found.created_by} at {found.created_at}",
         f"members: {members}",

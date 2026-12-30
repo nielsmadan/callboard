@@ -18,7 +18,7 @@ from callboard.bellhop_client import Caller, Reply
 from callboard.cli.admin import Seams, file_identity, json_formats, open_watched, stream
 from callboard.cli.dispatch import run
 from callboard.cli.federation import _reply
-from callboard.config import Config, Peer, load_config
+from callboard.config import Config, Federation, Peer, load_config
 from callboard.conversations import group_info, list_groups
 from callboard.errors import CallboardError
 from callboard.federation_store import DeliveryKey, Work, next_work, report_group_delivery
@@ -37,7 +37,13 @@ from callboard.group_wire import (
     GroupMetadata,
     GroupReport,
 )
-from callboard.groups import GroupReceiver, receive_group
+from callboard.groups import (
+    GroupReceiver,
+    MembershipRequest,
+    MembershipResult,
+    change_group,
+    receive_group,
+)
 from callboard.models import Delivery, RosterEntry, Runtime
 from callboard.observe import batch, status_changes
 from callboard.paths import attachments_dir, config_path, store_path
@@ -5267,3 +5273,122 @@ def test_group_list_and_info_on_v13_and_v16_readonly_schemas(tmp_path: Path) -> 
             "mentions",
             0,
         )
+
+
+def test_remote_membership_changes_report_id_after_concurrent_rename_and_hide_nonmember_join(
+    nodes: tuple[Network, Machine, Machine, Machine],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    network, home, studio, _ = nodes
+    studio.join("lee", "studio-lee")
+    studio.join("kai", "studio-kai")
+    home.ok("federation", "sync")
+
+    home.as_("sam", "group", "create", "ops", "--members", "studio/sam", "--remote-open")
+    home.ok("federation", "sync")
+
+    home.as_("sam", "group", "rename", "ops", "crew")
+    pending_sync: list[bool] = []
+
+    def sync_then_change(
+        conn: sqlite3.Connection,
+        request: MembershipRequest,
+        federation: Federation | None,
+    ) -> MembershipResult:
+        if pending_sync:
+            pending_sync.pop(0)
+            home.ok("federation", "sync")
+        return change_group(conn, request, federation)
+
+    monkeypatch.setattr("callboard.cli.chat.change_group", sync_then_change)
+
+    pending_sync.append(True)
+    added = studio.as_("sam", "group", "add", "laptop/ops", "studio/lee")
+    assert (added["conversation"], added["queued"]) == ("group:laptop/crew", True)
+    studio.ok("federation", "sync")
+    home.ok("federation", "sync")
+
+    home.as_("sam", "group", "rename", "crew", "core")
+    pending_sync.append(True)
+    removed = _run_text(studio, "--as", "sam", "group", "remove", "laptop/crew", "studio/lee")
+    assert removed == (0, "queued remove for lee at group:laptop/core\n", "")
+    studio.ok("federation", "sync")
+    home.ok("federation", "sync")
+
+    home.as_("sam", "group", "rename", "core", "ring")
+    pending_sync.append(True)
+    repeat_join = studio.as_("sam", "group", "join", "laptop/core")
+    assert (repeat_join["conversation"], repeat_join["joined"]) == ("group:laptop/ring", False)
+
+    home.as_("sam", "group", "rename", "ring", "vault")
+    pending_sync.append(True)
+    left = _run_text(studio, "--as", "sam", "group", "leave", "laptop/ring")
+    assert left == (0, "queued leave for sam at group:laptop/vault\n", "")
+
+    home.as_("sam", "group", "rename", "vault", "secret")
+    pending_sync.append(True)
+    nonmember_online = studio.as_("kai", "group", "join", "laptop/ops")
+    assert (nonmember_online["conversation"], nonmember_online["queued"]) == (
+        "group:laptop/ops",
+        True,
+    )
+
+    network.offline.add("laptop")
+    nonmember_cached = _run_text(studio, "--as", "kai", "group", "join", "laptop/ops")
+    assert nonmember_cached == (0, "queued join for kai at group:laptop/ops\n", "")
+    network.offline.clear()
+
+    home.as_("sam", "group", "add", "secret", "studio/kai")
+    home.as_("sam", "group", "rename", "secret", "admitted")
+    pending_sync.append(True)
+    raced_active = studio.as_("kai", "group", "join", "laptop/ops")
+    assert (raced_active["conversation"], raced_active["joined"]) == (
+        "group:laptop/admitted",
+        False,
+    )
+    assert "queued" not in raced_active
+
+
+def test_home_shared_group_membership_reports_id_after_concurrent_rename(
+    nodes: tuple[Network, Machine, Machine, Machine],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _, home, _, _ = nodes
+    home.join("bob", "home-bob")
+    home.as_("sam", "group", "create", "ops", "--members", "studio/sam", "--open")
+    home.ok("federation", "sync")
+
+    pending_rename: list[tuple[str, str]] = []
+
+    def rename_then_change(
+        conn: sqlite3.Connection,
+        request: MembershipRequest,
+        federation: Federation | None,
+    ) -> MembershipResult:
+        if pending_rename:
+            old_name, new_name = pending_rename.pop(0)
+            home.as_("sam", "group", "rename", old_name, new_name)
+        return change_group(conn, request, federation)
+
+    monkeypatch.setattr("callboard.cli.chat.change_group", rename_then_change)
+
+    pending_rename.append(("ops", "standup"))
+    joined = home.as_("bob", "group", "join", "ops")
+    assert (joined["conversation"], joined["joined"]) == ("group:standup", True)
+
+    pending_rename.append(("standup", "daily"))
+    repeat_add = home.as_("sam", "group", "add", "standup", "bob")
+    assert (repeat_add["conversation"], repeat_add["added"]) == ("group:daily", False)
+
+    pending_rename.append(("daily", "team"))
+    removed = _run_text(home, "--as", "sam", "group", "remove", "daily", "bob")
+    assert removed == (0, "removed bob from group:team\n", "")
+
+    assert home.as_("sam", "group", "remove", "team", "studio/sam")["conversation"] == "group:team"
+    pending_rename.append(("team", "last"))
+    retired = _run_text(home, "--as", "sam", "group", "remove", "team", "sam")
+    assert retired == (
+        0,
+        "removed sam from group:last\ngroup:last had no members left and is gone; its name is free\n",
+        "",
+    )

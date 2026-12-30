@@ -7,8 +7,10 @@ from pathlib import Path
 
 import pytest
 
+from callboard.config import Federation
 from callboard.conversations import (
     DESCRIPTION_LIMIT,
+    DeletedGroup,
     add_member,
     aliases_of,
     attention_of,
@@ -21,7 +23,13 @@ from callboard.conversations import (
     set_attention,
 )
 from callboard.errors import CallboardError
-from callboard.groups import describe_group, rename_group
+from callboard.groups import (
+    MembershipRequest,
+    MembershipResult,
+    change_group,
+    describe_group,
+    rename_group,
+)
 from callboard.mentions import Broadcast, broadcast, mentioned, with_broadcast
 from callboard.messages import read_conversation
 from callboard.models import GroupInfo
@@ -1289,7 +1297,7 @@ def test_delete_group_removes_everything_but_the_audit_trail(cb: Callboard) -> N
     assert cb("--as", "enki", "dm", "nanna", "elsewhere").code == 0
     with _store() as conn:
         rename_group(conn, "group:ops", "enki", "standup")
-        assert delete_group(conn, "group:ops") == 2
+        assert delete_group(conn, "group:ops") == DeletedGroup("group:standup", 2)
         with _refused("conversation_not_found", "no conversation group:ops"):
             delete_group(conn, "group:ops")
     assert rows("SELECT id FROM conversations") == [("dm:enki:nanna",)]
@@ -1789,3 +1797,156 @@ def test_listings_show_the_callers_effective_level(cb: Callboard) -> None:
         ("dm:enki:nanna", "all"),
         ("group:crew", "mute"),
     ]
+
+
+def test_group_rename_json_reports_previous_canonical_id_via_alias(cb: Callboard) -> None:
+    assert cb("--as", "enki", "group", "create", "ops", "--members", "nanna").code == 0
+    assert cb("--as", "enki", "group", "rename", "ops", "standup").code == 0
+    renamed = cb("--as", "enki", "group", "rename", "ops", "daily", "--json").json()
+    assert {key: renamed[key] for key in ("conversation", "previous", "aliases")} == {
+        "conversation": "group:daily",
+        "previous": "group:standup",
+        "aliases": ["group:ops", "group:standup"],
+    }
+
+
+def test_group_list_and_info_escape_project_in_text_only(cb: Callboard) -> None:
+    raw_project = "alpha\nbeta\t\x1b[31m\u202e"
+    escaped = r"alpha\nbeta\t\x1b[31m\u202e"
+    assert (
+        cb(
+            "--as",
+            "enki",
+            "group",
+            "create",
+            "ops",
+            "--open",
+            "--project",
+            raw_project,
+            "--description",
+            "line1\nline2",
+        ).code
+        == 0
+    )
+    assert cb("--as", "enki", "group", "create", "empty", "--open", "--project", "").code == 0
+    assert cb("--as", "enki", "group", "create", "none", "--open").code == 0
+    listed = cb("--as", "enki", "group", "list")
+    assert listed == (
+        0,
+        _text(
+            [
+                "group:empty  open  joined  -",
+                "group:none   open  joined  -",
+                f"group:ops    open  joined  {escaped}  line1\\nline2",
+            ]
+        ),
+        "",
+    )
+    info = cb("--as", "enki", "group", "info", "ops")
+    assert info.code == 0
+    assert f"project: {escaped}" in info.out.splitlines()
+    for name in ("empty", "none"):
+        blank_info = cb("--as", "enki", "group", "info", name)
+        assert blank_info.code == 0
+        assert "project: -" in blank_info.out.splitlines()
+    by_id = {
+        item["id"]: item["project"]
+        for item in cb("--as", "enki", "group", "list", "--json").json()["groups"]
+    }
+    assert by_id == {"group:empty": "", "group:none": None, "group:ops": raw_project}
+    assert cb("--as", "enki", "group", "info", "ops", "--json").json()["group"]["project"] == (
+        raw_project
+    )
+    assert cb("--as", "enki", "group", "info", "empty", "--json").json()["group"]["project"] == ""
+    assert cb("--as", "enki", "group", "info", "none", "--json").json()["group"]["project"] is None
+
+
+def test_group_membership_and_force_delete_report_id_after_concurrent_rename(
+    cb: Callboard, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pending_rename: list[tuple[str, str]] = []
+
+    def rename_then_change(
+        conn: sqlite3.Connection,
+        request: MembershipRequest,
+        federation: Federation | None,
+    ) -> MembershipResult:
+        if pending_rename:
+            old_id, new_name = pending_rename.pop(0)
+            with _store() as other:
+                rename_group(other, old_id, "enki", new_name)
+        return change_group(conn, request, federation)
+
+    monkeypatch.setattr("callboard.cli.chat.change_group", rename_then_change)
+
+    assert cb("--as", "enki", "group", "create", "ops", "--members", "nanna").code == 0
+    pending_rename.append(("group:ops", "standup"))
+    added = cb("--as", "enki", "group", "add", "ops", "utu", "--json")
+    assert added.code == 0
+    assert added.json()["conversation"] == "group:standup"
+    assert added.json()["added"] is True
+
+    pending_rename.append(("group:standup", "daily"))
+    removed = cb("--as", "enki", "group", "remove", "standup", "utu")
+    assert removed == (0, "removed utu from group:daily\n", "")
+
+    pending_rename.append(("group:daily", "team"))
+    left = cb("--as", "nanna", "group", "leave", "daily", "--json")
+    assert left.code == 0
+    assert left.json()["conversation"] == "group:team"
+    assert left.json()["group_deleted"] is False
+
+    pending_rename.append(("group:team", "solo"))
+    last_leave = cb("--as", "enki", "group", "leave", "team")
+    assert last_leave == (
+        0,
+        "left group:solo\ngroup:solo had no members left and is gone; its name is free\n",
+        "",
+    )
+
+    assert cb("--as", "enki", "group", "create", "lastrem", "--open").code == 0
+    pending_rename.append(("group:lastrem", "lastrem-new"))
+    last_remove = cb("--as", "enki", "group", "remove", "lastrem", "enki")
+    assert last_remove == (
+        0,
+        _text(
+            [
+                "removed enki from group:lastrem-new",
+                "group:lastrem-new had no members left and is gone; its name is free",
+            ]
+        ),
+        "",
+    )
+
+    assert cb("--as", "enki", "group", "create", "lobby", "--open").code == 0
+    pending_rename.append(("group:lobby", "hall"))
+    joined = cb("--as", "utu", "group", "join", "lobby")
+    assert joined == (0, "joined group:hall\n", "")
+
+    pending_rename.append(("group:hall", "atrium"))
+    repeat = cb("--as", "utu", "group", "join", "hall", "--json")
+    assert repeat.code == 0
+    assert (repeat.json()["conversation"], repeat.json()["joined"]) == ("group:atrium", False)
+
+    assert cb("--as", "enki", "group", "create", "temp", "--members", "nanna").code == 0
+    assert cb("--as", "enki", "group", "send", "temp", "bye").code == 0
+    delete_renames = [("group:temp", "renamed"), ("group:temp2", "renamed2")]
+
+    def rename_then_delete(conn: sqlite3.Connection, conversation_id: str) -> DeletedGroup:
+        old_id, new_name = delete_renames.pop(0)
+        with _store() as other:
+            rename_group(other, old_id, "enki", new_name)
+        return delete_group(conn, conversation_id)
+
+    monkeypatch.setattr("callboard.cli.chat.delete_group", rename_then_delete)
+    deleted = cb("group", "remove", "temp", "--force", "--as", "niels", "--json")
+    assert deleted.code == 0
+    assert {key: deleted.json()[key] for key in ("conversation", "group_deleted", "messages")} == {
+        "conversation": "group:renamed",
+        "group_deleted": True,
+        "messages": 1,
+    }
+    assert cb("--as", "enki", "group", "create", "temp2", "--members", "nanna").code == 0
+    assert cb("--as", "enki", "group", "send", "temp2", "bye").code == 0
+    deleted_text = cb("group", "remove", "temp2", "--force", "--as", "niels")
+    assert deleted_text == (0, "deleted group:renamed2 and its 1 message\n", "")

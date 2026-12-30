@@ -400,6 +400,7 @@ class MembershipRequest:
 
 @dataclass(frozen=True)
 class MembershipResult:
+    conversation_id: str
     changed: bool
     id: str | None = None
     retired: bool = False
@@ -456,21 +457,21 @@ def _edit_at_home(
             retire(conn, group)
             if not group.shared:
                 drop_local_posts(conn, group)
-        return MembershipResult(True, retired=empty)
+        return MembershipResult(group.conversation_id, True, retired=empty)
     if request.action == "join":
         if not join_group(conn, name, request.caller.handle, request.now):
-            return MembershipResult(False)
+            return MembershipResult(group.conversation_id, False)
     else:
         status = admission(conn, group, target)
         if status is not None and status.active:
-            return MembershipResult(False)
+            return MembershipResult(group.conversation_id, False)
         if "/" in target:
             _require_group_target(_configuration(conn, federation), target)
         if not add_member(conn, name, request.caller.handle, target, request.now):
-            return MembershipResult(False)
+            return MembershipResult(group.conversation_id, False)
     _remember_member(conn, group, target, request.now, active=True, relay=relay)
     _enqueue_member_metadata(conn, group, target, relay=relay)
-    return MembershipResult(True)
+    return MembershipResult(group.conversation_id, True)
 
 
 def _queue_change(
@@ -482,18 +483,21 @@ def _queue_change(
 ) -> MembershipResult:
     group_peer(federation, home)
     shown = f"group:{request.name}"
-    alias = canonical_id(conn, shown)
-    group = current_group(conn, alias)
     revision = None
     if request.action == "join":
-        joined = group_by_id(conn, request.join_key.id) if request.join_key is not None else group
+        joined = (
+            group_by_id(conn, request.join_key.id)
+            if request.join_key is not None
+            else current_group(conn, canonical_id(conn, shown))
+        )
         if joined is not None and not joined.retired:
             status = admission(conn, joined, request.caller.handle)
             if status is not None and status.active:
-                return MembershipResult(False)
+                return MembershipResult(joined.conversation_id, False)
         key = request.join_key
         if key is None:
             raise CallboardError("could not resolve the open group", code="federation_failed")
+        conversation_id = shown
     else:
         alias = f"group:{visible_group_name(conn, request.name, request.caller.handle)}"
         group = current_group(conn, alias)
@@ -502,6 +506,7 @@ def _queue_change(
             raise CallboardError("group metadata is unavailable", code="store_unavailable")
         revision = _membership_required(conn, group, request.caller.handle).revision
         key = group.key
+        conversation_id = alias
     event = GroupChange(
         key,
         Origin(federation.machine, wire_id),
@@ -512,7 +517,7 @@ def _queue_change(
         revision,
     )
     enqueue(conn, federation.machine, home, event.request())
-    return MembershipResult(False, id=wire_id)
+    return MembershipResult(conversation_id, False, id=wire_id)
 
 
 def change_group(
@@ -556,11 +561,16 @@ def change_group(
 
 def _edit_local(conn: sqlite3.Connection, request: MembershipRequest) -> MembershipResult:
     caller, name = request.caller.handle, request.name
+    conversation_id = f"group:{name}"
     if request.action == "join":
-        return MembershipResult(join_group(conn, name, caller, request.now))
+        return MembershipResult(conversation_id, join_group(conn, name, caller, request.now))
     if request.action == "add":
-        return MembershipResult(add_member(conn, name, caller, request.target, request.now))
-    return MembershipResult(True, retired=remove_member(conn, name, caller, request.target))
+        return MembershipResult(
+            conversation_id, add_member(conn, name, caller, request.target, request.now)
+        )
+    return MembershipResult(
+        conversation_id, True, retired=remove_member(conn, name, caller, request.target)
+    )
 
 
 def rename_target_name(shown: str, raw_new_name: str) -> str:

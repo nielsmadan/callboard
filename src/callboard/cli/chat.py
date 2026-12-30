@@ -39,7 +39,6 @@ from callboard.conversations import (
     canonical_id,
     clean_description,
     delete_group,
-    group_id,
     group_info,
     list_groups,
     members,
@@ -422,10 +421,7 @@ def _group_create(args: argparse.Namespace, runtime: Runtime) -> int:
     description = clean_description(args.description)
     wanted = NewGroup(name, args.project, args.open, args.remote_open, description)
     config = settings(runtime)
-    with (
-        as_caller(args, runtime, bellhop(runtime, config)) as (conn, caller),
-        group_attachment_guard(runtime),
-    ):
+    with as_caller(args, runtime, bellhop(runtime, config)) as (conn, caller):
         if description is not None:
             with read_transaction(conn):
                 target = start_screening_target(
@@ -433,9 +429,10 @@ def _group_create(args: argparse.Namespace, runtime: Runtime) -> int:
                 )
             attempt = draft_of(target.conversation_id, caller.handle, description, None, runtime)
             screen_text(conn, attempt, target.recipients, config, runtime, "description")
-        created, everyone = start_group(
-            conn, wanted, caller, handles, runtime.clock(), config.federation
-        )
+        with group_attachment_guard(runtime):
+            created, everyone = start_group(
+                conn, wanted, caller, handles, runtime.clock(), config.federation
+            )
     fields: dict[str, object] = {
         "conversation": created.id,
         "name": created.name,
@@ -482,29 +479,34 @@ def _group_change(args: argparse.Namespace, runtime: Runtime) -> int:
     action: Change = args.action
     config = settings(runtime)
     with as_caller(args, runtime, bellhop(runtime, config)) as (conn, caller):
-        name = visible_group_name(conn, name, caller.handle)
-        alias = f"group:{name}"
         target = caller.handle if action == "join" else validate_target(args.handle)
         join = None
-        if action == "join" and "/" in name and caller.handle not in members(conn, alias):
-            if config.federation is not None:
-                check_machine(conn, config.federation.machine)
-            current = current_group(conn, canonical_id(conn, alias))
-            cached = (
-                current.key
-                if current is not None and current.remote_open and not current.retired
-                else None
-            )
-            join = _join_key(name, config.federation, cached)
+        if action == "join" and "/" in name:
+            with read_transaction(conn):
+                visible = visible_group_name(conn, name, caller.handle)
+                alias = f"group:{visible}"
+                needs_lookup = caller.handle not in members(conn, alias)
+                cached = None
+                if needs_lookup:
+                    if config.federation is not None:
+                        check_machine(conn, config.federation.machine)
+                    current = current_group(conn, canonical_id(conn, alias))
+                    cached = (
+                        current.key
+                        if current is not None and current.remote_open and not current.retired
+                        else None
+                    )
+            if needs_lookup:
+                join = _join_key(name, config.federation, cached)
         requested = MembershipRequest(name, caller, action, target, runtime.clock(), join)
         local_edit = "/" not in name and action != "join"
         with group_attachment_guard(runtime) if local_edit else nullcontext():
             result = change_group(conn, requested, config.federation)
     if config.federation is not None:
         target = target.removeprefix(f"{config.federation.machine}/")
-    line, fields = _group_change_result(alias, target, action, result)
+    line, fields = _group_change_result(target, action, result)
     emit(
-        ok_payload({"conversation": alias, "handle": target, **fields}),
+        ok_payload({"conversation": result.conversation_id, "handle": target, **fields}),
         line.splitlines(),
         json_mode=args.json,
     )
@@ -512,11 +514,11 @@ def _group_change(args: argparse.Namespace, runtime: Runtime) -> int:
 
 
 def _group_change_result(
-    alias: str,
     target: str,
     action: Change,
     result: MembershipResult,
 ) -> tuple[str, dict[str, object]]:
+    alias = result.conversation_id
     if result.id is not None:
         return f"queued {action} for {target} at {alias}", {"queued": True, "id": result.id}
     if action == "join":
@@ -581,11 +583,20 @@ def _group_delete(args: argparse.Namespace, runtime: Runtime, shown: str) -> int
         raise CallboardError("--force needs --as HUMAN", code="usage")
     with closing(open_store(store_path(runtime.env))) as conn:
         require_human(conn, args.as_handle, "group remove --force")
-        current = group_id(conn, shown.removeprefix("group:"))
-        count = delete_group(conn, shown)
-    payload = ok_payload({"conversation": current, "group_deleted": True, "messages": count})
-    noun = "message" if count == 1 else "messages"
-    emit(payload, [f"deleted {current} and its {count} {noun}"], json_mode=args.json)
+        deleted = delete_group(conn, shown)
+    payload = ok_payload(
+        {
+            "conversation": deleted.conversation_id,
+            "group_deleted": True,
+            "messages": deleted.messages,
+        }
+    )
+    noun = "message" if deleted.messages == 1 else "messages"
+    emit(
+        payload,
+        [f"deleted {deleted.conversation_id} and its {deleted.messages} {noun}"],
+        json_mode=args.json,
+    )
     return 0
 
 
@@ -593,11 +604,10 @@ def _group_leave(args: argparse.Namespace, runtime: Runtime) -> int:
     name = validate_target(args.name, "group")
     config = settings(runtime)
     with as_caller(args, runtime, bellhop(runtime, config)) as (conn, caller):
-        name = visible_group_name(conn, name, caller.handle)
         requested = MembershipRequest(name, caller, "remove", caller.handle, runtime.clock(), None)
         with nullcontext() if "/" in name else group_attachment_guard(runtime):
             result = change_group(conn, requested, config.federation)
-    alias = f"group:{name}"
+    alias = result.conversation_id
     fields: dict[str, object] = {"conversation": alias, "handle": caller.handle}
     if result.id is not None:
         lines = [f"queued leave for {caller.handle} at {alias}"]
