@@ -55,7 +55,7 @@ without `--urgent`, never starts anyone.
 callboard join <handle> [--human | --replace-route ROUTE | --native-session ID] [--json]        # join as <handle> from this agent session
 callboard autojoin [--harness plain|claude|codex|cursor|antigravity] [--cwd PATH] [--no-group] [--no-back] [--wait SECONDS] [--timeout SECONDS] [--json]
 callboard who [--json]                            # list active participants
-callboard prune [--dry-run] [--json]               # deactivate inactive agents with no usable route
+callboard prune [--dry-run] [--json]               # deactivate caught-up inactive agents unknown to bellhop
 callboard sessions [--session ID] [--title TITLE] [--cwd PATH] [--json | --field FIELD]
 callboard invite [--session ID] [--title TITLE] [--cwd PATH] [TEXT] [--json]  # select one live session
 callboard dm <to> [TEXT] [--attach PATH]... [--now] [--no-ping] [--reply-to MESSAGE | --thread SUBJECT] [--json]
@@ -114,8 +114,10 @@ after the command) or `$CALLBOARD_AS` acts as a given handle; otherwise callboar
 `bellhop whoami` which session it runs in. Both are for a person at a terminal: never export
 `CALLBOARD_AS` in a shell that starts agents, since every agent started from it would act as you.
 
-Use `callboard prune --dry-run` to preview the sweep for agents inactive for at least seven days.
-Prune runs from a plain terminal, ignores `CALLBOARD_AS`, and rejects `--as`.
+Use `callboard prune --dry-run` to preview the sweep for agents inactive for at least seven days
+with no unread messages, no pending linked invitations, and no live, starting or configured
+Bellhop route or exact configured agent name. Prune runs detached from a plain terminal or
+scheduler, ignores `CALLBOARD_AS`, and rejects `--as`.
 See [Prune inactive agents](docs/user/getting-started.md#prune-inactive-agents).
 
 ## Across paired machines

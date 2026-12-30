@@ -9,11 +9,13 @@ from callboard import bellhop_client
 from callboard.bellhop_client import Caller, caller_for
 from callboard.errors import CallboardError
 from callboard.identity import (
+    VerifiedInventory,
     configured_agent,
     resolve_caller,
     route_of,
     validate_handle,
     validate_target,
+    verified_inventory,
     whoami,
 )
 from callboard.models import BellhopSession, ConfiguredAgent
@@ -358,3 +360,212 @@ def test_configured_agent_fails_closed_on_unusable_bellhop_replies(
 
     bellhop.behave(raw="not-json")
     assert configured_agent(_bell(os.environ), "nanna") is None
+
+
+def test_verified_inventory_returns_routes_configured_names_and_starting_sessions(
+    bellhop: FakeBellhop, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bellhop.respond(
+        "sessions",
+        {
+            "schema_version": 1,
+            "status": "ok",
+            "warnings": [],
+            "sessions": [{"session_id": ENKI_SESSION, "agent": "enki"}],
+        },
+    )
+    bellhop.respond(
+        "agents",
+        {
+            "schema_version": 1,
+            "status": "ok",
+            "warnings": [],
+            "agents": [
+                {
+                    "agent": "enki",
+                    "configured": True,
+                    "binding": {"state": "live", "session_id": ENKI_SESSION},
+                },
+                {"agent": "nanna", "configured": True, "binding": None},
+                {
+                    "agent": "scribe",
+                    "configured": False,
+                    "binding": {"state": "live", "session_id": ENKI_SESSION},
+                },
+                {
+                    "agent": "booting",
+                    "configured": False,
+                    "binding": {"state": "starting", "session_id": "sess-starting"},
+                },
+                {
+                    "agent": "failed",
+                    "configured": False,
+                    "binding": {"state": "failed", "session_id": "sess-failed"},
+                },
+            ],
+        },
+    )
+    expected = VerifiedInventory(
+        routes=frozenset({"enki", ENKI_SESSION, "nanna", "scribe", "booting", "sess-starting"}),
+        configured=frozenset({"enki", "nanna"}),
+    )
+    observed: list[float] = []
+    real_call = bellhop_client.call
+
+    def capture(
+        caller: Caller,
+        arguments: list[str],
+        *,
+        worst: float = bellhop_client.COMMAND_SECONDS,
+    ) -> bellhop_client.Reply:
+        observed.append(worst)
+        return real_call(caller, arguments, worst=worst)
+
+    monkeypatch.setattr("callboard.identity.call", capture)
+    assert verified_inventory(_bell(os.environ)) == expected
+    assert bellhop.calls() == [
+        ["sessions", "--json", "--read-only", "--no-probe"],
+        ["agents", "--json", "--read-only"],
+    ]
+    assert observed == [0, 0]
+
+    monkeypatch.setenv("FAKE_BELLHOP_OLD_INVENTORY", "1")
+    assert verified_inventory(_bell(os.environ)) == expected
+    assert bellhop.calls()[2:] == [
+        ["sessions", "--json", "--read-only", "--no-probe"],
+        ["sessions", "--json"],
+        ["agents", "--json", "--read-only"],
+        ["agents", "--json"],
+    ]
+    assert observed[2:] == [0, 0, 0, 0]
+
+
+@pytest.mark.parametrize(
+    ("command", "payload", "exit_code", "expected_code"),
+    [
+        ("sessions", {"status": "ok", "sessions": [], "warnings": []}, "1", "bellhop_failed"),
+        ("agents", {"status": "ok", "agents": [], "warnings": []}, "1", "bellhop_failed"),
+        (
+            "agents",
+            {"status": "ok", "agents": [], "warnings": ["config partially unreadable"]},
+            "0",
+            "bellhop_failed",
+        ),
+        (
+            "sessions",
+            {
+                "status": "error",
+                "exit_code": 5,
+                "error": {"code": "hls_unavailable", "message": "hls timed out"},
+            },
+            "5",
+            "hls_unavailable",
+        ),
+        (
+            "agents",
+            {
+                "status": "error",
+                "exit_code": 3,
+                "error": {"code": "target_not_found", "message": "unexpected"},
+            },
+            "3",
+            "bellhop_failed",
+        ),
+        (
+            "sessions",
+            {
+                "status": "ok",
+                "sessions": [
+                    {"session_id": ENKI_SESSION, "agent": None},
+                    {"session_id": ENKI_SESSION, "agent": "enki"},
+                ],
+                "warnings": [],
+            },
+            "0",
+            "bellhop_failed",
+        ),
+        (
+            "agents",
+            {
+                "status": "ok",
+                "agents": [
+                    {"agent": "nanna", "configured": True, "binding": None},
+                    {"agent": "nanna", "configured": False, "binding": None},
+                ],
+                "warnings": [],
+            },
+            "0",
+            "bellhop_failed",
+        ),
+        (
+            "agents",
+            {
+                "status": "ok",
+                "agents": [{"agent": "orphan", "configured": False, "binding": None}],
+                "warnings": [],
+            },
+            "0",
+            "bellhop_failed",
+        ),
+        (
+            "agents",
+            {
+                "status": "ok",
+                "agents": [
+                    {"agent": "booting", "configured": False, "binding": {"state": "starting"}}
+                ],
+                "warnings": [],
+            },
+            "0",
+            "bellhop_failed",
+        ),
+        (
+            "agents",
+            {
+                "status": "ok",
+                "agents": [
+                    {
+                        "agent": "failed",
+                        "configured": False,
+                        "binding": {"state": "failed", "session_id": ""},
+                    }
+                ],
+                "warnings": [],
+            },
+            "0",
+            "bellhop_failed",
+        ),
+        (
+            "agents",
+            {
+                "status": "ok",
+                "agents": [
+                    {
+                        "agent": "live",
+                        "configured": False,
+                        "binding": {"state": "live", "session_id": None},
+                    }
+                ],
+                "warnings": [],
+            },
+            "0",
+            "bellhop_failed",
+        ),
+    ],
+)
+def test_verified_inventory_rejects_unusable_evidence(
+    bellhop: FakeBellhop,
+    monkeypatch: pytest.MonkeyPatch,
+    command: str,
+    payload: dict[str, object],
+    exit_code: str,
+    expected_code: str,
+) -> None:
+    bellhop.replay("sessions", "sessions.json")
+    bellhop.replay("agents", "agents.json")
+    bellhop.respond(command, {"schema_version": 1, **payload})
+    if exit_code != "0":
+        monkeypatch.setenv(f"FAKE_BELLHOP_{command.upper()}_EXIT", exit_code)
+    with pytest.raises(CallboardError) as caught:
+        verified_inventory(_bell(os.environ))
+    assert caught.value.code == expected_code

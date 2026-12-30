@@ -9,6 +9,7 @@ from time import monotonic
 from callboard.bellhop_client import (
     NATIVE_HARNESSES,
     Caller,
+    Reply,
     agent_inventory_issues,
     call,
     error_code,
@@ -20,6 +21,8 @@ from callboard.bellhop_client import (
     parse_live_sessions,
     parse_session_inventory,
     parse_sessions,
+    parse_verified_agent_inventory,
+    parse_verified_session_inventory,
     parse_whoami,
     reclaim_agent_inventory,
     reclaim_session_harnesses,
@@ -64,6 +67,7 @@ from callboard.store import (
 __all__ = [
     "JOIN_HINT",
     "AgentJoin",
+    "VerifiedInventory",
     "caller_session",
     "configured_agent",
     "contact_inventory",
@@ -84,6 +88,7 @@ __all__ = [
     "session_routes",
     "validate_handle",
     "validate_target",
+    "verified_inventory",
     "verified_routes",
     "whoami",
 ]
@@ -93,8 +98,36 @@ OPENCODE_HARNESS = "opencode"
 NATIVE_CLAIM_HARNESSES = NATIVE_HARNESSES | frozenset({OPENCODE_HARNESS})
 
 
+@dataclass(frozen=True)
+class VerifiedInventory:
+    routes: frozenset[str]
+    configured: frozenset[str]
+
+
+def _require_clean_ok(reply: Reply, name: str) -> dict[str, object]:
+    if reply.exit_code != 0 and reply.payload.get("status") == "ok":
+        raise CallboardError(
+            f"bellhop {name} exited {reply.exit_code} despite an ok response",
+            code="bellhop_failed",
+        )
+    return require_ok(reply, name)
+
+
 def _bellhop(name: str, caller: Caller) -> dict[str, object]:
     return require_ok(call(caller, [name, "--json"]), name)
+
+
+def _inventory_query(name: str, caller: Caller) -> dict[str, object]:
+    flags = ["--read-only", "--no-probe"] if name == "sessions" else ["--read-only"]
+    reply = call(caller, [name, "--json", *flags], worst=0)
+    if reply.exit_code == USAGE_EXIT and error_code(reply.payload) == "usage":
+        reply = call(caller, [name, "--json"], worst=0)
+    try:
+        return _require_clean_ok(reply, name)
+    except CallboardError as error:
+        if error.code in {"not_in_session", "identity_ambiguous"}:
+            raise CallboardError(str(error), code="bellhop_failed") from error
+        raise
 
 
 def whoami(caller: Caller, *, strict_deadline: bool = False) -> BellhopSession:
@@ -267,12 +300,7 @@ def route_inventory(caller: Caller) -> tuple[set[str], set[str], bool, list[str]
         try:
             flags = ["--read-only", "--no-probe"] if name == "sessions" else ["--read-only"]
             reply = call(caller, [name, "--json", *flags])
-            if reply.exit_code != 0 and reply.payload.get("status") == "ok":
-                raise CallboardError(
-                    f"bellhop {name} exited {reply.exit_code} despite an ok response",
-                    code="bellhop_failed",
-                )
-            payload = require_ok(reply, name)
+            payload = _require_clean_ok(reply, name)
             try:
                 if name == "sessions":
                     parse_session_inventory(payload)
@@ -416,19 +444,27 @@ def reclaimable(
     )
 
 
-def verified_routes(caller: Caller) -> frozenset[str]:
-    sessions = parse_session_inventory(_bellhop("sessions", caller))
+def verified_inventory(caller: Caller) -> VerifiedInventory:
+    sessions = parse_verified_session_inventory(_inventory_query("sessions", caller))
     session_ids = {session.session_id for session in sessions}
-    protected, bindings = parse_agent_inventory(_bellhop("agents", caller))
-    if set(bindings.values()) - session_ids:
-        sessions.extend(parse_session_inventory(_bellhop("sessions", caller)))
-        session_ids.update(session.session_id for session in sessions)
-    aliases = frozenset(name for name, session_id in bindings.items() if session_id in session_ids)
-    return (
-        protected
+    agents = parse_verified_agent_inventory(_inventory_query("agents", caller))
+    if set(agents.live_bindings.values()) - session_ids:
+        refreshed = parse_verified_session_inventory(_inventory_query("sessions", caller))
+        sessions.extend(refreshed)
+        session_ids.update(session.session_id for session in refreshed)
+    aliases = frozenset(
+        name for name, session_id in agents.live_bindings.items() if session_id in session_ids
+    )
+    routes = (
+        agents.protected
         | aliases
         | frozenset(route for session in sessions for route in session_routes(session))
     )
+    return VerifiedInventory(routes=routes, configured=agents.configured)
+
+
+def verified_routes(caller: Caller) -> frozenset[str]:
+    return verified_inventory(caller).routes
 
 
 def live_sessions(

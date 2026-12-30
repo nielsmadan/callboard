@@ -126,7 +126,10 @@ def test_reping_rings_pending_receipts_for_active_handles(
     seed(("niels", None), ("gone", "old-session"), ("enki", "enki"))
     assert cb("--as", "niels", "dm", "gone", "retry this").code == 0
     assert cb("--as", "niels", "dm", "enki", "retry this too").code == 0
-    assert cb("prune", clock=NEXT_WEEK).code == 0
+    assert cb("prune", clock=NEXT_WEEK) == (0, "pruned 0 participants\n", "")
+    with closing(open_store(store_path(os.environ))) as conn:
+        conn.execute("UPDATE participants SET pruned_at = ? WHERE handle = 'gone'", (NEXT_WEEK,))
+        conn.commit()
 
     bellhop_routes.replay("send", "send-pending.json")
     reping = cb("doctor", "--reping", "--json", clock=NEXT_WEEK)

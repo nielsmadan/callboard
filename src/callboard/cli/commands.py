@@ -34,6 +34,7 @@ from callboard.identity import (
     reclaimable,
     require_human,
     validate_handle,
+    verified_inventory,
     verified_routes,
 )
 from callboard.jsonout import ok_payload
@@ -365,12 +366,16 @@ def prune(args: argparse.Namespace, runtime: Runtime) -> int:
     if snapshot is not None:
         with closing(snapshot):
             candidates = prune_candidates(snapshot, cutoff)
-    routes = (
-        verified_routes(bellhop(runtime, settings(runtime)))
-        if any(candidate.route for candidate in candidates)
-        else frozenset()
-    )
-    eligible = [candidate for candidate in candidates if candidate.route not in routes]
+    if candidates:
+        inventory = verified_inventory(bellhop(runtime, settings(runtime)))
+        eligible = [
+            candidate
+            for candidate in candidates
+            if candidate.route not in inventory.routes
+            and candidate.handle not in inventory.configured
+        ]
+    else:
+        eligible = []
     if eligible and not args.dry_run:
         with closing(open_store(path)) as conn:
             eligible = prune_participants(conn, eligible, now)

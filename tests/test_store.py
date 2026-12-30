@@ -1374,3 +1374,104 @@ def test_redaction_scan_prioritizes_conversation_then_recent_messages(
             )
         monkeypatch.setattr(store, "REDACTION_SCAN_LIMIT", 2)
         assert redaction_scan(conn, "target", "synthetic canary") == (2, 0, True)
+
+
+def test_prune_candidates_and_participants_guard_shared_audience_and_invitation_states(
+    tmp_path: Path,
+) -> None:
+    with closing(open_store(tmp_path / "prune.sqlite")) as conn:
+        with store.write(conn):
+            for handle in (
+                "admitted",
+                "legacy-member",
+                "unadmitted",
+                "inv-pending",
+                "inv-sending",
+                "inv-sent",
+                "inv-confirmed",
+                "inv-read-state",
+                "inv-failed",
+                "inv-already-read",
+                "late-unread",
+                "stale",
+            ):
+                conn.execute(
+                    "INSERT INTO participants (handle, kind, route, created_at, last_active_at)"
+                    " VALUES (?, 'agent', ?, ?, ?)",
+                    (handle, f"r-{handle}", CLOCK, CLOCK),
+                )
+            conn.execute(
+                "INSERT INTO conversations (id, kind, name, created_by, created_at)"
+                " VALUES ('group:home/ops', 'group', 'ops', 'admitted', ?)",
+                (CLOCK,),
+            )
+            conn.execute(
+                "INSERT INTO group_instances"
+                " (id, conversation_id, home, name, version, shared, remote_open, legacy_through)"
+                " VALUES ('gi_1', 'group:home/ops', 'home', 'ops', 1, 1, 0, 1)"
+            )
+            conn.executemany(
+                "INSERT INTO messages (id, conversation_id, sender, body, created_at)"
+                " VALUES (?, 'group:home/ops', 'admitted', 'post', ?)",
+                [("cb_1", CLOCK), ("cb_2", CLOCK)],
+            )
+            conn.executemany(
+                "INSERT INTO group_posts (message_id, instance_id, position) VALUES (?, 'gi_1', ?)",
+                [("cb_1", 1), ("cb_2", 2)],
+            )
+            conn.execute(
+                "INSERT INTO group_legacy_members (instance_id, handle, revision)"
+                " VALUES ('gi_1', 'legacy-member', 1)"
+            )
+            conn.execute(
+                "INSERT INTO group_audience (message_id, handle, revision)"
+                " VALUES ('cb_2', 'admitted', 1)"
+            )
+            conn.executemany(
+                "INSERT INTO receipts (message_id, recipient, ping, ping_state, inline, read_at)"
+                " VALUES (?, ?, 'none', NULL, 0, NULL)",
+                [
+                    ("cb_1", "legacy-member"),
+                    ("cb_2", "admitted"),
+                    ("cb_2", "unadmitted"),
+                ],
+            )
+            conn.executemany(
+                "INSERT INTO invitations"
+                " (id, sender, session_id, recipient, body, created_at, ping_state, read_at)"
+                " VALUES (?, 'admitted', 's', ?, 'invite', ?, ?, ?)",
+                [
+                    ("ci_1", "inv-pending", CLOCK, "pending", None),
+                    ("ci_2", "inv-sending", CLOCK, "sending", None),
+                    ("ci_3", "inv-sent", CLOCK, "sent", None),
+                    ("ci_4", "inv-confirmed", CLOCK, "confirmed", None),
+                    ("ci_5", "inv-read-state", CLOCK, "read", None),
+                    ("ci_6", "inv-failed", CLOCK, "failed", None),
+                    ("ci_7", "inv-already-read", CLOCK, "confirmed", CLOCK),
+                ],
+            )
+
+        candidates = store.prune_candidates(conn, CLOCK)
+        assert [c.handle for c in candidates] == [
+            "inv-already-read",
+            "inv-failed",
+            "late-unread",
+            "stale",
+            "unadmitted",
+        ]
+
+        with store.write(conn):
+            conn.execute(
+                "INSERT INTO invitations"
+                " (id, sender, session_id, recipient, body, created_at, ping_state, read_at)"
+                " VALUES ('ci_late', 'admitted', 's', 'late-unread', 'late', ?, 'pending', NULL)",
+                (CLOCK,),
+            )
+
+        pruned = store.prune_participants(conn, candidates, "2026-11-21T09:00:00Z")
+        assert [c.handle for c in pruned] == [
+            "inv-already-read",
+            "inv-failed",
+            "stale",
+            "unadmitted",
+        ]

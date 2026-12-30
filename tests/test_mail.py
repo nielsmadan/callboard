@@ -81,7 +81,19 @@ def test_a_reply_reaches_everyone_in_the_thread_but_the_replier(cb: Callboard) -
 def test_mail_delivers_to_active_thread_members_and_resumes_after_rejoin(
     cb: Callboard, bellhop_routes: FakeBellhop
 ) -> None:
+    bellhop_routes.respond(
+        "agents",
+        {
+            "schema_version": 1,
+            "status": "ok",
+            "warnings": [],
+            "agents": [{"agent": "enki", "configured": True, "binding": None}],
+        },
+    )
     _send(cb)
+    assert cb("prune", clock=NEXT_WEEK) == (0, "pruned 0 participants\n", "")
+    assert cb("--as", "nanna", "read", THREAD).code == 0
+    assert cb("--as", "utu", "read", THREAD).code == 0
     assert cb("prune", clock=NEXT_WEEK).code == 0
     reply = cb(
         "--as", "enki", "mail", "reply", "cb_000000000001", "update", "--json", clock=NEXT_WEEK
@@ -91,18 +103,32 @@ def test_mail_delivers_to_active_thread_members_and_resumes_after_rejoin(
 
     bellhop_routes.replay("whoami", "whoami-no-agent.json")
     assert cb("join", "nanna", "--replace-route", "sess-nanna", clock=NEXT_WEEK).code == 0
-    unread = cb("read", THREAD, "--json", clock=NEXT_WEEK)
-    assert [message["body"] for message in unread.json()["messages"]] == ["draft attached"]
+    history = cb("history", THREAD, "--json", clock=NEXT_WEEK)
+    assert [message["body"] for message in history.json()["messages"]] == [
+        "draft attached",
+        "update",
+    ]
     delivered = cb(
         "--as", "enki", "mail", "reply", "cb_000000000001", "back", "--json", clock=NEXT_WEEK
     )
     assert [r["recipient"] for r in delivered.json()["message"]["receipts"]] == ["nanna", "niels"]
 
 
-@pytest.mark.usefixtures("bellhop_routes")
-def test_mail_reply_requires_at_least_one_active_recipient(cb: Callboard) -> None:
+def test_mail_reply_requires_at_least_one_active_recipient(
+    cb: Callboard, bellhop_routes: FakeBellhop
+) -> None:
+    bellhop_routes.respond(
+        "agents",
+        {
+            "schema_version": 1,
+            "status": "ok",
+            "warnings": [],
+            "agents": [{"agent": "enki", "configured": True, "binding": None}],
+        },
+    )
     original = cb("--as", "enki", "mail", "send", "--to", "nanna", "--subject", "plan", "first")
     assert original.code == 0
+    assert cb("--as", "nanna", "read", THREAD).code == 0
     assert cb("prune", clock=NEXT_WEEK).code == 0
     reply = cb(
         "--as",
