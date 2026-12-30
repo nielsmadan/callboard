@@ -131,14 +131,23 @@ def direct_destination(
     return target, conversation_id, _parent_id(conn, direct.parent, conversation_id)
 
 
+@dataclass(frozen=True)
+class ReceiveOptions:
+    now: str | None = None
+    intake_space: bool = True
+    flag: AuditOutcome | None = None
+    intake_reserved: bool = False
+
+
+DEFAULT_RECEIVE = ReceiveOptions()
+
+
 def receive_direct(
     conn: sqlite3.Connection,
     direct: Direct,
     message_id: str,
     *,
-    intake_space: bool = True,
-    flag: AuditOutcome | None = None,
-    intake_reserved: bool = False,
+    options: ReceiveOptions = DEFAULT_RECEIVE,
 ) -> None:
     peer = direct.origin.machine
     machine = direct.recipient.partition("/")[0]
@@ -153,8 +162,8 @@ def receive_direct(
                 raise ExchangeError("rejected", "conflicting message identity", code="id_conflict")
             return
         target, conversation_id, parent = direct_destination(conn, direct)
-        if not intake_reserved:
-            reserve_intake(conn, request, peer, has_space=intake_space)
+        if not options.intake_reserved:
+            reserve_intake(conn, request, peer, has_space=options.intake_space)
         sender = add_peer_participant(
             conn,
             peer,
@@ -187,7 +196,12 @@ def receive_direct(
         ping = wanted if target.kind == "agent" else "none"
         pings = dict.fromkeys(audience.receivers, ping)
         insert_delivery(
-            conn, stored, (), pings, flag, options=DeliveryOptions(inline_allowed=False)
+            conn,
+            stored,
+            (),
+            pings,
+            options.flag,
+            options=DeliveryOptions(inline_allowed=False, away_at=options.now),
         )
         record_origin(conn, direct.origin, stored.id, digest, relay_peer=peer)
 

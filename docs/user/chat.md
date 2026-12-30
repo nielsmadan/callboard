@@ -699,10 +699,10 @@ nanna      hold  pending  -
 - Only the sender of a direct message, a group message that mentions the away handle, a thread
   reply it follows, or mail to it gets the notice. Other group traffic is held or
   suppressed the same way, without a notice. `--json` lists the away recipients in `away`.
-- Messages from paired machines are treated the same way, with timed away for incoming shared
-  group posts evaluated against the receiving machine's current time while preserving the
-  message's original timestamp. Away stays on this machine: a sender on another machine gets no
-  notice.
+- Messages from paired machines are treated the same way, with timed away for incoming paired
+  direct messages and shared group posts evaluated against the receiving machine's current time
+  while preserving the message's original timestamp. Away stays on this machine: a sender on
+  another machine gets no notice.
 - `--for` takes minutes, hours or days (`30m`, `2h`, `1d`, up to a year); `--until` takes an ISO
   8601 time with a timezone, up to a year ahead. Without either, away lasts until `back`. The
   note is optional and up to 1,000 characters. Running `away` again replaces the earlier one.
