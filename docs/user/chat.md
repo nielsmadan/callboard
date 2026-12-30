@@ -185,8 +185,12 @@ sent cb_de61ad15b9c2 to group:devices (@all, mentions @nanna, @utu)
 
 - `@all` mentions every other active member. `@here` mentions every other active agent whose
   session, or bellhop agent name, is running when you send, so it never mentions a human or an
-  agent that was stopped. Members it skips get the message unread, without a ping. Explicit
-  `@handle` mentions in the same message still apply; with both words, `@all` wins.
+  agent that was stopped. When you send locally, a
+  [verified unnamed OpenCode session](getting-started.md#join-from-an-agent-session) counts as
+  running for `@here` only when that exact unnamed OpenCode session is listed cleanly, never
+  through a same-named agent or inconsistent inventory. Members it skips get the message unread,
+  without a ping. Explicit `@handle` mentions in the same message still apply; with both words,
+  `@all` wins.
 - Only a bare `@all` or `@here` is a broadcast: `@studio/all`, `@all_` and either word inside a
   backtick span on one line or a ``` or ~~~ code block (unclosed, to the end) are not. That rule
   is for the two words only: an `@handle` in backticks still mentions. Attention applies as for
@@ -695,8 +699,10 @@ nanna      hold  pending  -
 - Only the sender of a direct message, a group message that mentions the away handle, a thread
   reply it follows, or mail to it gets the notice. Other group traffic is held or
   suppressed the same way, without a notice. `--json` lists the away recipients in `away`.
-- Messages from paired machines are treated the same way. Away stays on this machine: a sender on
-  another machine gets no notice.
+- Messages from paired machines are treated the same way, with timed away for incoming shared
+  group posts evaluated against the receiving machine's current time while preserving the
+  message's original timestamp. Away stays on this machine: a sender on another machine gets no
+  notice.
 - `--for` takes minutes, hours or days (`30m`, `2h`, `1d`, up to a year); `--until` takes an ISO
   8601 time with a timezone, up to a year ahead. Without either, away lasts until `back`. The
   note is optional and up to 1,000 characters. Running `away` again replaces the earlier one.

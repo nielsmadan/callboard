@@ -36,6 +36,7 @@ from callboard.models import (
     MessageFilter,
     Ping,
     Ringing,
+    RunningRoutes,
     SearchHit,
     SearchQuery,
     Sequenced,
@@ -211,17 +212,22 @@ def insert_message(
     return stored
 
 
+NO_RUNNING_ROUTES = RunningRoutes()
+
+
 @dataclass(frozen=True)
 class DeliveryOptions:
     inline_allowed: bool = True
     exempt_away: frozenset[str] = frozenset()
+    away_at: str | None = None
 
 
 @dataclass(frozen=True)
 class PostContext:
     flag: AuditOutcome | None = None
-    running_routes: frozenset[str] = frozenset()
+    running_routes: RunningRoutes = NO_RUNNING_ROUTES
     away_rules: tuple[AwayGroupRingRule, ...] = ()
+    away_at: str | None = None
 
 
 NO_CONTEXT = PostContext()
@@ -240,9 +246,10 @@ def insert_delivery(
     stored = insert_message(
         conn, replace(draft, flagged=True) if flag is not None else draft, attachments
     )
+    away_time = stored.created_at if options.away_at is None else options.away_at
     held = suppress_exact_opencode_holds(
         conn,
-        hold_away(pings, away_of(conn, list(pings), stored.created_at), exempt=options.exempt_away),
+        hold_away(pings, away_of(conn, list(pings), away_time), exempt=options.exempt_away),
     )
     insert_receipts(
         conn, stored, held, attached=bool(attachments), inline_allowed=options.inline_allowed
@@ -306,7 +313,7 @@ def broadcast_mentions(
     explicit: Sequence[str],
     members: Sequence[str],
     sender: str,
-    running: frozenset[str] | None,
+    running: RunningRoutes | None,
 ) -> tuple[str, ...]:
     reach = broadcast(body)
     here = running_agents(conn, members, running) if reach == "here" else frozenset()
@@ -493,17 +500,18 @@ def send_group(
         and attention_level("group", levels.get(handle)) != "mute"
     ]
     exempt = _exempt_send_recipients(conn, found, draft.sender, candidates, context.away_rules)
+    away_time = draft.created_at if context.away_at is None else context.away_at
     stored = insert_delivery(
         conn,
         replace(draft, thread_id=root),
         attachments,
         pings,
         context.flag,
-        options=DeliveryOptions(exempt_away=exempt),
+        options=DeliveryOptions(exempt_away=exempt, away_at=away_time),
     )
     insert_mentions(conn, stored.id, tagged)
     rung = audience.rung(tagged)
-    away = away_of(conn, rung, draft.created_at)
+    away = away_of(conn, rung, away_time)
     return Delivered(stored, tagged, tuple(away.values()))
 
 

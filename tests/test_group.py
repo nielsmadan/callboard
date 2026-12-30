@@ -2,6 +2,7 @@ import os
 import sqlite3
 from collections.abc import Callable, Iterator
 from contextlib import closing, contextmanager
+from dataclasses import dataclass
 from pathlib import Path
 
 import pytest
@@ -404,6 +405,491 @@ def test_at_here_still_sends_when_bellhop_cannot_list_sessions(
     assert result.err.startswith("callboard: cannot list running sessions: ")
     assert result.err.endswith("; @here mentions no one on this machine\n")
     assert _receipts() == [("nanna", "none", None), ("utu", "none", None)]
+
+
+OPENCODE_ROUTE = "ses_d3f46b477ffeeADQSrdcZDDo7w"
+
+
+def _claim_opencode(cb: Callboard, bellhop: FakeBellhop, handle: str = "oc") -> None:
+    bellhop.respond(
+        "whoami",
+        {
+            "schema_version": 1,
+            "status": "ok",
+            "warnings": [],
+            "session": {
+                "session_id": OPENCODE_ROUTE,
+                "harness": "opencode",
+                "title": None,
+                "agent": None,
+            },
+        },
+    )
+    assert cb("join", handle, "--native-session", OPENCODE_ROUTE, "--json").code == 0
+
+
+def _here_inventories(
+    bellhop: FakeBellhop,
+    sessions: list[dict[str, object]],
+    agents: list[dict[str, object]],
+    *,
+    session_warnings: tuple[str, ...] = (),
+    agent_warnings: tuple[str, ...] = (),
+) -> None:
+    bellhop.respond(
+        "sessions",
+        {
+            "schema_version": 1,
+            "status": "ok",
+            "warnings": list(session_warnings),
+            "sessions": sessions,
+        },
+    )
+    bellhop.respond(
+        "agents",
+        {
+            "schema_version": 1,
+            "status": "ok",
+            "warnings": list(agent_warnings),
+            "agents": agents,
+        },
+    )
+
+
+def _opencode_send(bellhop: FakeBellhop, route: str = OPENCODE_ROUTE) -> None:
+    bellhop.respond(
+        "send",
+        {
+            "schema_version": 1,
+            "status": "ok",
+            "warnings": [],
+            "message": {
+                "id": "bh_000000000001",
+                "key": None,
+                "sender": "enki",
+                "urgency": "idle",
+                "state": "pending",
+                "degraded_from": None,
+                "route": "opencode-plugin",
+                "detail": None,
+                "created_at": CLOCK,
+                "sent_at": None,
+                "confirmed_at": None,
+                "target": {
+                    "kind": "session",
+                    "agent": None,
+                    "session_id": route,
+                    "harness": "opencode",
+                    "title": None,
+                },
+            },
+        },
+    )
+
+
+def _oc_session(
+    *,
+    session_id: str = OPENCODE_ROUTE,
+    harness: object = "opencode",
+    agent: object = None,
+    include_agent: bool = True,
+) -> dict[str, object]:
+    entry: dict[str, object] = {
+        "session_id": session_id,
+        "harness": harness,
+        "reachable": True,
+    }
+    if include_agent:
+        entry["agent"] = agent
+    return entry
+
+
+def _nanna_session() -> dict[str, object]:
+    return {"session_id": "sess-nanna", "harness": "claude", "agent": None, "reachable": True}
+
+
+def test_at_here_counts_a_running_verified_opencode_session(
+    cb: Callboard, ringing: FakeBellhop
+) -> None:
+    _claim_opencode(cb, ringing)
+    assert cb("--as", "enki", "group", "create", "crew", "--members", "nanna,oc").code == 0
+    _here_inventories(ringing, [_oc_session()], [])
+    _opencode_send(ringing)
+    result = cb("--as", "enki", "group", "send", "crew", "@here ping")
+    assert result == (0, "sent cb_000000000001 to group:crew (@here, mentions @oc)\n", "")
+    assert rows("SELECT handle FROM mentions ORDER BY handle") == [("oc",)]
+    assert _receipts() == [("nanna", "none", None), ("oc", "idle", "pending")]
+
+
+@pytest.mark.parametrize("bound_to", [None, "s1"])
+def test_at_here_counts_verified_opencode_alongside_same_named_agent(
+    cb: Callboard, ringing: FakeBellhop, bound_to: str | None
+) -> None:
+    _claim_opencode(cb, ringing)
+    assert cb("--as", "enki", "group", "create", "crew", "--members", "nanna,oc").code == 0
+    other: dict[str, object] = {
+        "session_id": "s1",
+        "harness": "claude",
+        "agent": OPENCODE_ROUTE,
+        "reachable": True,
+    }
+    agents: list[dict[str, object]] = [
+        {
+            "agent": OPENCODE_ROUTE,
+            "configured": True,
+            "binding": (
+                {"state": "live", "session_id": bound_to, "cause": "bind", "detail": None}
+                if bound_to
+                else None
+            ),
+        }
+    ]
+    _here_inventories(ringing, [_oc_session(), *([other] if bound_to else [])], agents)
+    _opencode_send(ringing)
+    result = cb("--as", "enki", "group", "send", "crew", "@here ping")
+    assert result == (0, "sent cb_000000000001 to group:crew (@here, mentions @oc)\n", "")
+
+
+@pytest.mark.parametrize("state", ["failed", "starting"])
+def test_at_here_non_live_agent_binding_does_not_block_verified_opencode(
+    cb: Callboard, ringing: FakeBellhop, state: str
+) -> None:
+    _claim_opencode(cb, ringing)
+    assert cb("--as", "enki", "group", "create", "crew", "--members", "oc").code == 0
+    _here_inventories(
+        ringing,
+        [_oc_session()],
+        [
+            {
+                "agent": "helper",
+                "configured": True,
+                "binding": {"state": state, "session_id": OPENCODE_ROUTE},
+            }
+        ],
+    )
+    _opencode_send(ringing)
+    result = cb("--as", "enki", "group", "send", "crew", "@here ping")
+    assert result == (0, "sent cb_000000000001 to group:crew (@here, mentions @oc)\n", "")
+
+
+@pytest.mark.parametrize(
+    "warning",
+    ["cannot start the drainer: sandbox", "stopped checking routes after 5s"],
+)
+def test_at_here_benign_session_warning_still_counts_verified_opencode(
+    cb: Callboard, ringing: FakeBellhop, warning: str
+) -> None:
+    _claim_opencode(cb, ringing)
+    assert cb("--as", "enki", "group", "create", "crew", "--members", "oc").code == 0
+    _here_inventories(ringing, [_oc_session()], [], session_warnings=(warning,))
+    _opencode_send(ringing)
+    result = cb("--as", "enki", "group", "send", "crew", "@here ping")
+    assert result.code == 0
+    assert result.out == "sent cb_000000000001 to group:crew (@here, mentions @oc)\n"
+    assert result.err == f"callboard: @here: {warning}\n"
+
+
+def test_at_here_unverified_opencode_route_keeps_ordinary_matching(
+    cb: Callboard, ringing: FakeBellhop
+) -> None:
+    seed(("legacy", OPENCODE_ROUTE))
+    assert cb("--as", "enki", "group", "create", "crew", "--members", "legacy").code == 0
+    _here_inventories(
+        ringing,
+        [{"session_id": "s1", "harness": "claude", "agent": OPENCODE_ROUTE, "reachable": True}],
+        [],
+    )
+    result = cb("--as", "enki", "group", "send", "crew", "@here ping")
+    assert result == (0, "sent cb_000000000001 to group:crew (@here, mentions @legacy)\n", "")
+
+
+@dataclass(frozen=True)
+class _HereCase:
+    sessions: tuple[dict[str, object], ...]
+    agents: tuple[dict[str, object], ...] = ()
+    session_warnings: tuple[str, ...] = ()
+    agent_warnings: tuple[str, ...] = ()
+    expected_err: str = ""
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        pytest.param(
+            _HereCase(
+                (
+                    _nanna_session(),
+                    {
+                        "session_id": "s1",
+                        "harness": "claude",
+                        "agent": OPENCODE_ROUTE,
+                        "reachable": True,
+                    },
+                )
+            ),
+            id="same-string-session-agent",
+        ),
+        pytest.param(
+            _HereCase(
+                (
+                    _nanna_session(),
+                    {"session_id": "s1", "harness": "claude", "agent": None, "reachable": True},
+                ),
+                (
+                    {
+                        "agent": OPENCODE_ROUTE,
+                        "configured": True,
+                        "binding": {"state": "live", "session_id": "s1"},
+                    },
+                ),
+            ),
+            id="same-string-live-agent-alias",
+        ),
+        pytest.param(
+            _HereCase((_nanna_session(), _oc_session(agent="helper"))),
+            id="named-opencode-session",
+        ),
+        pytest.param(
+            _HereCase(
+                (_nanna_session(), _oc_session(agent=OPENCODE_ROUTE)),
+                (
+                    {
+                        "agent": OPENCODE_ROUTE,
+                        "configured": True,
+                        "binding": {"state": "live", "session_id": OPENCODE_ROUTE},
+                    },
+                ),
+            ),
+            id="same-string-named-opencode",
+        ),
+        pytest.param(
+            _HereCase((_nanna_session(), _oc_session(harness="claude"))),
+            id="mismatched-harness",
+        ),
+        pytest.param(
+            _HereCase(
+                (_nanna_session(), _oc_session()),
+                (
+                    {
+                        "agent": "helper",
+                        "configured": False,
+                        "binding": {"state": "live", "session_id": OPENCODE_ROUTE},
+                    },
+                ),
+            ),
+            id="live-agent-claim",
+        ),
+        pytest.param(
+            _HereCase(
+                (_nanna_session(), _oc_session(), _oc_session()),
+                expected_err="callboard: @here: bellhop sessions returned duplicate session ids\n",
+            ),
+            id="duplicate-opencode-session-id",
+        ),
+        pytest.param(
+            _HereCase(
+                (_nanna_session(), _nanna_session(), _oc_session()),
+                expected_err="callboard: @here: bellhop sessions returned duplicate session ids\n",
+            ),
+            id="duplicate-other-session-id",
+        ),
+        pytest.param(
+            _HereCase(
+                (_nanna_session(), _oc_session()),
+                session_warnings=("incomplete snapshot",),
+                expected_err="callboard: @here: incomplete snapshot\n",
+            ),
+            id="incomplete-sessions-warning",
+        ),
+        pytest.param(
+            _HereCase(
+                (_nanna_session(), _oc_session(include_agent=False)),
+                expected_err="callboard: @here: bellhop sessions returned an invalid session\n",
+            ),
+            id="missing-agent-field",
+        ),
+        pytest.param(
+            _HereCase(
+                (_nanna_session(), _oc_session(agent=123)),
+                expected_err="callboard: @here: bellhop sessions returned an invalid session\n",
+            ),
+            id="non-string-agent-field",
+        ),
+        pytest.param(
+            _HereCase(
+                (_nanna_session(), _oc_session(agent="")),
+                expected_err="callboard: @here: bellhop sessions returned an invalid session\n",
+            ),
+            id="empty-agent-field",
+        ),
+        pytest.param(
+            _HereCase(
+                (_nanna_session(), _oc_session()),
+                agent_warnings=("incomplete discovery",),
+                expected_err=(
+                    "callboard: @here: cannot list bellhop agents:"
+                    " incomplete bellhop agents inventory; incomplete discovery\n"
+                ),
+            ),
+            id="incomplete-agents-warning",
+        ),
+        pytest.param(
+            _HereCase(
+                (_nanna_session(), _oc_session()),
+                (
+                    {"agent": "dup", "configured": True, "binding": None},
+                    {"agent": "dup", "configured": True, "binding": None},
+                ),
+                expected_err="callboard: @here: bellhop agents returned duplicate names\n",
+            ),
+            id="duplicate-agent-names",
+        ),
+        pytest.param(
+            _HereCase(
+                (_nanna_session(), _oc_session()),
+                ({"agent": "ghost", "configured": False, "binding": None},),
+                expected_err=(
+                    "callboard: @here: bellhop agents returned an unconfigured agent"
+                    " without a binding\n"
+                ),
+            ),
+            id="unconfigured-unbound-agent",
+        ),
+        pytest.param(
+            _HereCase(
+                (_nanna_session(), _oc_session()),
+                ({"agent": "helper", "configured": True, "binding": {"state": "starting"}},),
+                expected_err=(
+                    "callboard: @here: bellhop agents returned a binding without session_id\n"
+                ),
+            ),
+            id="starting-missing-session-id",
+        ),
+        pytest.param(
+            _HereCase(
+                (_nanna_session(), _oc_session()),
+                (
+                    {
+                        "agent": "helper",
+                        "configured": True,
+                        "binding": {"state": "starting", "session_id": ""},
+                    },
+                ),
+                expected_err="callboard: @here: bellhop agents returned an invalid session\n",
+            ),
+            id="starting-empty-session-id",
+        ),
+    ],
+)
+def test_at_here_skips_exact_opencode_on_collision_mismatch_or_inconsistent_evidence(
+    cb: Callboard, ringing: FakeBellhop, case: _HereCase
+) -> None:
+    _claim_opencode(cb, ringing)
+    assert cb("--as", "enki", "group", "create", "crew", "--members", "nanna,oc").code == 0
+    _here_inventories(
+        ringing,
+        list(case.sessions),
+        list(case.agents),
+        session_warnings=case.session_warnings,
+        agent_warnings=case.agent_warnings,
+    )
+    result = cb("--as", "enki", "group", "send", "crew", "@here ping")
+    assert result.code == 0
+    assert result.out == "sent cb_000000000001 to group:crew (@here, mentions @nanna)\n"
+    assert rows("SELECT handle FROM mentions ORDER BY handle") == [("nanna",)]
+    assert _receipts() == [("nanna", "idle", "pending"), ("oc", "none", None)]
+    assert result.err == case.expected_err
+
+
+def test_at_here_skips_exact_opencode_when_agents_inventory_fails_but_keeps_ordinary_route(
+    cb: Callboard, ringing: FakeBellhop
+) -> None:
+    _claim_opencode(cb, ringing)
+    assert cb("--as", "enki", "group", "create", "crew", "--members", "nanna,oc").code == 0
+    ringing.respond(
+        "sessions",
+        {
+            "schema_version": 1,
+            "status": "ok",
+            "warnings": [],
+            "sessions": [_nanna_session(), _oc_session()],
+        },
+    )
+    ringing.respond("agents", BELLHOP_ERROR)
+    result = cb("--as", "enki", "group", "send", "crew", "@here ping")
+    assert result.code == 0
+    assert result.out == "sent cb_000000000001 to group:crew (@here, mentions @nanna)\n"
+    assert result.err == "callboard: @here: cannot list bellhop agents: bellhop agents: boom\n"
+    assert _receipts() == [("nanna", "idle", "pending"), ("oc", "none", None)]
+
+
+@pytest.mark.parametrize("failing", ["sessions", "agents"])
+def test_at_here_skips_exact_opencode_on_nonzero_exit_despite_ok_status(
+    cb: Callboard, ringing: FakeBellhop, monkeypatch: pytest.MonkeyPatch, failing: str
+) -> None:
+    _claim_opencode(cb, ringing)
+    seed(("lex", "scribe"))
+    assert cb("--as", "enki", "group", "create", "crew", "--members", "nanna,lex,oc").code == 0
+    _here_inventories(
+        ringing,
+        [
+            _nanna_session(),
+            {"session_id": "s-lex", "harness": "claude", "agent": None, "reachable": True},
+            _oc_session(),
+        ],
+        [
+            {
+                "agent": "scribe",
+                "configured": False,
+                "binding": {
+                    "state": "live",
+                    "session_id": "s-lex",
+                    "cause": "bind",
+                    "detail": None,
+                },
+            }
+        ],
+    )
+    monkeypatch.setenv(f"FAKE_BELLHOP_{failing.upper()}_EXIT", "1")
+    result = cb("--as", "enki", "group", "send", "crew", "@here ping")
+    assert result.code == 0
+    assert result.out == "sent cb_000000000001 to group:crew (@here, mentions @lex, @nanna)\n"
+    assert result.err == (f"callboard: @here: bellhop {failing} exited 1 despite an ok response\n")
+    assert _receipts() == [
+        ("lex", "idle", "pending"),
+        ("nanna", "idle", "pending"),
+        ("oc", "none", None),
+    ]
+
+
+def test_at_here_legacy_sessions_fallback_verifies_exact_opencode_when_clean_and_skips_when_dirty(
+    cb: Callboard, ringing: FakeBellhop, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _claim_opencode(cb, ringing)
+    assert cb("--as", "enki", "group", "create", "crew", "--members", "nanna,oc").code == 0
+    monkeypatch.setenv("FAKE_BELLHOP_LEGACY_SESSIONS", "1")
+    _here_inventories(ringing, [_oc_session()], [])
+    _opencode_send(ringing)
+    clean = cb("--as", "enki", "group", "send", "crew", "@here clean legacy")
+    assert clean == (0, "sent cb_000000000001 to group:crew (@here, mentions @oc)\n", "")
+    assert _session_calls(ringing) == [
+        ["sessions", "--json", "--no-probe"],
+        ["sessions", "--json"],
+    ]
+
+    _here_inventories(
+        ringing,
+        [_nanna_session(), _oc_session()],
+        [],
+        session_warnings=("incomplete snapshot",),
+    )
+    ringing.replay("send", "send-confirmed.json")
+    dirty = cb("--as", "enki", "group", "send", "crew", "@here dirty legacy")
+    assert dirty == (
+        0,
+        "sent cb_000000000002 to group:crew (@here, mentions @nanna)\n",
+        "callboard: @here: unfiltered bellhop sessions: incomplete snapshot\n",
+    )
 
 
 @pytest.mark.usefixtures("crew")

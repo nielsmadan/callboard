@@ -928,13 +928,14 @@ def _publish(
         )
         for handle in recipients
     }
+    away_time = draft.created_at if context.away_at is None else context.away_at
     stored = insert_delivery(
         conn,
         replace(draft, group_position=order, thread_id=root),
         (),
         pings,
         context.flag,
-        options=DeliveryOptions(inline_allowed=not remote_author),
+        options=DeliveryOptions(inline_allowed=not remote_author, away_at=away_time),
     )
     remember_post(conn, stored.id, group.key.id, order)
     record_origin(
@@ -947,7 +948,7 @@ def _publish(
     admit_post(conn, stored.id, handles)
     insert_mentions(conn, stored.id, tagged)
     _fan_out(conn, group, post, stored, handles, tagged)
-    away = away_of(conn, audience.rung(tagged), draft.created_at)
+    away = away_of(conn, audience.rung(tagged), away_time)
     return Delivered(stored, tagged, tuple(away.values()))
 
 
@@ -1324,7 +1325,7 @@ def _receive_post(
         receiver.local_id, group.conversation_id, post.sender, post.body, parent, post.created_at
     )
     try:
-        _publish(conn, group, post, draft, digest, PostContext(receiver.flag))
+        _publish(conn, group, post, draft, digest, PostContext(receiver.flag, away_at=receiver.now))
     except ExchangeError as error:
         raise _rejected("message_limit") from error
 
@@ -1445,7 +1446,7 @@ def _receive_event(conn: sqlite3.Connection, event: GroupEvent, receiver: GroupR
     else:
         message_id = _insert_replica(conn, event, group, receiver, parent)
     admit_post(conn, message_id, {recipient: event.admission})
-    _replica_receipt(conn, message_id, event, recipient)
+    _replica_receipt(conn, message_id, event, recipient, now=receiver.now)
 
 
 def _accept_copy(
@@ -1494,7 +1495,12 @@ def _insert_replica(
 
 
 def _replica_receipt(
-    conn: sqlite3.Connection, message_id: str, event: GroupEvent, recipient: str
+    conn: sqlite3.Connection,
+    message_id: str,
+    event: GroupEvent,
+    recipient: str,
+    *,
+    now: str,
 ) -> None:
     stored = message(conn, message_id)
     target = participant(conn, recipient)
@@ -1523,7 +1529,7 @@ def _replica_receipt(
     if recipient not in audience.receivers:
         return
     held = suppress_exact_opencode_holds(
-        conn, hold_away({recipient: ping}, away_of(conn, [recipient], stored.created_at))
+        conn, hold_away({recipient: ping}, away_of(conn, [recipient], now))
     )
     insert_receipts(conn, stored, held, attached=False, inline_allowed=False)
     if stored.flagged:

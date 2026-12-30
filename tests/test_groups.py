@@ -2157,6 +2157,337 @@ def test_away_holds_rings_of_federated_posts_and_direct_messages(
     assert rings == [["send", "studio-route", "--urgency", "hold"]] * 2
 
 
+OPENCODE_HOME_ROUTE = "ses_d3f46b477ffeeADQSrdcZDDo7w"
+OPENCODE_REPLICA_ROUTE = "ses_a1b2c3d4e5f6g7h8i9j0k1l2m3n4"
+
+
+def _with_clock(network: Network, machine: Machine, clock_box: list[str]) -> Machine:
+    shifted = replace(machine, runtime=replace(machine.runtime, clock=lambda: clock_box[0]))
+    network.nodes[machine.name] = shifted
+    return shifted
+
+
+def _join_exact_opencode(machine: Machine, handle: str, route: str) -> None:
+    whoami_file = Path(machine.runtime.env["HOME"]) / f"whoami-{handle}.json"
+    whoami_file.write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "status": "ok",
+                "warnings": [],
+                "session": {
+                    "session_id": route,
+                    "harness": "opencode",
+                    "title": None,
+                    "agent": None,
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    joined = replace(
+        machine,
+        runtime=replace(
+            machine.runtime,
+            env={**machine.runtime.env, "FAKE_BELLHOP_WHOAMI": str(whoami_file)},
+        ),
+    )
+    joined.ok("join", handle, "--native-session", route)
+
+
+def _write_opencode_send_fixture(machine: Machine, route: str) -> Machine:
+    send_file = Path(machine.runtime.env["HOME"]) / f"send-{route}.json"
+    send_file.write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "status": "ok",
+                "warnings": [],
+                "message": {
+                    "id": "bh_000000000001",
+                    "key": None,
+                    "sender": "callboard",
+                    "urgency": "idle",
+                    "state": "confirmed",
+                    "degraded_from": None,
+                    "route": "opencode-plugin",
+                    "detail": None,
+                    "created_at": CLOCK,
+                    "sent_at": CLOCK,
+                    "confirmed_at": CLOCK,
+                    "target": {
+                        "kind": "session",
+                        "agent": None,
+                        "session_id": route,
+                        "harness": "opencode",
+                        "title": None,
+                    },
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    return replace(
+        machine,
+        runtime=replace(
+            machine.runtime,
+            env={**machine.runtime.env, "FAKE_BELLHOP_SEND": str(send_file)},
+        ),
+    )
+
+
+def test_home_shared_post_evaluates_timed_away_against_receiver_clock_when_expired_in_transit(
+    nodes: tuple[Network, Machine, Machine, Machine],
+) -> None:
+    network, home, studio, _ = nodes
+    home_clock = ["2026-11-15T12:00:00Z"]
+    studio_clock = ["2026-11-15T12:00:00Z"]
+    home = _with_clock(network, home, home_clock)
+    studio = _with_clock(network, studio, studio_clock)
+    home.join("lee", "lee-route")
+    _join_exact_opencode(home, "oc", OPENCODE_HOME_ROUTE)
+    _create(home, "lee", "oc", "studio/sam")
+    home.ok("federation", "sync")
+
+    home.as_("lee", "away", "restarting", "--until", "2026-11-15T12:30:00Z")
+    home.as_("oc", "away", "restarting", "--until", "2026-11-15T12:30:00Z")
+
+    studio_clock[0] = "2026-11-15T12:10:00Z"
+    studio.as_("sam", "group", "send", "laptop/ops", "@laptop/lee @laptop/oc delayed check")
+
+    home_clock[0] = "2026-11-15T12:45:00Z"
+    studio.ok("federation", "sync")
+
+    assert home.rows(
+        "SELECT m.created_at, gp.position > 0 FROM messages AS m"
+        " JOIN group_posts AS gp ON gp.message_id = m.id WHERE m.body = ?",
+        "@laptop/lee @laptop/oc delayed check",
+    ) == [("2026-11-15T12:10:00Z", 1)]
+    assert home.rows(
+        "SELECT r.recipient, r.ping, r.ping_state FROM receipts AS r"
+        " JOIN messages AS m ON m.id = r.message_id"
+        " WHERE m.body = ? AND r.recipient IN ('lee', 'oc') ORDER BY r.recipient",
+        "@laptop/lee @laptop/oc delayed check",
+    ) == [("lee", "idle", "pending"), ("oc", "idle", "pending")]
+
+    before = len(_bellhop_argv(home))
+    oc_ready_home = _write_opencode_send_fixture(home, OPENCODE_HOME_ROUTE)
+    assert oc_ready_home.ok("federation", "sync")["notifications"] == 2
+    sends = [argv for argv in _bellhop_argv(home)[before:] if argv[0] == "send"]
+    by_target = {argv[-1] if argv[1] == "--session-only" else argv[1]: argv for argv in sends}
+    assert sorted(by_target) == ["lee-route", OPENCODE_HOME_ROUTE]
+    assert "--session-only" not in by_target["lee-route"]
+    assert by_target["lee-route"][by_target["lee-route"].index("--urgency") + 1] == "idle"
+    assert by_target[OPENCODE_HOME_ROUTE][1] == "--session-only"
+    assert (
+        by_target[OPENCODE_HOME_ROUTE][by_target[OPENCODE_HOME_ROUTE].index("--urgency") + 1]
+        == "idle"
+    )
+
+
+def test_home_shared_post_holds_or_suppresses_when_receiver_still_away_despite_ahead_author_clock(
+    nodes: tuple[Network, Machine, Machine, Machine],
+) -> None:
+    network, home, studio, _ = nodes
+    home_clock = ["2026-11-15T12:00:00Z"]
+    studio_clock = ["2026-11-15T12:00:00Z"]
+    home = _with_clock(network, home, home_clock)
+    studio = _with_clock(network, studio, studio_clock)
+    home.join("lee", "lee-route")
+    _join_exact_opencode(home, "oc", OPENCODE_HOME_ROUTE)
+    studio.join("hum")
+    studio.ok("federation", "sync")
+    home.ok("federation", "sync")
+    _create(home, "lee", "oc", "studio/sam", "studio/hum")
+    home.ok("federation", "sync")
+    home.config.write_text(
+        home.config.read_text(encoding="utf-8")
+        + '\n\n[[away.allow_group_rings]]\nsender = "hum"\ngroup = "ops"\nrecipient = "lee"\n',
+        encoding="utf-8",
+    )
+
+    home.as_("lee", "away", "upgrading", "--until", "2026-11-15T12:30:00Z")
+    home.as_("oc", "away", "upgrading", "--until", "2026-11-15T12:30:00Z")
+
+    studio_clock[0] = "2026-11-15T12:40:00Z"
+    studio.as_("hum", "group", "send", "laptop/ops", "@laptop/lee @laptop/oc skewed check", "--now")
+
+    home_clock[0] = "2026-11-15T12:05:00Z"
+    studio.ok("federation", "sync")
+
+    assert home.rows(
+        "SELECT m.created_at, gp.position > 0 FROM messages AS m"
+        " JOIN group_posts AS gp ON gp.message_id = m.id WHERE m.body = ?",
+        "@laptop/lee @laptop/oc skewed check",
+    ) == [("2026-11-15T12:40:00Z", 1)]
+    assert home.rows(
+        "SELECT r.recipient, r.ping, r.ping_state FROM receipts AS r"
+        " JOIN messages AS m ON m.id = r.message_id"
+        " WHERE m.body = ? AND r.recipient IN ('lee', 'oc') ORDER BY r.recipient",
+        "@laptop/lee @laptop/oc skewed check",
+    ) == [("lee", "hold", "pending"), ("oc", "none", None)]
+
+
+def test_replica_receipt_evaluates_timed_away_against_receiver_clock_when_expired_in_transit(
+    nodes: tuple[Network, Machine, Machine, Machine],
+) -> None:
+    network, home, studio, _ = nodes
+    home_clock = ["2026-11-15T12:00:00Z"]
+    studio_clock = ["2026-11-15T12:00:00Z"]
+    home = _with_clock(network, home, home_clock)
+    studio = _with_clock(network, studio, studio_clock)
+    _join_exact_opencode(studio, "oc", OPENCODE_REPLICA_ROUTE)
+    studio.ok("federation", "sync")
+    home.ok("federation", "sync")
+    _create(home, "studio/sam", "studio/oc")
+    home.ok("federation", "sync")
+
+    studio.as_("sam", "away", "restarting", "--until", "2026-11-15T12:30:00Z")
+    studio.as_("oc", "away", "restarting", "--until", "2026-11-15T12:30:00Z")
+
+    home_clock[0] = "2026-11-15T12:10:00Z"
+    _send(home, "@studio/sam @studio/oc delayed replica check")
+
+    studio_clock[0] = "2026-11-15T12:45:00Z"
+    home.ok("federation", "sync")
+
+    assert studio.rows(
+        "SELECT m.created_at, gp.position > 0 FROM messages AS m"
+        " JOIN group_posts AS gp ON gp.message_id = m.id WHERE m.body = ?",
+        "@studio/sam @studio/oc delayed replica check",
+    ) == [("2026-11-15T12:10:00Z", 1)]
+    assert studio.rows(
+        "SELECT r.recipient, r.ping, r.ping_state FROM receipts AS r"
+        " JOIN messages AS m ON m.id = r.message_id"
+        " WHERE m.body = ? AND r.recipient IN ('oc', 'sam') ORDER BY r.recipient",
+        "@studio/sam @studio/oc delayed replica check",
+    ) == [("oc", "idle", "pending"), ("sam", "idle", "pending")]
+
+    before = len(_bellhop_argv(studio))
+    oc_ready_studio = _write_opencode_send_fixture(studio, OPENCODE_REPLICA_ROUTE)
+    assert oc_ready_studio.ok("federation", "sync")["notifications"] == 2
+    sends = [argv for argv in _bellhop_argv(studio)[before:] if argv[0] == "send"]
+    by_target = {argv[-1] if argv[1] == "--session-only" else argv[1]: argv for argv in sends}
+    assert sorted(by_target) == [OPENCODE_REPLICA_ROUTE, "studio-route"]
+    assert by_target[OPENCODE_REPLICA_ROUTE][1] == "--session-only"
+    assert (
+        by_target[OPENCODE_REPLICA_ROUTE][by_target[OPENCODE_REPLICA_ROUTE].index("--urgency") + 1]
+        == "idle"
+    )
+    assert "--session-only" not in by_target["studio-route"]
+    assert by_target["studio-route"][by_target["studio-route"].index("--urgency") + 1] == "idle"
+
+
+def test_replica_receipt_holds_or_suppresses_when_receiver_still_away_despite_ahead_author_clock(
+    nodes: tuple[Network, Machine, Machine, Machine],
+) -> None:
+    network, home, studio, _ = nodes
+    home_clock = ["2026-11-15T12:00:00Z"]
+    studio_clock = ["2026-11-15T12:00:00Z"]
+    home = _with_clock(network, home, home_clock)
+    studio = _with_clock(network, studio, studio_clock)
+    _join_exact_opencode(studio, "oc", OPENCODE_REPLICA_ROUTE)
+    studio.ok("federation", "sync")
+    home.ok("federation", "sync")
+    _create(home, "studio/sam", "studio/oc")
+    home.ok("federation", "sync")
+
+    studio.as_("sam", "away", "upgrading", "--until", "2026-11-15T12:30:00Z")
+    studio.as_("oc", "away", "upgrading", "--until", "2026-11-15T12:30:00Z")
+
+    home_clock[0] = "2026-11-15T12:40:00Z"
+    _send(home, "@studio/sam @studio/oc skewed replica check", "--now")
+
+    studio_clock[0] = "2026-11-15T12:05:00Z"
+    home.ok("federation", "sync")
+
+    assert studio.rows(
+        "SELECT m.created_at, gp.position > 0 FROM messages AS m"
+        " JOIN group_posts AS gp ON gp.message_id = m.id WHERE m.body = ?",
+        "@studio/sam @studio/oc skewed replica check",
+    ) == [("2026-11-15T12:40:00Z", 1)]
+    assert studio.rows(
+        "SELECT r.recipient, r.ping, r.ping_state FROM receipts AS r"
+        " JOIN messages AS m ON m.id = r.message_id"
+        " WHERE m.body = ? AND r.recipient IN ('oc', 'sam') ORDER BY r.recipient",
+        "@studio/sam @studio/oc skewed replica check",
+    ) == [("oc", "none", None), ("sam", "hold", "pending")]
+
+
+def test_shared_group_at_here_verifies_exact_opencode_for_local_author_and_keeps_remote_routes_none(
+    nodes: tuple[Network, Machine, Machine, Machine],
+) -> None:
+    _, home, studio, _ = nodes
+    home.join("lee", "lee-route")
+    _join_exact_opencode(home, "oc", OPENCODE_HOME_ROUTE)
+    _create(home, "lee", "oc", "studio/sam")
+    home.ok("federation", "sync")
+
+    Path(home.runtime.env["FAKE_BELLHOP_SESSIONS"]).write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "status": "ok",
+                "warnings": [],
+                "sessions": [
+                    {
+                        "session_id": "lee-route",
+                        "harness": "claude",
+                        "agent": None,
+                        "reachable": True,
+                    },
+                    {
+                        "session_id": "other-session",
+                        "harness": "claude",
+                        "agent": OPENCODE_HOME_ROUTE,
+                        "reachable": True,
+                    },
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    Path(home.runtime.env["FAKE_BELLHOP_AGENTS"]).write_text(
+        json.dumps({"schema_version": 1, "status": "ok", "warnings": [], "agents": []}),
+        encoding="utf-8",
+    )
+    _send(home, "@here collision check")
+    assert _mentioned(home, "@here collision check") == [("lee",), ("studio/sam",)]
+
+    Path(home.runtime.env["FAKE_BELLHOP_SESSIONS"]).write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "status": "ok",
+                "warnings": [],
+                "sessions": [
+                    {
+                        "session_id": "lee-route",
+                        "harness": "claude",
+                        "agent": None,
+                        "reachable": True,
+                    },
+                    {
+                        "session_id": OPENCODE_HOME_ROUTE,
+                        "harness": "opencode",
+                        "agent": None,
+                        "reachable": True,
+                    },
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    _send(home, "@here positive control")
+    assert _mentioned(home, "@here positive control") == [("lee",), ("oc",), ("studio/sam",)]
+
+    before = len(_bellhop_commands(home))
+    _send(studio, "@here from remote", group="laptop/ops")
+    studio.ok("federation", "sync")
+    assert "sessions" not in _bellhop_commands(home)[before:]
+    assert _mentioned(home, "@here from remote") == [("lee",), ("oc",), ("sam",)]
+
+
 def test_thread_replies_reach_only_followers_on_every_machine(
     nodes: tuple[Network, Machine, Machine, Machine],
 ) -> None:

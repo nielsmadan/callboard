@@ -22,6 +22,7 @@ from callboard.models import (
     ParticipantKind,
     Ping,
     RosterEntry,
+    RunningRoutes,
     WaitingRing,
     rebinds,
     waiting_rings,
@@ -1665,20 +1666,27 @@ def participants_with_route(
 
 
 def running_agents(
-    conn: sqlite3.Connection, handles: Sequence[str], routes: frozenset[str] | None
+    conn: sqlite3.Connection, handles: Sequence[str], routes: RunningRoutes | None
 ) -> frozenset[str]:
     rows = conn.execute(
-        "SELECT handle FROM participants WHERE kind = 'agent'"
+        "SELECT handle, peer, route FROM participants WHERE kind = 'agent'"
         " AND handle IN (SELECT value FROM json_each(:handles))"
-        " AND (peer IS NOT NULL OR route IS NOT NULL"
-        " AND (:unseen OR route IN (SELECT value FROM json_each(:routes))))",
-        {
-            "handles": json.dumps(list(handles)),
-            "unseen": routes is None,
-            "routes": json.dumps(sorted(routes or ())),
-        },
+        " AND (peer IS NOT NULL OR route IS NOT NULL)",
+        {"handles": json.dumps(list(handles))},
+    ).fetchall()
+    if routes is None:
+        return frozenset(row["handle"] for row in rows)
+    exact = exact_opencode_handles(conn, [row["handle"] for row in rows if row["peer"] is None])
+    return frozenset(
+        row["handle"]
+        for row in rows
+        if row["peer"] is not None
+        or (
+            row["route"] in routes.exact_opencode
+            if row["handle"] in exact
+            else row["route"] in routes.routes
+        )
     )
-    return frozenset(row["handle"] for row in rows)
 
 
 def record_agent_activity(conn: sqlite3.Connection, handle: str, now: str) -> bool:
