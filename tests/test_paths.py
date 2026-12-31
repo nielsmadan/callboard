@@ -1,6 +1,7 @@
 import os
 import subprocess
 import sys
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
@@ -157,3 +158,101 @@ def test_installer_path_checks_macos_acl_permissions(
         error = PermissionError if is_directory else CallboardError
         with pytest.raises(error, match=r"untrusted .* 'installed'"):
             check_path(path, trusted_install_uids=trusted_uids)
+
+
+def _track_descriptors(
+    monkeypatch: pytest.MonkeyPatch, on_close: Callable[[os.stat_result], None] = lambda _info: None
+) -> list[int]:
+    live: list[int] = []
+    real_open, real_close = os.open, os.close
+
+    def tracked_open(
+        path: str | Path, flags: int, mode: int = 0o777, *, dir_fd: int | None = None
+    ) -> int:
+        fd = real_open(path, flags, mode, dir_fd=dir_fd)
+        live.append(fd)
+        return fd
+
+    def tracked_close(fd: int) -> None:
+        info = os.fstat(fd)
+        real_close(fd)
+        live.remove(fd)
+        on_close(info)
+
+    monkeypatch.setattr(os, "open", tracked_open)
+    monkeypatch.setattr(os, "close", tracked_close)
+    return live
+
+
+def _stop_after_closing(directory: Path) -> Callable[[os.stat_result], None]:
+    target = directory.stat()
+
+    def stop(info: os.stat_result) -> None:
+        if os.path.samestat(info, target):
+            raise SystemExit(0)
+
+    return stop
+
+
+def test_directory_walk_keeps_a_stop_raised_after_closing_a_parent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    parent = tmp_path.resolve() / "parent"
+    child = parent / "child"
+    child.mkdir(parents=True)
+    live = _track_descriptors(monkeypatch, _stop_after_closing(parent))
+
+    with pytest.raises(SystemExit) as stopped, checked_directory(child):
+        pytest.fail("the walk continued after the stop")
+
+    assert stopped.value.code == 0
+    assert live == []
+
+
+@pytest.mark.parametrize("step", ["child", "parent-link", "absolute-link"])
+def test_executable_walk_keeps_a_stop_raised_after_closing_a_parent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, step: str
+) -> None:
+    root = tmp_path.resolve()
+    parent, release = root / "parent", root / "release"
+    (parent / "child").mkdir(parents=True)
+    release.mkdir()
+    (parent / "parent-link").symlink_to("../release")
+    (parent / "absolute-link").symlink_to(release)
+    live = _track_descriptors(monkeypatch, _stop_after_closing(parent))
+
+    with pytest.raises(SystemExit) as stopped:
+        checked_executable_directory(parent / step)
+
+    assert stopped.value.code == 0
+    assert live == []
+
+
+def test_directory_walk_closes_its_descriptors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    directory = tmp_path.resolve()
+    live = _track_descriptors(monkeypatch)
+
+    with checked_directory(directory) as fd:
+        assert live == [fd]
+        assert os.path.samestat(os.fstat(fd), directory.stat())
+
+    assert live == []
+
+
+def test_refused_directory_walk_closes_its_descriptors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    refused = tmp_path.resolve() / "refused"
+    refused.mkdir()
+    refused.chmod(0o777)
+    live = _track_descriptors(monkeypatch)
+
+    with (
+        pytest.raises(PermissionError, match="untrusted directory component 'refused'"),
+        checked_directory(refused),
+    ):
+        pytest.fail("a writable directory was accepted")
+
+    assert live == []
