@@ -504,13 +504,17 @@ def test_sync_rejects_an_unknown_peer_and_as_flag(cb: Callboard) -> None:
         ("federation", "--as", "alex", "sync"),
         ("federation", "sync", "--as", "alex"),
         ("federation", "service", "launchd", "--program=/x", "--bellhop=/x", "--as", "alex"),
-        ("federation", "worker", "--config=/x", "--store=/x", "--bellhop=/x", "--as", "alex"),
         ("federation", "receive", "peer", "--config=/x", "--store=/x", "--as", "alex"),
         ("federation", "authorized-key", "peer", "--public-key=/x", "--program=/x", "--as=x"),
     ],
 )
 def test_federation_refuses_as_in_any_position(cb: Callboard, argv: tuple[str, ...]) -> None:
     assert cb(*argv) == (2, "", "callboard: federation does not take --as\n")
+
+
+def test_federation_worker_refuses_as_with_the_time(cb: Callboard) -> None:
+    argv = ("federation", "worker", "--config=/x", "--store=/x", "--bellhop=/x", "--as", "alex")
+    assert cb(*argv) == (2, "", f"callboard: {CLOCK} federation does not take --as\n")
 
 
 def test_receiver_reads_only_own_roster_from_the_explicit_store(

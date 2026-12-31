@@ -937,6 +937,10 @@ def private_operation(argv: Sequence[str]) -> tuple[str, ...] | None:
     return _operation(argv, PRIVATE_COMMANDS)
 
 
+def worker_requested(argv: Sequence[str]) -> bool:
+    return _operation(argv, (("federation", "worker"),)) is not None
+
+
 def parse(argv: Sequence[str]) -> argparse.Namespace:
     if not all(_utf8(argument) for argument in argv):
         raise CallboardError("an argument is not valid UTF-8 text", code="usage")

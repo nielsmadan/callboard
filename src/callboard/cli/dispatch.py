@@ -22,6 +22,7 @@ from callboard.cli.parsing import (
     parse,
     private_operation,
     reclaim_inspection,
+    worker_requested,
 )
 from callboard.cli.presentation import report_error
 from callboard.cli.reading import (
@@ -179,6 +180,7 @@ def run(argv: Sequence[str], runtime: Runtime) -> int:
         fields = command_fields(command, argv, runtime.env, outcome, time.monotonic() - started)
         runtime.trace("command", **fields)
     if isinstance(outcome, CallboardError):
-        report_error(outcome, json_mode=json_requested(argv))
+        stamp = runtime.clock() if worker_requested(argv) else None
+        report_error(outcome, json_mode=json_requested(argv), stamp=stamp)
         return outcome.exit_code
     return outcome

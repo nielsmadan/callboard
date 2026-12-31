@@ -174,6 +174,19 @@ If Bellhop uses a custom runtime directory, set `BELLHOP_RUNTIME_DIR` to its abs
 path before rendering either service. Use a path with no `..` components or control
 characters. Render the definition again if that path changes.
 
+### Worker diagnostics
+
+Every line the running worker writes to standard error starts with `callboard:` and the
+UTC time. An error from the service's launcher, before the worker starts, has no time.
+
+When a peer's directory refresh fails, the worker reports the first failure and every
+changed error at once. While the same error continues, it repeats the line every 15
+minutes with the time the outage began, so a rotated log still shows it. The next
+successful refresh reports the recovery, and a later failure is reported at once. Each
+peer is tracked separately. A restart, or a change to the peer's configuration, starts
+that tracking afresh. When the service definition enables the system log, as the macOS
+LaunchAgent does, these directory reports also go there.
+
 ### macOS LaunchAgent
 
 Create the user agent definition and inspect it before bootstrapping it in your GUI
