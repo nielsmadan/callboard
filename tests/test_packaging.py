@@ -59,6 +59,9 @@ def test_the_sdist_carries_the_skill_and_the_docs(dist: Path) -> None:
         "helpers/camlock/pyproject.toml",
         "helpers/camlock/LICENSE",
         "helpers/camlock/src/callboard_camlock/cli.py",
+        "helpers/skill/pyproject.toml",
+        "helpers/skill/LICENSE",
+        "helpers/skill/src/callboard_skill/cli.py",
     } <= names
 
 
@@ -180,3 +183,95 @@ def test_helper_source_archive_builds_an_installable_wheel(
         timeout=60,
     )
     assert verified.returncode == 0, verified.stderr
+
+
+def _checked(*argv: str | Path, home: Path | None = None) -> str:
+    environment = ENVIRONMENT if home is None else {"HOME": str(home), "PATH": os.defpath}
+    done = subprocess.run(
+        [str(word) for word in argv],
+        env=environment,
+        check=False,
+        capture_output=True,
+        text=True,
+        timeout=300,
+    )
+    assert done.returncode == 0, done.stderr
+    return done.stdout
+
+
+def _uv() -> str:
+    uv = shutil.which("uv", path=ENVIRONMENT.get("PATH"))
+    assert uv is not None
+    return uv
+
+
+def _environment(path: Path, *wheels: Path) -> Path:
+    _checked(_uv(), "venv", "--quiet", "--python", "3.13", path)
+    _checked(_uv(), "pip", "install", "--quiet", "--python", path / "bin" / "python", *wheels)
+    return path
+
+
+@pytest.fixture(scope="module")
+def source_tree(dist: Path, tmp_path_factory: pytest.TempPathFactory) -> Path:
+    work = tmp_path_factory.mktemp("source")
+    (sdist,) = dist.glob("callboard-*.tar.gz")
+    with tarfile.open(sdist) as archive:
+        archive.extractall(work, filter="data")
+    (source,) = work.iterdir()
+    return source
+
+
+@pytest.fixture(scope="module")
+def skill_wheel(source_tree: Path, tmp_path_factory: pytest.TempPathFactory) -> Path:
+    out = tmp_path_factory.mktemp("skill-wheel")
+    _checked(_uv(), "build", "--wheel", "--out-dir", out, source_tree / "helpers" / "skill")
+    (wheel,) = out.glob("callboard_skill-*.whl")
+    return wheel
+
+
+def test_the_skill_installer_wheel_needs_only_flyrail(skill_wheel: Path) -> None:
+    with zipfile.ZipFile(skill_wheel) as archive:
+        (metadata,) = [name for name in archive.namelist() if name.endswith(".dist-info/METADATA")]
+        parsed = message_from_bytes(archive.read(metadata))
+        assert parsed.get_all("Requires-Dist") == ["pyflyrail<0.8,>=0.7.0"]
+        assert [name for name in archive.namelist() if name.endswith("SKILL.md")] == []
+
+
+def test_the_installed_skill_follows_the_callboard_beside_it(
+    dist: Path, source_tree: Path, skill_wheel: Path, tmp_path: Path
+) -> None:
+    (wheel,) = dist.glob("callboard-*.whl")
+    environment = _environment(tmp_path / "venv", wheel, skill_wheel)
+    command = environment / "bin" / "callboard-skill"
+    home = tmp_path / "home"
+    skills = home / ".claude" / "skills"
+    installed = skills / "callboard" / "SKILL.md"
+    _checked(command, "install", skills, home=home)
+    assert installed.read_bytes() == SKILL
+
+    changed = SKILL + b"\nOne more line.\n"
+    next_source = shutil.copytree(source_tree, tmp_path / "source")
+    (next_source / "skills" / "callboard" / "SKILL.md").write_bytes(changed)
+    _checked(_uv(), "build", "--wheel", "--out-dir", tmp_path / "next", next_source)
+    (newer,) = (tmp_path / "next").glob("callboard-*.whl")
+    python = environment / "bin" / "python"
+    _checked(_uv(), "pip", "install", "--quiet", "--reinstall", "--python", python, newer)
+    _checked(command, "update", skills, home=home)
+    assert installed.read_bytes() == changed
+    assert "  current" in _checked(command, "status", home=home)
+
+    _checked(command, "remove", skills, home=home)
+    assert not installed.parent.exists()
+
+
+def test_the_installer_reads_a_homebrew_layout_it_is_pointed_at(
+    dist: Path, skill_wheel: Path, tmp_path: Path
+) -> None:
+    (wheel,) = dist.glob("callboard-*.whl")
+    libexec = _environment(tmp_path / "opt" / "callboard" / "libexec", wheel)
+    command = _environment(tmp_path / "venv", skill_wheel) / "bin" / "callboard-skill"
+    home = tmp_path / "home"
+    skills = home / ".agents" / "skills"
+    site = libexec / "lib" / "python3.13" / "site-packages"
+    _checked(command, "install", skills, "--site-packages", site, home=home)
+    assert (skills / "callboard" / "SKILL.md").read_bytes() == SKILL

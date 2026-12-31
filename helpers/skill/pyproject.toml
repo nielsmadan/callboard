@@ -1,0 +1,22 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "callboard-skill"
+version = "0.1.0"
+description = "Optional installer for Callboard's bundled agent skill."
+readme = "README.md"
+requires-python = ">=3.13"
+license = "MIT"
+license-files = ["LICENSE"]
+dependencies = ["pyflyrail>=0.7.0,<0.8"]
+
+[project.scripts]
+callboard-skill = "callboard_skill.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/callboard_skill"]
+
+[tool.hatch.build.targets.sdist]
+include = ["src", "LICENSE", "README.md", "pyproject.toml"]
