@@ -825,6 +825,10 @@ trace-copy.log
 - `--attach PATH` is repeatable and works on `dm`, `group send`, `mail send` and `mail reply`.
 - Each file is copied into the store, and the same content is stored once. The limit is 50 MiB
   per file; set `max_attachment_bytes` to change it.
+- All paths are checked before the first file is copied. If a file still fails while it is copied, for
+  example because it was removed or grew past the limit in between, the message is not sent. Files
+  copied before it can stay in the store with no message that refers to them. Nothing removes them
+  automatically; `callboard doctor --prune` can, as described below.
 - Stored files are read-only (mode 0400) and shared by every message with the same content; a
   send of content already stored puts back a stored file that was changed.
 - `--out` never overwrites an existing file and writes the copy with mode 0600. If the copy fails or
