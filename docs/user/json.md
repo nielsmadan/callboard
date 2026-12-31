@@ -30,8 +30,10 @@ Failure:
 When a send command stored its message and then failed (the store became unwritable while
 recording ping results, for example), the error envelope also carries the stored `message` in the
 send shape below, with empty `receipts`. A failed session selection can include discovery
-`warnings` alongside the error. Keys are snake_case. Times are ISO-8601 UTC (`2026-11-14T09:00:00Z`). Usage errors are reported
-in this envelope too, whenever `--json` appears on the command line.
+`warnings` alongside the error. Keys are snake_case. Times are ISO-8601 UTC (`2026-11-14T09:00:00Z`).
+
+Usage errors use this envelope too. If you use `--` to end option parsing, put `--json` before
+it. A literal `--json` after `--` does not select JSON output.
 
 ## Exit codes and error codes
 

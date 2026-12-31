@@ -21,6 +21,8 @@ just smoke      # live tests against real agents from a bellhop archive (docs/te
 `just check-static` is the lint, cycle and type pass without the suite. `just test` and
 `just coverage` run pytest in parallel with up to two workers (`pytest-xdist`), while
 `just check-package`, `just smoke`, and direct `uv run pytest` invocations stay serial.
+Even with `uv run pytest`, the full suite needs `just` on `PATH`: `tests/test_release.py`
+runs the `check-release-helper` recipe.
 `just check-package` builds the wheel and sdist and checks that the skill is bundled; it is
 deselected from the normal suite. `just setup` installs
 project dependencies and repository hooks; it does not install `callboard` globally. The pre-push
