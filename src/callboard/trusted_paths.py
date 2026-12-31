@@ -131,8 +131,9 @@ def checked_directory(path: Path, *, create: bool = False) -> Iterator[int]:
     try:
         for name in path.parts[1:]:
             child = _open_directory(name, directory, create=create)
-            os.close(directory)
-            directory = child
+            # Hand over before closing; a signal handler can raise as os.close returns.
+            closing, directory = directory, child
+            os.close(closing)
             info = os.fstat(directory)
             sticky_parent = bool(info.st_mode & stat.S_ISVTX)
             if not _trusted_entry(
@@ -249,8 +250,8 @@ def _walk_executable_path(path: Path, installers: frozenset[int], *, directory_o
                 continue
             if name == "..":
                 previous = _open_search_directory("..", fd)
-                os.close(fd)
-                fd = previous
+                closing, fd = fd, previous
+                os.close(closing)
                 parent = parent.parent
                 continue
             info = os.stat(name, dir_fd=fd, follow_symlinks=False)
@@ -267,16 +268,16 @@ def _walk_executable_path(path: Path, installers: frozenset[int], *, directory_o
                     raise ValueError("symbolic link target contains control characters")
                 if target.startswith("/"):
                     root = _open_search_directory(Path(target).anchor, None)
-                    os.close(fd)
-                    fd = root
+                    closing, fd = fd, root
+                    os.close(closing)
                     parent = Path(Path(target).anchor)
                 if target.endswith("/"):
                     remaining.appendleft(".")
                 remaining.extendleft(reversed([part for part in target.split("/") if part]))
             elif remaining or directory_only:
                 child = _open_search_directory(name, fd)
-                os.close(fd)
-                fd = child
+                closing, fd = fd, child
+                os.close(closing)
                 parent /= name
                 _check_exec_directory(fd, parent, admin_gid, installers, ancestor=bool(remaining))
             else:
