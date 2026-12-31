@@ -212,6 +212,8 @@ def test_invitation_lookup_validates_identity_first(
     for identifier in (sent.json()["invitation"]["id"], "ci_999999999999"):
         unknown = cb(command, identifier, "--as", "ghost", "--json")
         assert (unknown.code, unknown.json()["error"]["code"]) == (3, "unknown_handle")
+        empty = cb(command, identifier, "--as", "", "--json")
+        assert (empty.code, empty.json()["error"]["code"]) == (2, "usage")
         outside = cb(command, identifier, "--json")
         assert (outside.code, outside.json()["error"]["code"]) == (3, "identity_not_found")
 

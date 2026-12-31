@@ -1,6 +1,6 @@
 import argparse
 import re
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Collection, Sequence
 from datetime import UTC, date, datetime, timedelta
 from itertools import pairwise, takewhile
 from pathlib import Path
@@ -20,6 +20,10 @@ class _Parser(argparse.ArgumentParser):
 
 
 AS_HELP = "act as this handle"
+AS_REFUSED = {
+    "join": "join does not take --as; it joins the session it runs in",
+    "federation": "federation does not take --as",
+}
 ATTENTION_LEVELS = ("all", "mentions", "mute")
 SECURITY_CONSENT = (
     "send message subjects, bodies, attachment filenames, group descriptions, away notes"
@@ -42,11 +46,11 @@ def _as_flag() -> "_Parser":
     return parent
 
 
-def _rejected_as() -> "_Parser":
+def _rejected_as(dest: str = "as_handle") -> "_Parser":
     parent = _Parser(add_help=False)
     parent.add_argument(
         "--as",
-        dest="as_handle",
+        dest=dest,
         metavar="HANDLE",
         default=argparse.SUPPRESS,
         help=argparse.SUPPRESS,
@@ -54,12 +58,18 @@ def _rejected_as() -> "_Parser":
     return parent
 
 
+def _refused_as() -> "_Parser":
+    return _rejected_as("refused_as")
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = _Parser(prog="callboard", description="Chat, mail and pings between coding agents.")
     parser.add_argument("--version", action="store_true", help="print the version and exit")
     parser.add_argument("--as", dest="as_handle", metavar="HANDLE", help=AS_HELP)
     commands = parser.add_subparsers(dest="command", metavar="COMMAND", parser_class=_Parser)
-    join = commands.add_parser("join", help="join callboard as a handle from this session")
+    join = commands.add_parser(
+        "join", parents=[_refused_as()], help="join callboard as a handle from this session"
+    )
     join.add_argument("handle")
     join_mode = join.add_mutually_exclusive_group()
     join_mode.add_argument("--human", action="store_true", help="join as a human, with no route")
@@ -722,19 +732,29 @@ def _add_security(commands: "argparse._SubParsersAction[_Parser]") -> None:
 
 
 def _add_federation(commands: "argparse._SubParsersAction[_Parser]") -> None:
-    federation = commands.add_parser("federation", help="exchange messages with paired peers")
+    federation = commands.add_parser(
+        "federation", parents=[_refused_as()], help="exchange messages with paired peers"
+    )
     actions = federation.add_subparsers(dest="action", metavar="ACTION", parser_class=_Parser)
     actions.required = True
     sync_help = "process pending remote notifications, refresh directories, and drain outgoing work"
-    sync = actions.add_parser("sync", help=sync_help, description=sync_help)
+    sync = actions.add_parser(
+        "sync", parents=[_refused_as()], help=sync_help, description=sync_help
+    )
     sync.add_argument("peer", nargs="?", metavar="PEER")
     sync.add_argument("--json", action="store_true", help="print one JSON object")
     receive = actions.add_parser(
-        "receive", help="receive one exchange through an SSH forced command"
+        "receive",
+        parents=[_refused_as()],
+        help="receive one exchange through an SSH forced command",
     )
     receive.add_argument("peer", metavar="PEER")
-    worker = actions.add_parser("worker", help="deliver and notify continuously for one store")
-    service = actions.add_parser("service", help="print a per-user worker service definition")
+    worker = actions.add_parser(
+        "worker", parents=[_refused_as()], help="deliver and notify continuously for one store"
+    )
+    service = actions.add_parser(
+        "service", parents=[_refused_as()], help="print a per-user worker service definition"
+    )
     service.add_argument("manager", choices=("launchd", "systemd"))
     service.add_argument(
         "--bin-dir",
@@ -744,7 +764,9 @@ def _add_federation(commands: "argparse._SubParsersAction[_Parser]") -> None:
         metavar="ABSOLUTE_PATH",
         help="add a trusted directory for Bellhop's helper programs; repeatable",
     )
-    authorize = actions.add_parser("authorized-key", help="print a restricted SSH authorized key")
+    authorize = actions.add_parser(
+        "authorized-key", parents=[_refused_as()], help="print a restricted SSH authorized key"
+    )
     authorize.add_argument("peer", metavar="PEER")
     authorize.add_argument("--public-key", required=True, type=Path, metavar="FILE")
     for command in (receive, worker):
@@ -871,6 +893,42 @@ def contacts_inspection(argv: Sequence[str]) -> bool:
     return _operation(argv, (("contacts",),)) is not None
 
 
+NEGATIVE_NUMBER = re.compile(r"-(?:\d+|\d*\.\d+)")
+
+
+def _is_option(argument: str) -> bool:
+    if argument.startswith("--as="):
+        return True
+    if NEGATIVE_NUMBER.fullmatch(argument):
+        return False
+    return len(argument) > 1 and argument.startswith("-") and " " not in argument
+
+
+def _next_word(argv: Sequence[str]) -> tuple[str, Sequence[str]]:
+    rest = argv
+    while rest:
+        word, rest = rest[0], rest[1:]
+        if word == "--" and rest:
+            return rest[0], rest[1:]
+        if word == "--as" and rest and not _is_option(rest[0]):
+            rest = rest[1:]
+        elif not _is_option(word):
+            return word, rest
+    return "", ()
+
+
+def _previews(argv: Sequence[str]) -> bool:
+    flags = takewhile(lambda argument: argument != "--", argv)
+    return any(flag.split("=", 1)[0] == "--dry-run" for flag in flags)
+
+
+def attempts_untraced(argv: Sequence[str], untraced: Collection[tuple[str, ...]]) -> bool:
+    name, rest = _next_word(argv)
+    if name == "prune":
+        return _previews(argv) or _previews(rest)
+    return (name,) in untraced or (name, _next_word(rest)[0]) in untraced
+
+
 def text_operation(argv: Sequence[str]) -> tuple[str, ...] | None:
     return _operation(argv, TEXT_COMMANDS)
 
@@ -883,7 +941,7 @@ def parse(argv: Sequence[str]) -> argparse.Namespace:
     if not all(_utf8(argument) for argument in argv):
         raise CallboardError("an argument is not valid UTF-8 text", code="usage")
     try:
-        return build_parser().parse_args(argv)
+        args = build_parser().parse_args(argv)
     except CallboardError as error:
         if error.code == "usage" and _dash_query(argv, str(error)):
             raise CallboardError(f"{error}{SEARCH_DASH_HINT}", code="usage") from error
@@ -895,6 +953,9 @@ def parse(argv: Sequence[str]) -> argparse.Namespace:
         if error.code != "usage" or not _dash_text(argv, str(error)):
             raise
         raise CallboardError(f"{error}{DASH_HINT}", code="usage") from error
+    if hasattr(args, "refused_as"):
+        raise CallboardError(AS_REFUSED[args.command], code="usage")
+    return args
 
 
 def json_requested(argv: Sequence[str]) -> bool:

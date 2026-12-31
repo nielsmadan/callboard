@@ -541,7 +541,20 @@ def test_joining_by_agent_name_frees_the_handle_the_session_held_by_its_id(
             ("--as", "niels", "join", "enki"),
             "join does not take --as; it joins the session it runs in",
         ),
-        (("join", "enki", "--as", "x"), "unrecognized arguments: --as x"),
+        (
+            ("--as", "", "join", "enki", "--human"),
+            "join does not take --as; it joins the session it runs in",
+        ),
+        (
+            ("join", "enki", "--as", "x"),
+            "join does not take --as; it joins the session it runs in",
+        ),
+        (
+            ("join", "enki", "--human", "--as="),
+            "join does not take --as; it joins the session it runs in",
+        ),
+        (("join", "enki", "--as", "x", "--bogus"), "unrecognized arguments: --bogus"),
+        (("join", "--as", "x"), "the following arguments are required: handle"),
     ],
 )
 def test_join_refuses_as(
@@ -549,6 +562,17 @@ def test_join_refuses_as(
 ) -> None:
     assert _callboard(*argv) == 2
     assert capsys.readouterr().err == f"callboard: {error}\n"
+
+
+@pytest.mark.parametrize("argv", [("--as", "", "who"), ("who", "--as", "")])
+def test_who_refuses_an_empty_as_instead_of_using_callboard_as(
+    argv: tuple[str, ...], cb: Callboard, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert cb("join", "pat", "--human").code == 0
+    monkeypatch.setenv("CALLBOARD_AS", "pat")
+    result = cb(*argv, "--json")
+    assert (result.code, result.json()["error"]["code"]) == (2, "usage")
+    assert result.json()["error"]["message"].startswith("--as '' is not a valid handle")
 
 
 def test_an_argument_that_is_not_utf8_is_usage(capsys: pytest.CaptureFixture[str]) -> None:
