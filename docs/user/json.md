@@ -91,7 +91,9 @@ it. A literal `--json` after `--` does not select JSON output.
 - `message_deleted`: `admin redact` named a message that was deleted.
 - `message_redacted`: `delete` or `admin delete` named a message that was redacted.
 - An `--attach` path that is missing, not a regular file, unreadable or over the size limit is
-  `usage` (exit 2), and nothing is stored.
+  `usage` (exit 2). All paths are checked before the first file is copied, and a path refused there
+  leaves no message and no file in the store. A file that fails later, while it is copied, is also
+  `usage` and no message is stored, but [files copied before it can stay](chat.md#attachments).
 
 ## Shared objects
 
@@ -909,7 +911,9 @@ Before answering, `receipts` and `inbox` refresh recent receipts that are `pendi
 call. The 15-minute window starts when the message was created for local pings and when the
 receiver submitted the notice to Bellhop for federated messages. For a deleted message with
 unsettled inline copies, `receipts` also checks Bellhop regardless of the 15-minute window. Failed
-and non-fatal status warnings are passed on without duplicates.
+and non-fatal status warnings are passed on without duplicates. For a deleted message, `receipts`
+also sends or retries its [deletion notices](admin.md#deleting-one-message); their outcome is not in
+this object.
 
 ```json
 {"schema_version": 1, "status": "ok", "warnings": [], "message": message, "receipts": [

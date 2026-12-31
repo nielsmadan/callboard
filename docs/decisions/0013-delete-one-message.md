@@ -69,6 +69,10 @@ readable, say who withdrew what and why, and be honest about copies that already
   seven days after the deletion, inside the time Bellhop keeps finished messages. A notice that was
   never tried does not expire, because it cannot be a duplicate. After that, or when Bellhop reports the
   key belongs to other text, the state stays `uncertain` and nothing more is sent.
+  - Amended 2026-12-31: which commands retry an `uncertain` notice is now recorded. `doctor --reping`
+    retries those of every deleted message, `receipts <id>` those of that message, and a send those of
+    its own message if it was deleted while the send was running. `inbox`, `back`, `federation sync`
+    and the federation worker send only notices that were never tried. The behavior is unchanged.
 - **Rings are switched off.** Deleting sets an unread receipt's `ping` to `none`, no pending or
   repair path selects a deleted message, read or not, and queued rings in a batch are rechecked
   immediately before submission (rings already in flight remain tracked via late-evidence triggers).

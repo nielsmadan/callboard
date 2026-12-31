@@ -138,8 +138,16 @@ the command warns you with the reason. A notice's state is one of:
   support `hold` (`hold_unsupported`). The session
   that held the text is not known (`holder_unknown`): the receipt or message is from before schema 22,
   or it was sent or read with `--as` or `CALLBOARD_AS`.
-- `uncertain`: it may have been sent. `callboard doctor --reping` retries it with the same key until
-  seven days after the deletion (`expired`). A `key_mismatch` is not retried.
+- `uncertain`: it may have been sent. `callboard receipts <id>` retries the notices of that one
+  message, and `callboard doctor --reping` those of every deleted message. A send does the same for
+  its own message if that was deleted while the send was still running. `inbox`, `back`,
+  `federation sync` and the federation worker do not retry an `uncertain` notice.
+
+  A retry uses the same key, so that Bellhop can recognize a notice it already has. It can end as
+  `stored` or `refused`, or stay `uncertain`; `receipts` prints no warning about it, so look with
+  `callboard admin deletion <id>`. Retries stop seven days after the deletion (`expired`), and a
+  `key_mismatch` is not retried. Nothing is sent either while one of the reasons listed under
+  `skipped` applies; the notice stays `uncertain` and shows that reason.
 
 Replies below a canceled copy are listed with the recipient they cannot reach: `is expected to fail`
 is a forecast, and `failed` has happened. A forecast can still change, if a copy thought unconfirmed
