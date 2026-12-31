@@ -21,7 +21,7 @@ from callboard.cli.rendering import (
     watch_message_line,
 )
 from callboard.config import Federation, Peer
-from callboard.deletion import clean_store, delete_message
+from callboard.deletion import clean_store, delete_message, quote_match
 from callboard.federation_store import record_late_copy, record_origin
 from callboard.federation_wire import Origin
 from callboard.messages import search_messages
@@ -1849,12 +1849,35 @@ def test_thread_hints_and_rings_distinguish_deleted_roots_from_lookalikes(
 @pytest.mark.parametrize(
     ("body", "reason"),
     [
-        ("ok", "took the wrong conversation"),
         ("ok", "looks wrong"),
         ("no", "not meant for this group"),
-        ("key", "wrong keyboard shortcut"),
         ("$500", "quoted $5000 limit"),
         ("a", "posted in the wrong place"),
+    ],
+)
+def test_quote_match_allows_incidental_short_body_substrings(body: str, reason: str) -> None:
+    assert quote_match(reason, body) is None
+
+
+@pytest.mark.parametrize(
+    ("body", "reason"),
+    [
+        ("ok", 'sent "ok" by mistake'),
+        ("ok", "took ok by mistake"),
+        ("ok", "OK"),
+        ("s3cr3t", "pasted_s3cr3t"),
+        ("12345", "pin=12345"),
+    ],
+)
+def test_quote_match_reports_full_match_for_short_body_quotations(body: str, reason: str) -> None:
+    assert quote_match(reason, body) == "full"
+
+
+@pytest.mark.parametrize(
+    ("body", "reason"),
+    [
+        ("ok", "took the wrong conversation"),
+        ("key", "wrong keyboard shortcut"),
     ],
 )
 def test_short_body_allows_incidental_substring_reasons(
@@ -1870,12 +1893,7 @@ def test_short_body_allows_incidental_substring_reasons(
     ("body", "reason"),
     [
         ("ok", "pasted ok by mistake"),
-        ("ok", 'sent "ok" by mistake'),
-        ("ok", "took ok by mistake"),
-        ("ok", "OK"),
         ("key", "I pasted KEY by accident"),
-        ("s3cr3t", "pasted_s3cr3t"),
-        ("12345", "pin=12345"),
         ("$500", "quoted $500"),
         ("two\nlines", "pasted TWO LINES here"),
         ("秘密", "誤って秘密を送った"),
