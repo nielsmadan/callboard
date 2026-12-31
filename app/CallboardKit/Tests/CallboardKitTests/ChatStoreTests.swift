@@ -635,6 +635,22 @@ struct ChatStoreTests {
         await harness.stop()
     }
 
+    @Test(arguments: [
+        ([Make.snapshot([Make.conversation("mail:1", seqs: [1])])], 1),
+        ([Make.snapshot([], otherConversations: true)], 1),
+        ([Make.snapshot([], otherConversations: false), Make.snapshot([], otherConversations: true)], 1),
+        ([Make.snapshot([], otherConversations: false)], 0)
+    ])
+    func theFirstChatIsNewOnlyWhenTheStoreHeldMailBefore(_ earlier: [WatchEvent], new: Int) async throws {
+        let harness = Harness()
+        let feed = try await harness.start()
+        earlier.forEach { feed.yield($0) }
+        let chat = Make.snapshot([Make.conversation(dm, seqs: [2])])
+        #expect(await harness.send(chat, on: feed) { harness.store.allChats.map(\.id) == [dm] })
+        #expect(harness.store.totalNew == new)
+        await harness.stop()
+    }
+
     @Test func reconnectPageThatSkipsTheThreadReplacesIt() async throws {
         let calls = Mutex(0)
         let harness = Harness(reader: FakeReader { [ops] _ in

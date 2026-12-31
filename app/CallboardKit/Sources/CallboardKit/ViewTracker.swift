@@ -6,7 +6,7 @@ public struct ViewMark: Codable, Sendable, Equatable {
 }
 
 @MainActor public protocol ViewTracker: AnyObject {
-    func begin(store: String, snapshot: [ConversationSummary])
+    func begin(store: String, snapshot: [ConversationSummary], otherConversations: Bool)
     func newCount(for conversation: ConversationSummary) -> Int
     func markViewed(_ conversation: ConversationSummary)
 }
@@ -33,9 +33,9 @@ public struct ViewMark: Codable, Sendable, Equatable {
         self.init(defaults: defaults, key: key)
     }
 
-    public func begin(store: String, snapshot: [ConversationSummary]) {
+    public func begin(store: String, snapshot: [ConversationSummary], otherConversations: Bool = false) {
         self.store = store
-        guard !saved.baselines.contains(store), !snapshot.isEmpty else { return }
+        guard !saved.baselines.contains(store), otherConversations || !snapshot.isEmpty else { return }
         saved.baselines.insert(store)
         saved.marks[store, default: [:]].merge(snapshot.map { ($0.id, Self.mark(of: $0)) }) { $1 }
         persist()

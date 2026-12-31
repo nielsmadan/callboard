@@ -11,6 +11,7 @@ NAMES = [
     "admin-federated-history.json",
     "admin-history.json",
     "admin-watch-snapshot.json",
+    "admin-watch-chats-snapshot.json",
     "admin-watch-status.json",
     "admin-watch-messages.json",
     "admin-watch-archive.json",

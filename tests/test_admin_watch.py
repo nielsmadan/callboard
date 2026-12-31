@@ -104,13 +104,16 @@ class Script:
 
 
 def watched(
-    *steps: Step, open_store: Opener = open_watched, clock: Callable[[], float] = time.monotonic
+    *steps: Step,
+    open_store: Opener = open_watched,
+    clock: Callable[[], float] = time.monotonic,
+    chats_only: bool = False,
 ) -> tuple[list[dict[str, Any]], Script]:
     script = Script(*steps)
     lines: list[str] = []
     seams = Seams(script, lines.append, file_identity, open_store, clock)
     formats = json_formats(store(), attachments_dir(os.environ))
-    assert stream(store(), 0.25, formats, seams) == 0
+    assert stream(store(), 0.25, formats, seams, chats_only=chats_only) == 0
     return [json.loads(line) for line in lines], script
 
 
@@ -413,9 +416,9 @@ def test_watch_keeps_a_delivery_settled_between_message_and_status_reads(
             queue_direct(conn, "laptop", draft, "studio/alex", ping="none")
 
     def batch_then_settle(
-        conn: sqlite3.Connection, cursor: int, *, known_archived: frozenset[str] = frozenset()
+        conn: sqlite3.Connection, cursor: int, **options: Any
     ) -> tuple[Batch, FeedRevision]:
-        result = batch(conn, cursor, known_archived=known_archived)
+        result = batch(conn, cursor, **options)
         if result[0].messages:
             settle_studio_delivery()
         return result
@@ -463,8 +466,9 @@ def test_a_membership_change_emits_a_snapshot(cb: Callboard) -> None:
         pytest.param("UPDATE group_instances SET remote_open = 1", (False, True), id="paired"),
     ],
 )
+@pytest.mark.parametrize("chats_only", [False, True], ids=["everything", "chats-only"])
 def test_a_joining_change_emits_a_snapshot_and_reaches_message_lines(
-    cb: Callboard, change: str, expected: tuple[bool, bool]
+    cb: Callboard, change: str, expected: tuple[bool, bool], chats_only: bool
 ) -> None:
     def execute(statement: str) -> None:
         with closing(sqlite3.connect(store())) as conn, conn:
@@ -475,9 +479,12 @@ def test_a_joining_change_emits_a_snapshot_and_reaches_message_lines(
         " VALUES ('instance', 'group:ops', 'laptop', 'ops', 1, 1, 0)"
     )
     events, _ = watched(
-        lambda: execute(change), ok(cb, "--as", "nanna", "dm", "enki", "hi"), lambda: None
+        lambda: execute(change),
+        ok(cb, "--as", "nanna", "dm", "enki", "hi"),
+        lambda: None,
+        chats_only=chats_only,
     )
-    archived, _ = watched(archiving(cb, "archive", "group:ops"))
+    archived, _ = watched(archiving(cb, "archive", "group:ops"), chats_only=chats_only)
     assert [event["event"] for event in events] == ["snapshot", "snapshot", "messages"]
     assert [
         (found["open"], found["remote_open"])
@@ -606,10 +613,8 @@ def test_a_message_committed_right_after_a_read_is_not_lost(
 ) -> None:
     reads = itertools.count()
 
-    def racing(
-        conn: sqlite3.Connection, cursor: int, *, known_archived: frozenset[str] = frozenset()
-    ) -> Any:
-        found = batch(conn, cursor, known_archived=known_archived)
+    def racing(conn: sqlite3.Connection, cursor: int, **options: Any) -> Any:
+        found = batch(conn, cursor, **options)
         if next(reads) == 0:
             ok(cb, "--as", "enki", "group", "send", "ops", "late")()
         return found
@@ -658,8 +663,8 @@ def test_a_snapshot_is_read_in_one_transaction(
     original = observe._fingerprint
     calls = itertools.count()
 
-    def racing(conn: sqlite3.Connection) -> str:
-        found = original(conn)
+    def racing(conn: sqlite3.Connection, **options: bool) -> str:
+        found = original(conn, **options)
         if next(calls) == 0:
             changed()
         return found
@@ -776,18 +781,28 @@ def test_interval_is_bounded(cb: Callboard, interval: str) -> None:
     )
 
 
-def test_a_valid_interval_reaches_the_stream(
-    cb: Callboard, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize(
+    ("argv", "expected"),
+    [
+        pytest.param(("--interval", "0.5"), (0.5, False), id="interval"),
+        pytest.param(("--chats-only",), (0.25, True), id="chats-only"),
+    ],
+)
+def test_watch_options_reach_the_stream(
+    cb: Callboard,
+    monkeypatch: pytest.MonkeyPatch,
+    argv: tuple[str, ...],
+    expected: tuple[float, bool],
 ) -> None:
-    seen: list[float] = []
+    seen: list[tuple[float, bool]] = []
 
-    def fake(path: Path, interval: float, formats: Any, seams: Any) -> int:
-        seen.append(interval)
+    def fake(path: Path, interval: float, formats: Any, seams: Any, *, chats_only: bool) -> int:
+        seen.append((interval, chats_only))
         return 0
 
     monkeypatch.setattr(admin, "stream", fake)
-    assert cb("admin", "watch", "--interval", "0.5").code == 0
-    assert seen == [0.5]
+    assert cb("admin", "watch", *argv).code == 0
+    assert seen == [expected]
 
 
 def next_line(lines: "queue.Queue[str]", deadline: float) -> dict[str, Any]:
@@ -854,7 +869,10 @@ def test_a_running_watch_fails_like_a_fresh_one_after_an_upgrade_in_place(cb: Ca
 
 @pytest.mark.usefixtures("scenario")
 @pytest.mark.parametrize("mode", ["json", "text"])
-def test_an_upgrade_past_the_supported_schema_prints_nothing_more(mode: str) -> None:
+@pytest.mark.parametrize("chats_only", [False, True], ids=["everything", "chats-only"])
+def test_an_upgrade_past_the_supported_schema_prints_nothing_more(
+    mode: str, chats_only: bool
+) -> None:
     lines: list[str] = []
     script = Script(lambda: set_schema_version(len(MIGRATIONS) + 1), lambda: None)
     seams = Seams(script, lines.append, file_identity, open_watched)
@@ -863,7 +881,7 @@ def test_an_upgrade_past_the_supported_schema_prints_nothing_more(mode: str) -> 
         "text": text_formats(store()),
     }[mode]
     with pytest.raises(CallboardError) as raised:
-        stream(store(), 0.25, formats, seams)
+        stream(store(), 0.25, formats, seams, chats_only=chats_only)
     assert raised.value.code == "schema_too_new"
     assert len(lines) == 1
 
@@ -1207,3 +1225,177 @@ def test_watch_reads_a_version_16_store_without_changing_it() -> None:
         assert conn.execute("SELECT value FROM meta WHERE key = 'schema_version'").fetchone() == (
             "16",
         )
+
+
+def mails(sender: str, recipient: str, subject: str) -> tuple[str, ...]:
+    return ("--as", sender, "mail", "send", "--to", recipient, "--subject", subject, "draft")
+
+
+def send_mail(cb: Callboard) -> dict[str, Any]:
+    sent = cb(*mails("enki", "nanna", "plan"), "--json")
+    assert sent.code == 0, sent.err
+    message: dict[str, Any] = sent.json()["message"]
+    return message
+
+
+def delete_as_operator(cb: Callboard, message_id: str) -> Step:
+    return ok(cb, "admin", "delete", message_id, "--acknowledge-operator", "--no-reason")
+
+
+@pytest.mark.usefixtures("scenario")
+def test_a_chats_only_snapshot_matches_the_golden(cb: Callboard) -> None:
+    send_mail(cb)
+    events, _ = watched(chats_only=True)
+    snapshot = load_golden("admin-watch-chats-snapshot.json")
+    assert isinstance(snapshot, dict)
+    identity = file_identity(store())
+    assert identity is not None
+    assert events == [
+        {**snapshot, "store": str(store()), "store_identity": f"{identity[0]}:{identity[1]}"}
+    ]
+
+
+@pytest.mark.usefixtures("scenario")
+def test_the_default_watch_still_carries_mail(cb: Callboard) -> None:
+    events, _ = watched(ok(cb, *mails("enki", "nanna", "plan")))
+    assert [item["kind"] for item in events[1]["conversations"]] == ["mail", "group", "dm"]
+    assert "other_conversations" not in events[1]
+
+
+@pytest.mark.usefixtures("scenario")
+@pytest.mark.parametrize("change", ["new", "reply", "delete", "archive"])
+def test_a_chats_only_watch_is_silent_about_mail(cb: Callboard, change: str) -> None:
+    mail = send_mail(cb)
+    steps = {
+        "new": ok(cb, *mails("nanna", "enki", "other")),
+        "reply": ok(cb, "--as", "nanna", "mail", "reply", mail["id"], "looks good"),
+        "delete": delete_as_operator(cb, mail["id"]),
+        "archive": archiving(cb, "archive", mail["conversation"]),
+    }
+    everything, _ = watched(chats_only=True)
+    events, _ = watched(steps[change], lambda: None, chats_only=True)
+    assert events == everything
+
+
+@pytest.mark.usefixtures("scenario")
+def test_chats_behind_a_long_run_of_mail_arrive_once(cb: Callboard) -> None:
+    mail = send_mail(cb)["conversation"]
+
+    def mixed() -> None:
+        insert(mail, "enki", ["draft"] * (MAX_BATCH + 50))
+        insert("group:ops", "enki", ["after the mail"])
+        insert(mail, "enki", ["draft"] * 5)
+        insert("dm:enki:nanna", "nanna", ["last"])
+
+    events, script = watched(mixed, lambda: None, chats_only=True)
+    first = 4 + MAX_BATCH + 51
+    assert seqs(events) == [[first, first + 6]]
+    assert events[1]["cursor"] == first + 6
+    assert [item["id"] for item in events[1]["conversations"]] == ["dm:enki:nanna", "group:ops"]
+    assert 0 not in script.waits
+
+
+@pytest.mark.usefixtures("scenario")
+def test_a_chat_deletion_resyncs_a_chats_only_watch_without_mail(cb: Callboard) -> None:
+    send_mail(cb)
+    events, _ = watched(delete_as_operator(cb, "cb_000000000001"), chats_only=True)
+    assert [event["event"] for event in events] == ["snapshot", "snapshot"]
+    assert [item["id"] for item in events[1]["conversations"]] == ["group:ops", "dm:enki:nanna"]
+    assert summary(events[1], "dm:enki:nanna")["last"]["deleted"] is True
+
+
+@pytest.mark.usefixtures("scenario")
+def test_a_chats_only_watch_reports_chat_archive_changes(cb: Callboard) -> None:
+    events, _ = watched(archiving(cb, "archive", "group:ops"), chats_only=True)
+    assert events[1] == load_golden("admin-watch-archive.json")
+
+
+@pytest.mark.usefixtures("scenario")
+def test_an_archive_event_after_hidden_mail_keeps_the_cursor(cb: Callboard) -> None:
+    mail = send_mail(cb)["conversation"]
+    events, _ = watched(
+        lambda: insert(mail, "enki", ["draft"] * 2),
+        archiving(cb, "archive", "group:ops"),
+        lambda: insert(mail, "enki", ["draft"]),
+        ok(cb, "--as", "nanna", "group", "send", "ops", "lgtm"),
+        lambda: None,
+        chats_only=True,
+    )
+    assert [(event["event"], event["cursor"]) for event in events] == [
+        ("snapshot", 4),
+        ("messages", 4),
+        ("messages", 8),
+    ]
+    assert archived(events[1]) == [("group:ops", True)]
+    assert seqs(events) == [[], [8]]
+
+
+@pytest.mark.usefixtures("ringing")
+def test_the_first_mail_tells_a_chats_only_watch_the_store_is_in_use(cb: Callboard) -> None:
+    seed(("enki", None), ("nanna", None))
+    events, _ = watched(
+        ok(cb, *mails("enki", "nanna", "one")),
+        ok(cb, *mails("enki", "nanna", "two")),
+        ok(cb, "--as", "enki", "dm", "nanna", "hello"),
+        chats_only=True,
+    )
+    assert [
+        (event["event"], event["other_conversations"], [c["id"] for c in event["conversations"]])
+        for event in events
+    ] == [
+        ("snapshot", False, []),
+        ("snapshot", True, []),
+        ("snapshot", True, ["dm:enki:nanna"]),
+    ]
+
+
+def test_a_chats_only_watch_of_a_missing_store_has_no_other_conversations() -> None:
+    events, _ = watched(chats_only=True)
+    assert (events[0]["conversations"], events[0]["other_conversations"]) == ([], False)
+
+
+def test_a_chats_only_watch_keeps_chat_delivery_updates(cb: Callboard) -> None:
+    seed(("enki", None), ("nanna", None))
+    mail = send_mail(cb)
+    with closing(open_store(store())) as conn:
+        pin_machine(conn, "laptop")
+        incoming = Direct(
+            Origin("studio", "1" * 32),
+            "studio/alex",
+            "laptop/enki",
+            "human",
+            "I can reproduce it here",
+            None,
+            CLOCK,
+            "none",
+        )
+        receive_direct(conn, incoming, "cb_00000000000a")
+        draft = Message("cb_00000000000b", "dm:enki:studio/alex", "enki", "Thanks", None, CLOCK)
+        queue_direct(conn, "laptop", draft, "studio/alex", ping="none")
+
+    def both() -> None:
+        delete_as_operator(cb, mail["id"])()
+        settle_studio_delivery()
+
+    events, _ = watched(both, chats_only=True)
+    assert [event["event"] for event in events] == ["snapshot", "message_status"]
+    assert [item["id"] for item in events[1]["updates"]] == ["cb_00000000000b"]
+
+
+@pytest.mark.usefixtures("scenario")
+def test_chats_only_text_mode_leaves_out_mail(cb: Callboard) -> None:
+    send_mail(cb)
+    lines: list[str] = []
+    script = Script(
+        ok(cb, *mails("nanna", "enki", "other")),
+        ok(cb, "--as", "nanna", "group", "send", "ops", "lgtm"),
+        ok(cb, "--as", "niels", "dm", "enki", "hello"),
+    )
+    seams = Seams(script, lines.append, file_identity, open_watched)
+    assert stream(store(), 1.0, text_formats(store()), seams, chats_only=True) == 0
+    assert lines == [
+        f"watching {store()}: 2 conversations, cursor 4",
+        "#6  group:ops  nanna: lgtm",
+        f"watching {store()}: 3 conversations, cursor 7",
+        "#7  dm:enki:niels  niels: hello",
+    ]

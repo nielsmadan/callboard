@@ -53,7 +53,7 @@ for exchanging messages and receipts between stores. [Federation setup](user/fed
 
 ## How it talks to callboard
 
-The app runs `callboard admin watch --json` directly for This Mac and through SSH for each selected
+The app runs `callboard admin watch --json --chats-only` directly for This Mac and through SSH for each selected
 remote machine. History uses the same machine as its watch.
 
 - **Resolving the local executable.** The path from General settings, if set, or else the first executable of
@@ -62,14 +62,20 @@ remote machine. History uses the same machine as its watch.
   that it looks again when the settings or the selected machines change, and when you choose
   **Retry** for This Mac's stopped feed or for a conversation on This Mac. If the executable has
   moved, Retry continues with the new path and keeps the open conversation.
-- **The watch.** It starts `callboard admin watch --json --interval 0.25` and reads one JSON
-  object per line. The first line is a `snapshot` of the conversations. The `messages` lines
-  carry new messages and their updated conversation summaries, or no messages and the summary of
-  a conversation that was archived or restored. The `message_status` lines
+- **The watch.** It starts `callboard admin watch --json --interval 0.25 --chats-only` and reads
+  one JSON object per line. The first line is a `snapshot` of the direct and group conversations.
+  Mail, which the app does not show, is left out; the snapshot only says whether the store holds
+  other conversations, so that the first chat in a store that held only mail counts as new. The
+  `messages` lines carry new messages and their updated conversation summaries, or no messages and
+  the summary of a conversation that was archived or restored. The `message_status` lines
   update delivery and submission for messages in an open thread. A rename, a description change, a
   deleted message or a deleted group arrives as a new snapshot. A new snapshot replaces
   what the app knew. An event kind it does not know is skipped, and a line over 64 MB counts as
   unreadable output.
+- **An older callboard.** One without `--chats-only` refuses it with a usage error. The app then
+  starts the watch again without the flag, on the same machine and within the same startup limit,
+  and hides the mail itself. Only that exact error does this. Every reconnect asks for the flag
+  first, so an upgraded callboard is used without a restart.
 - **The lifeline.** The app keeps the child's standard input open. Closing that pipe tells
   `admin watch` to exit, including over SSH. If the local process is still running two seconds
   later, the app sends SIGTERM, then SIGKILL one second after that.

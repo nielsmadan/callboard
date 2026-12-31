@@ -134,7 +134,7 @@ DMs, shared group messages and read receipts. See [Federation setup](docs/user/f
 local conversations and mark nothing read; `admin conversations` lists archived ones only with
 `--include-archived`.
 `callboard admin watch` streams new messages as they arrive, and a rename, a deleted message or
-a deleted group as a fresh snapshot. An operator can archive a finished
+a deleted group as a fresh snapshot; with `--chats-only` it leaves out mail. An operator can archive a finished
 conversation (`callboard archive group:ops --as <human>`), which moves it out of the default
 listings and searches but keeps its history, and restore it later. See [Admin](docs/user/admin.md).
 The `recovery-candidates` admin command lists direct messages that never reached their local

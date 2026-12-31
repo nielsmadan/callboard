@@ -50,6 +50,8 @@ def _snapshot_fields(path: Path, found: Snapshot) -> dict[str, object]:
     }
     if found.status_cursor is not None:
         payload["status_cursor"] = found.status_cursor
+    if found.other_conversations is not None:
+        payload["other_conversations"] = found.other_conversations
     return payload
 
 
@@ -175,6 +177,7 @@ UNSYNCED = FeedRevision("", frozenset())
 
 @dataclass
 class _Feed:
+    chats_only: bool = False
     conn: sqlite3.Connection | None = None
     identity: Identity | None = None
     live: bool | None = None
@@ -204,7 +207,7 @@ def _show(lines: Sequence[str], seams: Seams) -> None:
 
 def _resync(feed: _Feed, conn: sqlite3.Connection, formats: Formats, seams: Seams) -> None:
     version = _data_version(conn)
-    current, found = snapshot_with_fingerprint(conn)
+    current, found = snapshot_with_fingerprint(conn, chats_only=feed.chats_only)
     _show(formats.snapshot(current, feed.identity), seams)
     feed.live, feed.synced, feed.stale = True, True, True
     feed.cursor, feed.revision, feed.data_version = current.cursor, found, version
@@ -226,7 +229,8 @@ def _tick(feed: _Feed, path: Path, formats: Formats, seams: Seams) -> bool:
     conn = feed.conn
     if conn is None:
         if feed.live is not False:
-            _show(formats.snapshot(EMPTY, None), seams)
+            empty = replace(EMPTY, other_conversations=False) if feed.chats_only else EMPTY
+            _show(formats.snapshot(empty, None), seams)
             feed.live = False
         return False
     if not feed.synced:
@@ -235,16 +239,24 @@ def _tick(feed: _Feed, path: Path, formats: Formats, seams: Seams) -> bool:
     version = _data_version(conn)
     if not feed.stale and version == feed.data_version:
         return False
-    found, current = batch(conn, feed.scanned, known_archived=feed.revision.archived_ids)
+    found, current = batch(
+        conn,
+        feed.scanned,
+        known_archived=feed.revision.archived_ids,
+        chats_only=feed.chats_only,
+    )
     if current.structure != feed.revision.structure and formats.snapshot_replaces_batch:
         feed.synced = False
         _resync(feed, conn, formats, seams)
         return False
     changed = (
-        status_changes(conn, feed.status_cursor, found) if formats.statuses is not None else None
+        status_changes(conn, feed.status_cursor, found, chats_only=feed.chats_only)
+        if formats.statuses is not None
+        else None
     )
     if current.structure != feed.revision.structure:
-        _show(formats.snapshot(replace(snapshot(conn), cursor=found.cursor), feed.identity), seams)
+        shown = replace(snapshot(conn, chats_only=feed.chats_only), cursor=found.cursor)
+        _show(formats.snapshot(shown, feed.identity), seams)
     if found.messages:
         feed.cursor = found.cursor
     if found.messages or found.touched:
@@ -275,8 +287,10 @@ def _stuck(path: Path) -> CallboardError:
     )
 
 
-def stream(path: Path, interval: float, formats: Formats, seams: Seams) -> int:
-    feed = _Feed()
+def stream(
+    path: Path, interval: float, formats: Formats, seams: Seams, *, chats_only: bool = False
+) -> int:
+    feed = _Feed(chats_only)
     busy_since: float | None = None
     try:
         while True:
@@ -379,7 +393,7 @@ def watch(args: argparse.Namespace, runtime: Runtime) -> int:
     path = store_path(runtime.env)
     formats = json_formats(path, attachments_dir(runtime.env)) if args.json else text_formats(path)
     seams = Seams(stdin_wait(sys.stdin), print_line, file_identity, open_watched)
-    return stream(path, args.interval, formats, seams)
+    return stream(path, args.interval, formats, seams, chats_only=args.chats_only)
 
 
 ACTIONS: Mapping[str, Callable[[argparse.Namespace, Runtime], int]] = {

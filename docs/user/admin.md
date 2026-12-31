@@ -308,6 +308,10 @@ watching /home/u/.local/share/callboard/callboard.sqlite: 3 conversations, curso
 - Every group summary in `--json` also says who may join: `open` for participants on this machine
   and `remote_open` for those on paired machines
   ([JSON output](json.md#callboard-admin-conversations---json)).
+- `--chats-only` leaves mail out: `callboard admin watch --chats-only` shows direct and group
+  conversations, archived ones included, and prints nothing about mail. The first mail in a store
+  without any prints one more snapshot line. Message numbers still count the whole store, so they
+  can skip.
 - `watch` does not hide archived conversations: it carries their summaries, with `archived` set,
   so a viewer can show them in their own tab. Archiving or restoring prints nothing in text
   mode; with `--json` it sends a `messages` event whose `messages` list is empty and whose

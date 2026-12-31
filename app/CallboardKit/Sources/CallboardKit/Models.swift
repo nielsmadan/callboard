@@ -146,6 +146,7 @@ public struct Snapshot: Decodable, Sendable, Equatable {
     public let cursor: Int64
     public let conversations: [ConversationSummary]
     public let statusCursor: Int64?
+    public let otherConversations: Bool?
 }
 
 public struct MessageBatch: Decodable, Sendable, Equatable {
