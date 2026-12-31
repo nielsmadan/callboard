@@ -245,9 +245,10 @@ def _tick(feed: _Feed, path: Path, formats: Formats, seams: Seams) -> bool:
     )
     if current.structure != feed.revision.structure:
         _show(formats.snapshot(replace(snapshot(conn), cursor=found.cursor), feed.identity), seams)
-    if found.messages or found.touched:
-        _show(formats.batch(found), seams)
+    if found.messages:
         feed.cursor = found.cursor
+    if found.messages or found.touched:
+        _show(formats.batch(replace(found, cursor=feed.cursor)), seams)
     full = found.full
     if formats.statuses is not None and changed is not None:
         if changed.updates:

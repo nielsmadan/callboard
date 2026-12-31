@@ -1221,7 +1221,8 @@ missing store, returns `conversation_not_found` (exit 3).
   A missing store, or one with no schema yet, is a snapshot with `cursor` 0 and no
   conversations. A fresh snapshot follows whenever a conversation is created or dropped or gets its first message, a group is renamed or
   its description changes, its members change, a message is deleted, or the store file
-  appears, disappears or is replaced. It covers the messages read with it, which do not appear in a `messages` line.
+  appears, disappears or is replaced. It covers the messages read with it, which do not appear in a `messages` line,
+  and the status changes read with it, which do not appear in a `message_status` line.
 - A `messages` line has 0 to 200 new messages (0 only on an archive change), oldest first, whose
   bodies, cut to 65,536 characters as in `admin history`, come to at most 4,000,000 bytes as
   JSON. Each is the message object of `admin history`. `cursor` is the `seq` of the last one.
@@ -1235,9 +1236,12 @@ missing store, returns `conversation_not_found` (exit 3).
   200 `updates`. Each update names the existing message `id`, `conversation_id` and `seq` and
   gives its current `parent_id`, `group_position`, `submission`, and when present
   `deliveries`, `deliveries_truncated` and `status_revision`. Apply the update to that message.
-  A deleted message's update has `deleted: true` and the replacement `body`; drop the text you
-  loaded earlier. A deletion also sends a fresh `snapshot`.
-  After reconnecting, fetch current state for already-loaded messages with `admin message-status`.
+  An update for a deleted message has `deleted: true` and the replacement `body`; drop the text
+  you loaded earlier. A deletion sends a fresh `snapshot`, normally without a `message_status` line.
+- A client that keeps loaded messages fetches their current state with `admin message-status`
+  after reconnecting, and whenever a `snapshot` has a different `status_cursor` from the last one
+  it received, in a `snapshot` or a `message_status` line. This is how it learns which loaded
+  message was deleted. When `store_identity` changes, load the messages again instead.
 - The stream ends with exit 0 when standard input closes. A store that stays busy (locked) for
   30 seconds ends it with a `store_unavailable` error object and exit 1; a store written by a
   newer callboard ends it with `schema_too_new` and exit 1. Ctrl-C prints the `interrupted`

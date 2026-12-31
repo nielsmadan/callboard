@@ -302,7 +302,9 @@ watching /home/u/.local/share/callboard/callboard.sqlite: 3 conversations, curso
   (`callboard group remove NAME --force --as HUMAN`) each print a fresh snapshot line.
   Every summary in `--json` carries the group's `description` and its former ids as `aliases`, so
   a viewer can follow a renamed conversation, and a deleted group is missing from the next
-  snapshot.
+  snapshot. With `--json`, a client that keeps loaded messages must also
+  [refresh their status](json.md#callboard-admin-watch---json) when a snapshot's `status_cursor`
+  has changed; the snapshot does not say which message was deleted.
 - `watch` does not hide archived conversations: it carries their summaries, with `archived` set,
   so a viewer can show them in their own tab. Archiving or restoring prints nothing in text
   mode; with `--json` it sends a `messages` event whose `messages` list is empty and whose
