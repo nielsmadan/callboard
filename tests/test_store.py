@@ -1,7 +1,8 @@
 import json
+import os
 import sqlite3
 import stat
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import closing, contextmanager
 from dataclasses import replace
 from pathlib import Path
@@ -19,6 +20,7 @@ from callboard.receipts import receipts
 from callboard.store import (
     BUSY_TIMEOUT_SECONDS,
     MIGRATIONS,
+    SIDECAR_ATTEMPTS,
     WAL_RETRY_SECONDS,
     addressable_participant,
     connect,
@@ -31,6 +33,7 @@ from callboard.store import (
     migrate,
     migrate_invitations,
     open_readonly,
+    open_receiver_store,
     open_store,
     participant,
     participants,
@@ -721,6 +724,135 @@ def test_switching_to_wal_does_not_retry_other_errors() -> None:
     with pytest.raises(sqlite3.OperationalError, match="disk I/O error"):
         enable_wal(conn, now=lambda: 0.0, sleep=lambda _: None)
     assert len(conn.calls) == 1
+
+
+def _run_after_each_open(
+    monkeypatch: pytest.MonkeyPatch, path: Path, action: Callable[[], None]
+) -> list[str]:
+    real_open = os.open
+    opened: list[str] = []
+
+    def opening(
+        name: str | Path, flags: int, mode: int = 0o777, *, dir_fd: int | None = None
+    ) -> int:
+        fd = real_open(name, flags, mode, dir_fd=dir_fd)
+        if name == path.name:
+            opened.append(path.name)
+            action()
+        return fd
+
+    monkeypatch.setattr(os, "open", opening)
+    return opened
+
+
+@pytest.fixture
+def receiver_path(tmp_path: Path) -> Path:
+    path = tmp_path.resolve() / "data" / "callboard.sqlite"
+    open_store(path).close()
+    return path
+
+
+@pytest.mark.parametrize("suffix", ["-wal", "-shm"])
+def test_receiver_opens_when_the_last_connection_closes_during_the_sidecar_check(
+    receiver_path: Path, monkeypatch: pytest.MonkeyPatch, suffix: str
+) -> None:
+    last = connect(receiver_path)
+    last.execute("INSERT INTO meta (key, value) VALUES ('synthetic', 'kept')")
+    sidecar = receiver_path.with_name(receiver_path.name + suffix)
+    opened = _run_after_each_open(monkeypatch, sidecar, last.close)
+    with closing(open_receiver_store(receiver_path)) as conn:
+        rows = conn.execute("SELECT value FROM meta WHERE key = 'synthetic'").fetchall()
+    assert [row["value"] for row in rows] == ["kept"]
+    assert opened == [sidecar.name]
+
+
+def test_receiver_opens_when_a_new_sidecar_replaces_the_removed_one(
+    receiver_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    connections = [connect(receiver_path)]
+    connections[0].execute("INSERT INTO meta (key, value) VALUES ('synthetic', 'kept')")
+
+    def turn_over() -> None:
+        if len(connections) == 1:
+            connections[0].close()
+            connections.append(connect(receiver_path))
+            connections[1].execute("UPDATE meta SET value = 'new' WHERE key = 'synthetic'")
+
+    sidecar = receiver_path.with_name(receiver_path.name + "-wal")
+    opened = _run_after_each_open(monkeypatch, sidecar, turn_over)
+    with closing(open_receiver_store(receiver_path)) as conn:
+        rows = conn.execute("SELECT value FROM meta WHERE key = 'synthetic'").fetchall()
+    connections[1].close()
+    assert [row["value"] for row in rows] == ["new"]
+    assert opened == [sidecar.name] * 2
+
+
+def test_receiver_refuses_an_untrusted_file_that_replaces_a_removed_sidecar(
+    receiver_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sidecar = receiver_path.with_name(receiver_path.name + "-wal")
+    sidecar.touch(0o600)
+
+    def replace_once_with_shared_file() -> None:
+        if stat.S_IMODE(sidecar.stat().st_mode) == 0o600:
+            sidecar.unlink()
+            sidecar.touch()
+            sidecar.chmod(0o644)
+
+    opened = _run_after_each_open(monkeypatch, sidecar, replace_once_with_shared_file)
+    with pytest.raises(CallboardError, match=f"untrusted file '{sidecar.name}'"):
+        open_receiver_store(receiver_path)
+    assert opened == [sidecar.name] * 2
+
+
+def test_receiver_stops_looking_when_the_sidecar_keeps_being_removed(
+    receiver_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sidecar = receiver_path.with_name(receiver_path.name + "-wal")
+    sidecar.touch(0o600)
+
+    def turn_over() -> None:
+        sidecar.unlink()
+        sidecar.touch(0o600)
+
+    opened = _run_after_each_open(monkeypatch, sidecar, turn_over)
+    with pytest.raises(CallboardError, match=f"untrusted file '{sidecar.name}'"):
+        open_receiver_store(receiver_path)
+    assert opened == [sidecar.name] * SIDECAR_ATTEMPTS
+
+
+def _share(path: Path) -> None:
+    path.chmod(0o644)
+
+
+def _link(path: Path) -> None:
+    os.link(path, path.with_name("second-link"))
+
+
+def _share_and_unlink(path: Path) -> None:
+    path.chmod(0o644)
+    path.unlink()
+
+
+@pytest.mark.parametrize("tamper", [_share, _link, _share_and_unlink])
+def test_receiver_refuses_an_untrusted_sidecar_at_the_first_look(
+    receiver_path: Path, monkeypatch: pytest.MonkeyPatch, tamper: Callable[[Path], None]
+) -> None:
+    sidecar = receiver_path.with_name(receiver_path.name + "-wal")
+    sidecar.touch(0o600)
+    opened = _run_after_each_open(monkeypatch, sidecar, lambda: tamper(sidecar))
+    with pytest.raises(CallboardError, match=f"untrusted file '{sidecar.name}'"):
+        open_receiver_store(receiver_path)
+    assert opened == [sidecar.name]
+
+
+def test_receiver_refuses_a_database_removed_during_its_check(
+    receiver_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    opened = _run_after_each_open(monkeypatch, receiver_path, receiver_path.unlink)
+    with pytest.raises(CallboardError, match=f"untrusted file '{receiver_path.name}'"):
+        open_receiver_store(receiver_path)
+    assert opened == [receiver_path.name]
 
 
 def test_a_version_1_store_gains_the_lookup_indexes(tmp_path: Path) -> None:

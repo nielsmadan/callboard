@@ -5,7 +5,7 @@ import sqlite3
 import stat
 import time
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
-from contextlib import closing, contextmanager, nullcontext, suppress
+from contextlib import closing, contextmanager, nullcontext
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Literal, Protocol, cast
@@ -27,12 +27,13 @@ from callboard.models import (
     rebinds,
     waiting_rings,
 )
-from callboard.paths import checked_directory, open_checked_file
+from callboard.paths import UnlinkedFileError, checked_directory, open_checked_file
 from callboard.refs import NAME, is_opencode_session_id
 
 BUSY_TIMEOUT_SECONDS = 30.0
 FEDERATION_BUSY_SECONDS = 2.0
 WAL_RETRY_SECONDS = 0.02
+SIDECAR_ATTEMPTS = 5
 REDACTION_SCHEMA_VERSION = 21
 DELETION_SCHEMA_VERSION = 22
 REDACTION_DELIVERY_SCHEMA_VERSION = 8
@@ -1094,8 +1095,21 @@ def _require_private_store(directory: int) -> None:
 
 def validate_store_sidecars(directory: int, name: str) -> None:
     for suffix in ("-wal", "-shm", "-journal"):
-        with suppress(FileNotFoundError):
-            os.close(open_checked_file(directory, name + suffix, os.O_RDONLY, private=True))
+        _validate_sidecar(directory, name + suffix)
+
+
+def _validate_sidecar(directory: int, name: str) -> None:
+    # SQLite unlinks a sidecar when the last connection closes, even between our open and fstat.
+    for remaining in reversed(range(SIDECAR_ATTEMPTS)):
+        try:
+            os.close(open_checked_file(directory, name, os.O_RDONLY, private=True))
+        except FileNotFoundError:
+            return
+        except UnlinkedFileError:
+            if not remaining:
+                raise
+        else:
+            return
 
 
 def redaction_queue(conn: sqlite3.Connection, message_id: str) -> list[int]:
