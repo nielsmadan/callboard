@@ -214,10 +214,11 @@ Options, passed after the recipe name:
   app looks again every 5 seconds, so a fresh install needs no restart.
 - **A usage error from `admin watch`, or "schema".** The callboard on the path is older than the
   app and has no `admin` commands (or a newer one speaks a newer schema). Install the matching
-  callboard and restart the app.
+  callboard and choose **Retry**. If it is at a different path, choose it in Settings.
 - **"No chats yet".** The feed is live (or reconnecting, which the status bar says) but the store
   holds no direct or group conversations. The message names the store file the app watches; check that the Settings store folder is the
   `XDG_DATA_HOME` your agents use. Run `callboard admin conversations` with the same
   `XDG_DATA_HOME` to see what the store holds.
-- **Logs.** The app logs to the unified log under the subsystem `com.nielsmadan.Callboard`,
-  categories `feed`, `client` and `ui`.
+- **Logs.** The app logs to the unified log under the subsystem `com.nielsmadan.Callboard`.
+  Category `feed` reports a problem that keeps This Mac's feed from being set up. Category `ui`
+  reports a main window that cannot be opened or an attachment that could not be copied.

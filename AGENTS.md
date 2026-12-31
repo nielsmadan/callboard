@@ -66,12 +66,14 @@ which runs callboard with `HOME` and the three `XDG_*_HOME` folders inside the t
 
 App conventions: the `Callboard` target builds in Swift 5 mode with complete strict concurrency
 and MainActor default isolation; `CallboardKit` is Swift 6 with no default isolation. Logic that
-can be tested goes in the kit, behind Swift Testing tests with a plain `import CallboardKit` and
-fakes instead of processes; views stay thin and are only compile-checked. Use `@Observable`,
-never `ObservableObject`, and keep `@AppStorage` keys in `AppStorageKeys`. Only `WindowManager`
-changes the activation policy. `just app check` fails on any warning in our code and on unused
-code (Periphery, with the kit scan including tests). A change to the admin JSON updates the
-goldens in `tests/golden/`, which `tests/test_app_contract.py` pins to the kit's fixtures.
+can be tested goes in the kit, behind Swift Testing tests with a plain `import CallboardKit`, or
+`@testable import` where a test needs internal types. Tests of logic use fakes; tests of code that
+starts processes or SSH run shell stubs in place of `callboard` and `ssh`. Views stay thin and are
+only compile-checked. Use `@Observable`, never `ObservableObject`, and keep `@AppStorage` keys in
+`AppStorageKeys`. Only `WindowManager` changes the activation policy. `just app check` fails on any
+warning in our code and on unused code (Periphery, with the kit scan including tests). A change to
+the admin JSON updates the goldens in `tests/golden/`, which `tests/test_app_contract.py` pins to
+the kit's fixtures.
 
 ## Conventions
 
