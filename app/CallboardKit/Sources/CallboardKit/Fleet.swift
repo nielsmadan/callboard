@@ -18,6 +18,18 @@ public struct MachineFeed: Sendable {
     }
 }
 
+public struct FeedConnection: Sendable {
+    let command: CallboardCommand
+    public let reader: any CallboardReading
+    public let source: any EventSource
+
+    public init(command: CallboardCommand, reader: any CallboardReading, source: any EventSource) {
+        self.command = command
+        self.reader = reader
+        self.source = source
+    }
+}
+
 public struct FleetSelection: Sendable {
     public let id: String
     public let machine: String?
@@ -94,11 +106,28 @@ public struct FleetSelection: Sendable {
         !failedFeeds.isEmpty
     }
 
-    public func retryFailed() {
-        for feed in failedFeeds {
+    public func retryHistory(locatingLocal locate: () -> FeedConnection?) {
+        guard let feed = selectedFeed else { return }
+        if feed.choice == .local { moveLocal(to: locate()) }
+        feed.store.retryHistory()
+    }
+
+    public func retryFailed(locatingLocal locate: () -> FeedConnection?) {
+        let failed = failedFeeds
+        if failed.contains(where: { $0.choice == .local }) { moveLocal(to: locate()) }
+        for feed in failed {
             watches.removeValue(forKey: feed.choice)?.cancel()
         }
         if running { start() }
+    }
+
+    private func moveLocal(to connection: FeedConnection?) {
+        guard let connection,
+              let index = feeds.firstIndex(where: { $0.choice == .local && $0.command != connection.command })
+        else { return }
+        let store = feeds[index].store
+        store.connect(reader: connection.reader, source: connection.source)
+        feeds[index] = MachineFeed(store: store, command: connection.command)
     }
 
     private var failedFeeds: [MachineFeed] {

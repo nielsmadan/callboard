@@ -69,7 +69,15 @@ final class AppModel {
     func showMachine(_ choice: MachineChoice) {
         defaults.set(choice.rawValue, forKey: AppStorageKeys.machineChoice)
         applyConfiguration()
-        fleet?.retryFailed()
+        retryFeeds()
+    }
+
+    func retryFeeds() {
+        fleet?.retryFailed(locatingLocal: locateLocal)
+    }
+
+    func retryHistory() {
+        fleet?.retryHistory(locatingLocal: locateLocal)
     }
 
     func saveMachines(_ settings: MachineSettings) {
@@ -129,6 +137,21 @@ final class AppModel {
         }
     }
 
+    private func locateLocal() -> FeedConnection? {
+        guard let settings = configuration?.local, settings.problem == nil else { return nil }
+        executable = Self.resolve(settings)
+        guard case let .found(url) = executable else { return nil }
+        return Self.connection(CallboardCommand(executable: url, environment: settings.environment))
+    }
+
+    private static func connection(_ command: CallboardCommand) -> FeedConnection {
+        FeedConnection(
+            command: command,
+            reader: CallboardClient(command: command),
+            source: CallboardWatch(command: command)
+        )
+    }
+
     private static func resolve(_ configuration: FeedConfiguration) -> Resolution {
         let fileManager = FileManager.default
         return ExecutableLocator.resolve(
@@ -151,11 +174,8 @@ final class AppModel {
 
     private func makeFeed(command: CallboardCommand) -> MachineFeed {
         let tracker = LocalViewTracker(defaults: defaults, command: command)
-        let store = ChatStore(
-            reader: CallboardClient(command: command),
-            source: CallboardWatch(command: command),
-            tracker: tracker
-        )
+        let connection = Self.connection(command)
+        let store = ChatStore(reader: connection.reader, source: connection.source, tracker: tracker)
         return MachineFeed(store: store, command: command)
     }
 }

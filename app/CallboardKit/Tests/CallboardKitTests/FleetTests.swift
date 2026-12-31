@@ -1,5 +1,6 @@
 import CallboardKit
 import Foundation
+import Synchronization
 import Testing
 
 @MainActor @Suite("Fleet")
@@ -117,7 +118,7 @@ struct FleetTests {
         #expect(await eventually { fleet.totalNew == 1 })
         #expect(fleet.sections(mode: .grouped).compactMap(\.title) == ["This Mac"])
         #expect(fleet.canRetry)
-        fleet.retryFailed()
+        fleet.retryFailed { nil }
         let retry = try #require(await studio.source.feed(1))
         retry.yield(Make.snapshot([initial]))
         try #require(await eventually { fleet.state == .live })
@@ -145,6 +146,151 @@ struct FleetTests {
         opened.yield(Make.snapshot([Make.conversation(sharedID, archived: true)]))
         try #require(await eventually { fleet.state == .live })
         #expect(fleet.sections(mode: .recent).flatMap(\.rows).map(\.id) == ["local|group:release"])
+    }
+
+    private func history(_ seqs: [Int64], more: Bool = false) -> HistoryPage {
+        Make.page(Make.conversation(sharedID, seqs: seqs), seqs.map { Make.message($0, in: sharedID) }, more: more)
+    }
+
+    private func moved(to path: String, reader: FakeReader = FakeReader(pages: [:]), source: FakeSource)
+        -> FeedConnection {
+        FeedConnection(command: CallboardCommand(executable: URL(filePath: path)), reader: reader, source: source)
+    }
+
+    @Test func retryingAFailedLocalFeedFollowsTheMovedExecutableAndKeepsTheOpenChat() async throws {
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let local = TestMachine(defaults: defaults, reader: FakeReader { [sharedID] request in
+            Make.page(
+                Make.conversation(sharedID, seqs: [1, 2]),
+                [Make.message(request.before == nil ? 2 : 1, in: sharedID)],
+                more: request.before == nil
+            )
+        })
+        let studio = try TestMachine(RemoteHost(destination: "studio"), defaults: defaults)
+        let fleet = Fleet(feeds: [local.feed, studio.feed])
+        fleet.start()
+        defer { fleet.stop() }
+        let left = try #require(await local.source.feed(0))
+        let right = try #require(await studio.source.feed(0))
+        left.yield(Make.snapshot([Make.conversation(sharedID, seqs: [1, 2])]))
+        right.yield(Make.snapshot([]))
+        try #require(await eventually { fleet.state == .live })
+        await fleet.select("local|\(sharedID)")
+        await fleet.loadOlder()
+        left.finish(throwing: CallboardError.executableNotFound(searched: ["/unused"]))
+        try #require(await eventually { fleet.canRetry })
+
+        let source = FakeSource()
+        let connection = moved(to: "/moved", reader: FakeReader(pages: [sharedID: history([2, 3], more: true)]),
+                               source: source)
+        fleet.retryFailed { connection }
+        let next = try #require(await source.feed(0))
+        next.yield(Make.snapshot([Make.conversation(sharedID, seqs: [1, 2, 3])]))
+        #expect(await eventually { fleet.selected?.thread.messages.map(\.seq) == [1, 2, 3] })
+        #expect(fleet.state == .live)
+        #expect(local.source.calls == 1)
+        #expect(studio.source.calls == 1)
+        fleet.update([TestMachine(path: "/moved", defaults: defaults).feed, studio.feed])
+        #expect(fleet.selectedId == "local|\(sharedID)")
+    }
+
+    @Test(arguments: [nil, "/unused"])
+    func retryingAFailedLocalFeedThatDidNotMoveStartsItsOwnWatchAgain(found: String?) async throws {
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let local = TestMachine(defaults: defaults)
+        let fleet = Fleet(feeds: [local.feed])
+        fleet.start()
+        defer { fleet.stop() }
+        let left = try #require(await local.source.feed(0))
+        left.finish(throwing: CallboardError.executableNotFound(searched: ["/unused"]))
+        try #require(await eventually { fleet.canRetry })
+        let source = FakeSource()
+        fleet.retryFailed { found.map { moved(to: $0, source: source) } }
+        #expect(await local.source.feed(1) != nil)
+        #expect(source.calls == 0)
+    }
+
+    @Test func retryingARemoteFeedLeavesTheLocalOneAlone() async throws {
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let local = TestMachine(defaults: defaults)
+        let studio = try TestMachine(RemoteHost(destination: "studio"), defaults: defaults)
+        let fleet = Fleet(feeds: [local.feed, studio.feed])
+        fleet.start()
+        defer { fleet.stop() }
+        let left = try #require(await local.source.feed(0))
+        let right = try #require(await studio.source.feed(0))
+        left.yield(Make.snapshot([Make.conversation(sharedID)]))
+        right.finish(throwing: CallboardError.unsupportedSchema(2))
+        try #require(await eventually { fleet.canRetry && !fleet.isEmpty })
+        var lookups = 0
+        fleet.retryFailed {
+            lookups += 1
+            return nil
+        }
+        #expect(await studio.source.feed(1) != nil)
+        #expect(lookups == 0)
+        #expect(local.source.calls == 1)
+    }
+
+    @Test func retryingALocalChatReadsWithTheMovedExecutableWhileTheOldWatchRuns() async throws {
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let calls = Mutex(0)
+        let page = history([1, 2])
+        let old = FakeReader { _ in
+            let first = calls.withLock { count in
+                count += 1
+                return count == 1
+            }
+            guard first else { throw CallboardError.executableNotFound(searched: ["/unused"]) }
+            return page
+        }
+        let local = TestMachine(defaults: defaults, reader: old)
+        let fleet = Fleet(feeds: [local.feed])
+        fleet.start()
+        defer { fleet.stop() }
+        let left = try #require(await local.source.feed(0))
+        left.yield(Make.snapshot([Make.conversation(sharedID, seqs: [1, 2])]))
+        try #require(await eventually { fleet.state == .live })
+        await fleet.select("local|\(sharedID)")
+        left.yield(Make.snapshot([Make.conversation(sharedID, seqs: [1, 2, 3])]))
+        try #require(await eventually { fleet.selected?.thread.error != nil })
+
+        let source = FakeSource()
+        let connection = moved(to: "/moved", reader: FakeReader(pages: [sharedID: history([1, 2, 3])]), source: source)
+        fleet.retryHistory { connection }
+        #expect(await eventually { fleet.selected?.thread.messages.map(\.seq) == [1, 2, 3] })
+        #expect(fleet.selected?.thread.error == nil)
+        #expect(source.calls == 0)
+        left.finish()
+        #expect(await source.feed(0) != nil)
+        #expect(local.source.calls == 1)
+    }
+
+    @Test func retryingARemoteChatDoesNotLookForTheLocalExecutable() async throws {
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let studio = try TestMachine(RemoteHost(destination: "studio"), defaults: defaults)
+        let local = TestMachine(defaults: defaults)
+        let fleet = Fleet(feeds: [local.feed, studio.feed])
+        fleet.start()
+        defer { fleet.stop() }
+        let right = try #require(await studio.source.feed(0))
+        right.yield(Make.snapshot([Make.conversation(sharedID, seqs: [1])]))
+        try #require(await eventually { !fleet.isEmpty })
+        await fleet.select("host:studio|\(sharedID)")
+        try #require(fleet.selected?.thread.error != nil)
+        var lookups = 0
+        fleet.retryHistory {
+            lookups += 1
+            return nil
+        }
+        #expect(await eventually { fleet.selected?.thread.refreshing == false })
+        #expect(lookups == 0)
+        #expect(fleet.selected?.attachments.remoteDestination == "studio")
     }
 
     @Test func changingOneHostRetainsAnUnchangedFeedAndItsHistory() async throws {
@@ -228,12 +374,16 @@ private struct TestMachine {
     let source = FakeSource()
     let command: CallboardCommand
 
-    init(_ host: RemoteHost? = nil, defaults: UserDefaults, reader: FakeReader = FakeReader(pages: [:])) {
+    init(
+        _ host: RemoteHost? = nil, path: String = "/unused", defaults: UserDefaults,
+        reader: FakeReader = FakeReader(pages: [:])
+    ) {
         command = host.map { CallboardCommand(ssh: $0) }
-            ?? CallboardCommand(executable: URL(filePath: "/unused"))
+            ?? CallboardCommand(executable: URL(filePath: path))
         let store = ChatStore(
             reader: reader, source: source,
-            tracker: LocalViewTracker(defaults: defaults, command: command)
+            tracker: LocalViewTracker(defaults: defaults, command: command),
+            backoff: { _ in .zero }
         )
         feed = MachineFeed(store: store, command: command)
     }

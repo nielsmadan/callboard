@@ -837,6 +837,252 @@ struct ChatStoreTests {
         await harness.stop()
     }
 
+    private func failedReload(_ harness: Harness, opened seqs: [Int64], snapshot: [Int64]) async throws
+        -> FakeSource.Feed {
+        let feed = try await opened(harness, seqs)
+        try #require(await harness.send(opsSnapshot(snapshot), on: feed) { harness.store.thread.error != nil })
+        #expect(harness.store.thread.messages.map(\.seq) == seqs.suffix(50))
+        return feed
+    }
+
+    @Test func aRetryAfterAFailedReloadKeepsThePagesLoadedOlder() async throws {
+        let retry = LatestPage(opsPage(Array(111 ... 160), more: true), held: true)
+        let harness = Harness(reader: reader(
+            [LatestPage(opsPage(Array(101 ... 150), more: true)), LatestPage(nil), retry], all: Array(1 ... 160)
+        ))
+        _ = try await failedReload(harness, opened: Array(1 ... 150), snapshot: Array(1 ... 160))
+        await harness.store.loadOlder()
+        #expect(harness.store.thread.error != nil)
+        harness.store.retryHistory()
+        try #require(await retry.arrived.wait(releasing: retry.release))
+        #expect(harness.store.thread.refreshing)
+        #expect(harness.store.thread.messages.map(\.seq) == Array(51 ... 150))
+        retry.release.open()
+        #expect(await eventually { harness.store.thread.error == nil && !harness.store.thread.refreshing })
+        #expect(harness.store.thread.messages.map(\.seq) == Array(51 ... 160))
+        #expect(harness.store.thread.more)
+        await harness.stop()
+    }
+
+    @Test func aRetryBehindALiveMessageDoesNotHideTheMissedOnes() async throws {
+        let harness = Harness(reader: reader([
+            LatestPage(opsPage(Array(1 ... 50))), LatestPage(nil), LatestPage(opsPage(Array(63 ... 112), more: true))
+        ], all: Array(1 ... 112)))
+        let feed = try await failedReload(harness, opened: Array(1 ... 50), snapshot: Array(1 ... 111))
+        #expect(await harness.send(opsBatch([112], total: Array(1 ... 112)), on: feed) {
+            harness.store.thread.messages.last?.seq == 112
+        })
+        harness.store.retryHistory()
+        #expect(await eventually { harness.store.thread.messages.map(\.seq) == Array(63 ... 112) })
+        #expect(harness.store.thread.error == nil)
+        await harness.store.loadOlder()
+        await harness.store.loadOlder()
+        #expect(harness.store.thread.messages.map(\.seq) == Array(1 ... 112))
+        await harness.stop()
+    }
+
+    @Test func aRetryThatFailsKeepsTheMessagesAndCanBeRepeated() async throws {
+        let second = LatestPage(nil, held: true)
+        let harness = Harness(reader: reader([
+            LatestPage(opsPage([1, 2])), LatestPage(nil), second, LatestPage(opsPage([1, 2, 3]))
+        ], all: [1, 2, 3]))
+        _ = try await failedReload(harness, opened: [1, 2], snapshot: [1, 2, 3])
+        harness.store.retryHistory()
+        try #require(await second.arrived.wait(releasing: second.release))
+        harness.store.retryHistory()
+        second.release.open()
+        #expect(await eventually { !harness.store.thread.refreshing })
+        #expect(harness.store.thread.error != nil)
+        #expect(harness.store.thread.messages.map(\.seq) == [1, 2])
+        #expect(await harness.reader.requests.count == 3)
+        harness.store.retryHistory()
+        #expect(await eventually { harness.store.thread.messages.map(\.seq) == [1, 2, 3] })
+        #expect(harness.store.thread.error == nil)
+        await harness.stop()
+    }
+
+    @Test func aRetriedFirstPageFillsTheThreadAndMarksItViewed() async throws {
+        let harness = Harness(reader: reader([LatestPage(nil), LatestPage(opsPage([1, 2]))], all: [1, 2]))
+        let feed = try await harness.start()
+        #expect(await harness.send(opsSnapshot([1, 2]), on: feed) { harness.store.state == .live })
+        await harness.store.select(ops)
+        harness.store.isViewing = true
+        let marks = harness.tracker.marked.count
+        harness.store.retryHistory()
+        #expect(await eventually { harness.store.thread.messages.map(\.seq) == [1, 2] })
+        #expect(harness.store.thread.error == nil)
+        #expect(harness.store.thread.more == false)
+        #expect(harness.tracker.marked.count == marks + 1)
+        await harness.stop()
+    }
+
+    @Test func aRetryPendingWhenAnotherChatOpensStaysOut() async throws {
+        let retry = LatestPage(opsPage([1, 2, 4]), held: true)
+        let other = LatestPage(Make.page(Make.conversation(dm, seqs: [3]), [Make.message(3, in: dm)]))
+        let harness = Harness(reader: reader(
+            [LatestPage(opsPage([1, 2])), LatestPage(nil), retry, other], all: [1, 2, 4]
+        ))
+        _ = try await failedReload(harness, opened: [1, 2], snapshot: [1, 2, 4])
+        harness.store.retryHistory()
+        try #require(await retry.arrived.wait(releasing: retry.release))
+        await harness.store.select(dm)
+        retry.release.open()
+        for _ in 0 ..< 100 { await Task.yield() }
+        #expect(harness.store.thread.messages.map(\.seq) == [3])
+        #expect(harness.store.thread.error == nil)
+        #expect(harness.store.thread.refreshing == false)
+        await harness.stop()
+    }
+
+    @Test func aSnapshotDuringARetryReplacesIt() async throws {
+        let retry = LatestPage(opsPage(Array(61 ... 110), more: true), held: true)
+        let reload = LatestPage(opsPage(Array(101 ... 150), more: true), held: true)
+        let harness = Harness(reader: reader(
+            [LatestPage(opsPage(Array(1 ... 50))), LatestPage(nil), retry, reload], all: Array(1 ... 150)
+        ))
+        let feed = try await failedReload(harness, opened: Array(1 ... 50), snapshot: Array(1 ... 110))
+        harness.store.retryHistory()
+        try #require(await retry.arrived.wait(releasing: retry.release))
+        feed.finish()
+        let next = try await harness.feed(1)
+        next.yield(opsSnapshot(Array(1 ... 150)))
+        try #require(await reload.arrived.wait(releasing: reload.release))
+        retry.release.open()
+        for _ in 0 ..< 100 { await Task.yield() }
+        #expect(harness.store.thread.messages.map(\.seq) == Array(1 ... 50))
+        #expect(harness.store.thread.refreshing)
+        reload.release.open()
+        #expect(await eventually { !harness.store.thread.refreshing })
+        #expect(harness.store.thread.messages.map(\.seq) == Array(101 ... 150))
+        #expect(harness.store.thread.error == nil)
+        await harness.stop()
+    }
+
+    @Test func aRetryCancelledWithTheWatchCanBeRepeated() async throws {
+        let retry = LatestPage(opsPage([1, 2, 3]), held: true)
+        let harness = Harness(reader: reader(
+            [LatestPage(opsPage([1, 2])), LatestPage(nil), retry, LatestPage(opsPage([1, 2, 3]))], all: [1, 2, 3]
+        ))
+        let feed = try await failedReload(harness, opened: [1, 2], snapshot: [1, 2, 3])
+        harness.store.retryHistory()
+        try #require(await retry.arrived.wait(releasing: retry.release))
+        feed.finish(throwing: CallboardError.unsupportedSchema(2))
+        await harness.finished()
+        #expect(harness.store.thread.refreshing == false)
+        #expect(harness.store.thread.error != nil)
+        retry.release.open()
+        harness.store.retryHistory()
+        #expect(await eventually { harness.store.thread.messages.map(\.seq) == [1, 2, 3] })
+        await harness.stop()
+    }
+
+    @Test func aRetryRepeatsAFailedStatusRefreshOfTheOlderMessages() async throws {
+        let failures = Mutex(1)
+        let updated = Make.statusUpdates([submitted(1, state: "received", revision: 2)])
+        let latest = opsPage([2, 3], more: true)
+        let older = opsPage([1])
+        let harness = Harness(reader: FakeReader(statuses: { _ in
+            let fails = failures.withLock { count in
+                defer { count = 0 }
+                return count > 0
+            }
+            if fails { throw CallboardError.timedOut(command: "admin message-status") }
+            return updated
+        }, { request in request.before == nil ? latest : older }))
+        let feed = try await opened(harness, [2, 3])
+        await harness.store.loadOlder()
+        let changed = Make.snapshot([Make.conversation(ops, seqs: [1, 2, 3])], statusCursor: 2)
+        #expect(await harness.send(changed, on: feed) { harness.store.thread.error != nil })
+        #expect(harness.store.thread.messages.map(\.seq) == [1, 2, 3])
+        harness.store.retryHistory()
+        #expect(await eventually { harness.store.thread.error == nil })
+        #expect(harness.store.thread.messages.first?.submission?.label == "Received")
+        #expect(await harness.reader.statusRequests.map(\.ids) == [["cb_1"], ["cb_1"]])
+        await harness.stop()
+    }
+
+    @Test func aFirstPageThatReachesTheSnapshotClearsTheErrorOfItsFailedReload() async throws {
+        let initial = LatestPage(opsPage([1, 2, 3]), held: true)
+        let harness = Harness(reader: reader([initial, LatestPage(nil)], all: [1, 2, 3]))
+        let feed = try await harness.start()
+        #expect(await harness.send(opsSnapshot([1, 2]), on: feed) { harness.store.state == .live })
+        let pending = Task { await harness.store.select(ops) }
+        try #require(await initial.arrived.wait(releasing: initial.release))
+        #expect(await harness.send(opsSnapshot([1, 2, 3]), on: feed) { harness.store.thread.error != nil })
+        initial.release.open()
+        await pending.value
+        #expect(harness.store.thread.messages.map(\.seq) == [1, 2, 3])
+        #expect(harness.store.thread.error == nil)
+        await harness.stop()
+    }
+
+    @Test func aShortFirstPageKeepsTheErrorOfItsFailedReloadForARetry() async throws {
+        let initial = LatestPage(opsPage(Array(1 ... 50)), held: true)
+        let harness = Harness(reader: reader(
+            [initial, LatestPage(nil), LatestPage(opsPage(Array(62 ... 111), more: true))], all: Array(1 ... 111)
+        ))
+        let feed = try await harness.start()
+        #expect(await harness.send(opsSnapshot(Array(1 ... 50)), on: feed) { harness.store.state == .live })
+        let pending = Task { await harness.store.select(ops) }
+        try #require(await initial.arrived.wait(releasing: initial.release))
+        #expect(await harness.send(opsSnapshot(Array(1 ... 111)), on: feed) { harness.store.thread.error != nil })
+        initial.release.open()
+        await pending.value
+        #expect(harness.store.thread.messages.map(\.seq) == Array(1 ... 50))
+        #expect(harness.store.thread.error != nil)
+        harness.store.retryHistory()
+        #expect(await eventually { harness.store.thread.error == nil })
+        #expect(harness.store.thread.messages.map(\.seq) == Array(62 ... 111))
+        await harness.stop()
+    }
+
+    private func failingOlderPages(_ failures: Int) -> FakeReader {
+        let remaining = Mutex(failures)
+        let latest = opsPage([2, 3], more: true)
+        let older = opsPage([1])
+        return FakeReader { request in
+            if request.before == nil { return latest }
+            let fails = remaining.withLock { count in
+                defer { count -= 1 }
+                return count > 0
+            }
+            if fails { throw CallboardError.timedOut(command: "admin history") }
+            return older
+        }
+    }
+
+    @Test func loadingOlderMessagesAgainClearsTheErrorOfTheFailedPage() async throws {
+        let harness = Harness(reader: failingOlderPages(1))
+        _ = try await opened(harness, [2, 3])
+        await harness.store.loadOlder()
+        try #require(harness.store.thread.olderError != nil)
+        await harness.store.loadOlder()
+        #expect(harness.store.thread.messages.map(\.seq) == [1, 2, 3])
+        #expect(harness.store.thread.olderError == nil)
+        await harness.stop()
+    }
+
+    @Test func aReloadClearsTheErrorOfAFailedOlderPage() async throws {
+        let harness = Harness(reader: failingOlderPages(1))
+        let feed = try await opened(harness, [2, 3])
+        await harness.store.loadOlder()
+        try #require(harness.store.thread.olderError != nil)
+        #expect(await harness.send(opsSnapshot([2, 3]), on: feed) { harness.store.thread.olderError == nil })
+        #expect(harness.store.thread.messages.map(\.seq) == [2, 3])
+        await harness.stop()
+    }
+
+    @Test func aFailedOlderPageIsReportedApartFromTheRefresh() async throws {
+        let harness = Harness(reader: failingOlderPages(1))
+        _ = try await opened(harness, [2, 3])
+        await harness.store.loadOlder()
+        #expect(harness.store.thread.olderError?.contains("did not finish") == true)
+        #expect(harness.store.thread.error == nil)
+        harness.store.retryHistory()
+        #expect(harness.store.thread.refreshing == false)
+        await harness.stop()
+    }
+
     @Test func aFirstPageLandingAfterASnapshotDoesNotHideTheMissedOnes() async throws {
         let initial = LatestPage(opsPage(Array(1 ... 50)), held: true)
         let reload = LatestPage(opsPage(Array(62 ... 111), more: true), held: true)
