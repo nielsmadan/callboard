@@ -1,0 +1,614 @@
+import ast
+import shutil
+import sys
+from collections.abc import Callable
+from dataclasses import replace
+from pathlib import Path
+
+import flyrail
+import pytest
+
+import callboard_skill
+from callboard_skill import installs
+from callboard_skill.cli import main
+from callboard_skill.source import packaged_skill
+from helpers import Result
+
+SKILL = b"---\nname: callboard\ndescription: Message other agents\n---\nfirst\n"
+CHANGED = SKILL.replace(b"first", b"second")
+Run = Callable[..., Result]
+
+
+class Site:
+    def __init__(self, path: Path) -> None:
+        self.path = path
+        self.publish("1.0", SKILL)
+
+    def publish(self, version: str, skill: bytes) -> None:
+        for old in self.path.glob("callboard-*.dist-info"):
+            shutil.rmtree(old)
+        info = self.path / f"callboard-{version}.dist-info"
+        info.mkdir(parents=True)
+        (info / "METADATA").write_text(
+            f"Metadata-Version: 2.4\nName: callboard\nVersion: {version}\n"
+        )
+        folder = self.path / "callboard" / "_skills" / "callboard"
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / "SKILL.md").write_bytes(skill)
+
+
+@pytest.fixture
+def site(tmp_path: Path) -> Site:
+    return Site(tmp_path / "site-packages")
+
+
+@pytest.fixture
+def run(site: Site, capsys: pytest.CaptureFixture[str]) -> Run:
+    def call(*argv: str | Path) -> Result:
+        words = [str(word) for word in argv]
+        if words[0] != "remove":
+            words += ["--site-packages", str(site.path)]
+        code = main(words)
+        out, err = capsys.readouterr()
+        return Result(code, out, err)
+
+    return call
+
+
+@pytest.fixture
+def skills(tmp_path: Path) -> Path:
+    return tmp_path / "home" / ".claude" / "skills"
+
+
+def _files(root: Path) -> dict[str, bytes]:
+    return {
+        path.relative_to(root).as_posix(): path.read_bytes()
+        for path in sorted(root.rglob("*"))
+        if path.is_file()
+    }
+
+
+def _state(run: Run) -> str:
+    (line,) = run("status").out.splitlines()
+    return line.split("  ")[2]
+
+
+def test_the_integration_uses_only_public_flyrail_names() -> None:
+    root = Path(callboard_skill.__file__).parent
+    nodes = [node for path in root.glob("*.py") for node in ast.walk(ast.parse(path.read_text()))]
+    plain = {alias.name for node in nodes if isinstance(node, ast.Import) for alias in node.names}
+    sources = [node for node in nodes if isinstance(node, ast.ImportFrom)]
+    names = {alias.name for node in sources if node.module == "flyrail" for alias in node.names}
+    outside = {
+        module
+        for module in {*plain, *(node.module or "" for node in sources)}
+        if module.split(".")[0] not in sys.stdlib_module_names | {"callboard_skill"}
+    }
+    assert outside == {"flyrail"}
+    assert names <= set(flyrail.__all__)
+
+
+def test_status_on_a_fresh_home_writes_nothing(run: Run, tmp_path: Path) -> None:
+    result = run("status")
+    assert (result.code, result.out) == (0, "nothing installed\n")
+    assert not (tmp_path / "data-home").exists()
+
+
+def test_a_folder_install_copies_the_packaged_bytes(run: Run, skills: Path) -> None:
+    result = run("install", skills)
+    assert result.code == 0, result.err
+    assert _files(skills) == {"callboard/SKILL.md": SKILL}
+    assert _state(run) == "current"
+
+
+def test_installing_again_reports_that_it_is_current(run: Run, skills: Path) -> None:
+    run("install", skills)
+    assert run("install", skills).out.startswith("already current: callboard 1.0 skill")
+
+
+@pytest.mark.parametrize("version", ["1.0", "2.0"], ids=["same version", "new version"])
+def test_update_brings_changed_bytes(run: Run, site: Site, skills: Path, version: str) -> None:
+    run("install", skills)
+    site.publish(version, CHANGED)
+    assert _state(run) == f"differs from callboard {version}; run update"
+    assert run("update", skills).code == 0
+    assert _files(skills) == {"callboard/SKILL.md": CHANGED}
+    assert _state(run) == "current"
+
+
+@pytest.mark.parametrize("content", [SKILL, b"adapted\n"], ids=["identical", "adapted"])
+def test_an_unowned_copy_is_refused(run: Run, skills: Path, content: bytes) -> None:
+    (skills / "callboard").mkdir(parents=True)
+    (skills / "callboard" / "SKILL.md").write_bytes(content)
+    result = run("install", skills)
+    assert result.code == 1
+    assert "callboard-skill did not install it" in result.err
+    assert _files(skills) == {"callboard/SKILL.md": content}
+    assert run("status").out == "nothing installed\n"
+
+
+@pytest.mark.parametrize("command", ["install", "update", "remove"])
+def test_an_edited_copy_is_kept(run: Run, site: Site, skills: Path, command: str) -> None:
+    run("install", skills)
+    (skills / "callboard" / "SKILL.md").write_bytes(b"mine\n")
+    site.publish("2.0", CHANGED)
+    result = run(command, skills)
+    assert result.code == 1
+    assert "was edited; it stays as it is" in result.err
+    assert _files(skills) == {"callboard/SKILL.md": b"mine\n"}
+    assert _state(run) == "edited or missing"
+
+
+def test_a_file_added_to_the_skill_blocks_removal(run: Run, skills: Path) -> None:
+    run("install", skills)
+    (skills / "callboard" / "notes.md").write_bytes(b"mine\n")
+    assert run("remove", skills).code == 1
+    assert _files(skills) == {"callboard/SKILL.md": SKILL, "callboard/notes.md": b"mine\n"}
+
+
+def test_update_works_after_the_edited_folder_is_moved_away(run: Run, skills: Path) -> None:
+    run("install", skills)
+    (skills / "callboard" / "SKILL.md").write_bytes(b"mine\n")
+    (skills / "callboard").rename(skills / "my-callboard")
+    assert run("update", skills).code == 0
+    assert _files(skills) == {"callboard/SKILL.md": SKILL, "my-callboard/SKILL.md": b"mine\n"}
+
+
+@pytest.mark.parametrize("command", ["update", "remove"])
+def test_an_edited_copy_that_comes_back_during_the_change_is_kept(
+    run: Run, site: Site, skills: Path, monkeypatch: pytest.MonkeyPatch, command: str
+) -> None:
+    run("install", skills)
+    (skills / "callboard" / "SKILL.md").write_bytes(b"mine\n")
+    (skills / "callboard").rename(skills / "aside")
+    site.publish("2.0", CHANGED)
+
+    def apply_after_it_came_back(
+        plan: flyrail.LifecyclePreview, *, lock_timeout: float
+    ) -> flyrail.InstallationResult:
+        assert plan.replace_modified
+        (skills / "aside").rename(skills / "callboard")
+        return flyrail.apply_preview(plan, lock_timeout=lock_timeout)
+
+    monkeypatch.setattr("callboard_skill.installs.apply_preview", apply_after_it_came_back)
+    assert run(command, skills).code == 1
+    assert _files(skills) == {"callboard/SKILL.md": b"mine\n"}
+
+
+@pytest.mark.parametrize("command", ["update", "remove"])
+def test_an_edited_copy_moved_away_after_the_check_is_not_replaced(
+    run: Run, skills: Path, monkeypatch: pytest.MonkeyPatch, command: str
+) -> None:
+    run("install", skills)
+    (skills / "callboard" / "SKILL.md").write_bytes(b"mine\n")
+    observed = installs._plan
+
+    def plan_then_move(
+        install: installs.Install, bundle: flyrail.Bundle | None, *, replace: bool
+    ) -> flyrail.LifecyclePreview:
+        plan = observed(install, bundle, replace=replace)
+        if replace:
+            (skills / "callboard").rename(skills / "aside")
+        return plan
+
+    monkeypatch.setattr("callboard_skill.installs._plan", plan_then_move)
+    assert run(command, skills).code == 1
+    assert _files(skills) == {"aside/SKILL.md": b"mine\n"}
+
+
+@pytest.mark.parametrize("locked", [".", "callboard"], ids=["skills folder", "skill"])
+def test_an_unreadable_skill_is_not_taken_for_a_missing_one(
+    run: Run, skills: Path, locked: str
+) -> None:
+    run("install", skills)
+    (skills / "callboard" / "SKILL.md").write_bytes(b"mine\n")
+    (skills / locked).chmod(0)
+    result = run("remove", skills)
+    (skills / locked).chmod(0o700)
+    assert result.code == 1
+    assert "[Errno 13]" in result.err
+    assert _files(skills) == {"callboard/SKILL.md": b"mine\n"}
+
+
+def test_remove_works_after_the_folder_is_gone(run: Run, skills: Path) -> None:
+    run("install", skills)
+    shutil.rmtree(skills)
+    assert run("remove", skills).code == 0
+    assert run("status").out == "nothing installed\n"
+
+
+def test_other_skills_are_not_even_rewritten(
+    run: Run, site: Site, skills: Path, tmp_path: Path
+) -> None:
+    other = skills / "other" / "SKILL.md"
+    other.parent.mkdir(parents=True)
+    other.write_bytes(b"other\n")
+    linked = tmp_path / "linked"
+    linked.mkdir()
+    (skills / "linked").symlink_to(linked)
+    before = other.stat()
+    run("install", skills)
+    site.publish("2.0", CHANGED)
+    assert run("update", skills).code == 0
+    assert run("remove", skills).code == 0
+    after = other.stat()
+    assert (after.st_ino, after.st_mtime_ns) == (before.st_ino, before.st_mtime_ns)
+    assert sorted(path.name for path in skills.iterdir()) == ["linked", "other"]
+
+
+def test_remove_needs_no_callboard(run: Run, site: Site, skills: Path) -> None:
+    run("install", skills)
+    shutil.rmtree(site.path)
+    assert run("remove", skills).code == 0
+    assert _files(skills) == {}
+
+
+@pytest.mark.parametrize("installed_first", [True, False], ids=["installed", "not installed"])
+def test_naming_the_skill_instead_of_its_parent_does_no_harm(
+    run: Run, skills: Path, installed_first: bool
+) -> None:
+    if installed_first:
+        run("install", skills)
+    result = run("install", skills / "callboard")
+    assert result.code == 1
+    assert "name the folder that holds the skills" in result.err
+    assert run("install", skills).code == 0
+    assert _state(run) == "current"
+
+
+@pytest.mark.parametrize("inside", ["sub", "sub/deeper"])
+def test_a_folder_inside_the_installed_skill_is_refused(
+    run: Run, skills: Path, inside: str
+) -> None:
+    run("install", skills)
+    result = run("install", skills / "callboard" / inside)
+    assert result.code == 1
+    assert "belongs to a skill" in result.err
+    assert _state(run) == "current"
+
+
+def test_a_repository_that_is_a_skill_can_have_a_skills_folder(run: Run, tmp_path: Path) -> None:
+    (tmp_path / "SKILL.md").write_bytes(b"other\n")
+    assert run("install", tmp_path / ".claude" / "skills").code == 0
+
+
+@pytest.mark.parametrize("inside", [".", "deeper"], ids=["itself", "inside"])
+def test_the_folder_with_the_records_is_refused(run: Run, tmp_path: Path, inside: str) -> None:
+    result = run("install", tmp_path / "data-home" / "callboard-skill" / inside)
+    assert result.code == 1
+    assert "keeps its records" in result.err
+    assert not (tmp_path / "data-home").exists()
+
+
+def test_foreign_folders_beside_the_records_are_ignored(
+    run: Run, skills: Path, tmp_path: Path
+) -> None:
+    run("install", skills)
+    state = tmp_path / "data-home" / "callboard-skill"
+    (state / "notes").mkdir(mode=0o755)
+    (store,) = [path for path in state.iterdir() if path.name != "notes"]
+    shutil.copytree(store, state / ("0" * 64))
+    assert _state(run) == "current"
+    assert run("remove", skills).code == 0
+
+
+def test_one_unreadable_record_does_not_stop_the_others(
+    run: Run, skills: Path, tmp_path: Path
+) -> None:
+    run("install", skills)
+    broken = tmp_path / "data-home" / "callboard-skill" / ("0" * 64)
+    broken.mkdir()
+    broken.chmod(0o755)
+    result = run("status")
+    assert result.code == 1
+    assert result.out == f"{skills}  1.0  current\n"
+    assert f"cannot read the record {broken}" in result.err
+    assert run("remove", skills).code == 0
+
+
+def test_a_garbled_record_does_not_stop_the_others(run: Run, skills: Path, tmp_path: Path) -> None:
+    run("install", skills)
+    broken = installs.chosen(tmp_path / "data-home" / "callboard-skill", tmp_path).store
+    broken.write("folder", b"\xff", expected=None)
+    result = run("status")
+    assert result.code == 1
+    assert result.out == f"{skills}  1.0  current\n"
+    assert "cannot read the record" in result.err
+
+
+def test_a_new_install_behind_a_link_wins_over_the_old_record(
+    run: Run, skills: Path, tmp_path: Path
+) -> None:
+    run("install", skills)
+    moved = tmp_path / "moved"
+    skills.rename(moved)
+    skills.symlink_to(moved)
+    (moved / "callboard").rename(tmp_path / "old")
+    assert run("install", skills).code == 0
+    assert run("update", skills).code == 0
+    assert run("remove", skills).code == 0
+    assert _files(moved) == {}
+
+
+def test_an_unknown_user_in_the_path_is_an_error(run: Run) -> None:
+    result = run("install", "~no-such-user/skills")
+    assert result.code == 1
+    assert result.err.startswith("callboard-skill: ~no-such-user/skills: ")
+
+
+def test_another_spelling_of_the_folder_is_the_same_install(run: Run, tmp_path: Path) -> None:
+    (tmp_path / "Skills").mkdir()
+    if not (tmp_path / "skills").exists():
+        pytest.skip("the file system tells upper from lower case")
+    assert run("install", tmp_path / "skills").code == 0
+    assert run("install", tmp_path / "Skills").out.startswith("already current")
+    assert run("remove", tmp_path / "SKILLS").code == 0
+
+
+def test_a_parent_of_a_used_folder_does_not_block_it(run: Run, skills: Path) -> None:
+    run("install", skills)
+    assert run("install", skills.parent).code == 0
+    assert run("remove", skills.parent).code == 0
+    assert run("update", skills).code == 0
+    assert _state(run) == "current"
+
+
+def test_a_folder_reached_through_a_link_is_the_same_install(
+    run: Run, skills: Path, tmp_path: Path
+) -> None:
+    skills.mkdir(parents=True)
+    link = tmp_path / "link"
+    link.symlink_to(skills)
+    assert run("install", link).code == 0
+    assert _state(run) == "current"
+    assert run("remove", link).code == 0
+
+
+def test_each_folder_updates_on_its_own(run: Run, site: Site, skills: Path, tmp_path: Path) -> None:
+    other = tmp_path / "other-skills"
+    run("install", skills)
+    run("install", other)
+    site.publish("2.0", CHANGED)
+    assert run("update", other).code == 0
+    assert _files(skills) == {"callboard/SKILL.md": SKILL}
+    assert _files(other) == {"callboard/SKILL.md": CHANGED}
+    assert run("status").code == 1
+
+
+def test_a_linked_skill_is_refused(run: Run, skills: Path, tmp_path: Path) -> None:
+    source = tmp_path / "checkout"
+    source.mkdir()
+    skills.mkdir(parents=True)
+    (skills / "callboard").symlink_to(source)
+    assert run("install", skills).code == 1
+    assert (skills / "callboard").is_symlink()
+
+
+def test_a_failed_first_install_can_be_removed(run: Run, tmp_path: Path) -> None:
+    folder = tmp_path / "locked"
+    folder.mkdir()
+    folder.chmod(0o500)
+    result = run("install", folder)
+    folder.chmod(0o700)
+    assert result.code == 1
+    assert "Permission denied" in result.err
+    assert _state(run) == "interrupted; run update or remove"
+    assert run("remove", folder).code == 0
+    assert run("status").out == "nothing installed\n"
+
+
+def test_an_unknown_path_cannot_be_removed(run: Run, skills: Path) -> None:
+    result = run("remove", skills)
+    assert (result.code, result.err) == (
+        1,
+        f"callboard-skill: nothing installed in {skills}; see callboard-skill status\n",
+    )
+
+
+def test_an_environment_without_callboard_is_an_error(run: Run, site: Site, skills: Path) -> None:
+    shutil.rmtree(site.path)
+    result = run("install", skills)
+    assert result.code == 1
+    assert f"no callboard package in {site.path}" in result.err
+
+
+def test_a_callboard_without_the_skill_is_an_error(run: Run, site: Site, skills: Path) -> None:
+    shutil.rmtree(site.path / "callboard" / "_skills")
+    result = run("install", skills)
+    assert result.code == 1
+    assert "callboard 1.0 has no bundled skill" in result.err
+
+
+def test_two_callboards_on_the_import_path_are_ambiguous(
+    tmp_path: Path,
+    skills: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    paths = [str(Site(tmp_path / name).path) for name in ("one", "two")]
+    monkeypatch.setattr("sys.path", [*paths, *sys.path])
+    assert main(["install", str(skills)]) == 1
+    assert "more than one callboard package in this environment" in capsys.readouterr().err
+
+
+def test_two_versions_in_one_folder_are_ambiguous(run: Run, site: Site, skills: Path) -> None:
+    newer = Site(site.path.with_name("newer"))
+    newer.publish("2.0", CHANGED)
+    shutil.copytree(newer.path / "callboard-2.0.dist-info", site.path / "callboard-2.0.dist-info")
+    result = run("install", skills)
+    assert result.code == 1
+    assert f"1.0 in {site.path}, 2.0 in {site.path}" in result.err
+    assert not skills.exists()
+
+
+def test_a_folder_listed_twice_on_the_import_path_counts_once(
+    site: Site, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("sys.path", [str(site.path), str(site.path)])
+    assert packaged_skill(None).version == "1.0"
+
+
+def test_status_without_a_callboard_still_lists_the_installs(
+    run: Run, site: Site, skills: Path
+) -> None:
+    run("install", skills)
+    shutil.rmtree(site.path)
+    result = run("status")
+    assert result.code == 1
+    assert result.out == f"{skills}  1.0  installed; no callboard package to compare with\n"
+    assert f"no callboard package in {site.path}" in result.err
+
+
+def test_a_relative_data_home_is_refused(
+    run: Run, skills: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("XDG_DATA_HOME", "data")
+    assert run("install", skills).err == (
+        "callboard-skill: XDG_DATA_HOME must be an absolute path; got 'data'\n"
+    )
+
+
+def test_the_state_defaults_to_the_home_folder(
+    run: Run, skills: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("XDG_DATA_HOME")
+    assert run("install", skills).code == 0
+    assert (tmp_path / "home" / ".local" / "share" / "callboard-skill").is_dir()
+
+
+def test_a_change_waits_for_another_one_in_the_same_folder(
+    run: Run, skills: Path, tmp_path: Path
+) -> None:
+    store = installs.chosen(tmp_path / "data-home" / "callboard-skill", skills).store
+    with store.lock("folder", 0), pytest.MonkeyPatch.context() as patch:
+        patch.setattr("callboard_skill.installs.LOCK_TIMEOUT", 0.0)
+        result = run("install", skills)
+    assert (result.code, result.err) == (
+        1,
+        "callboard-skill: another callboard-skill is changing this folder\n",
+    )
+    assert not skills.exists()
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        None,
+        b"",
+        b"Metadata-Version: 2.4\nName: callboard\n\nVersion: 1.0\n",
+        b"Name: callboard\nVersion:\n",
+        b"Name: callboard\nVersion: \xff\n",
+    ],
+    ids=["no file", "empty file", "only in the text", "no value", "not text"],
+)
+def test_incomplete_metadata_is_an_error(
+    run: Run, site: Site, skills: Path, text: bytes | None
+) -> None:
+    metadata = site.path / "callboard-1.0.dist-info" / "METADATA"
+    metadata.unlink()
+    if text is not None:
+        metadata.write_bytes(text)
+    result = run("install", skills)
+    assert result.code == 1
+    assert f"callboard's package metadata in {site.path}" in result.err
+
+
+class _KilledError(BaseException):
+    pass
+
+
+@pytest.fixture
+def killed_update(run: Run, site: Site, skills: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    run("install", skills)
+    site.publish("2.0", CHANGED)
+    write = flyrail.DirectoryStore.write
+
+    def die_once_the_files_changed(
+        store: flyrail.DirectoryStore, key: str, data: bytes, *, expected: bytes | None
+    ) -> bool:
+        if _files(skills) == {"callboard/SKILL.md": CHANGED}:
+            raise _KilledError
+        return write(store, key, data, expected=expected)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(flyrail.DirectoryStore, "write", die_once_the_files_changed)
+        with pytest.raises(_KilledError):
+            run("update", skills)
+    assert _state(run) == "interrupted; run update or remove"
+
+
+@pytest.mark.usefixtures("killed_update")
+@pytest.mark.parametrize(
+    ("command", "left"), [("update", {"callboard/SKILL.md": CHANGED}), ("remove", {})]
+)
+def test_a_killed_update_can_be_finished_or_undone(
+    run: Run, skills: Path, command: str, left: dict[str, bytes]
+) -> None:
+    assert run(command, skills).code == 0
+    assert _files(skills) == left
+
+
+@pytest.mark.usefixtures("killed_update")
+def test_an_edit_after_a_kill_is_kept(run: Run, skills: Path) -> None:
+    (skills / "callboard" / "SKILL.md").write_bytes(b"mine\n")
+    result = run("update", skills)
+    assert result.code == 1
+    assert "move your version to another place" in result.err
+    (skills / "callboard").rename(skills / "mine")
+    assert run("update", skills).code == 0
+    assert _files(skills) == {"callboard/SKILL.md": CHANGED, "mine/SKILL.md": b"mine\n"}
+
+
+@pytest.mark.usefixtures("killed_update")
+@pytest.mark.parametrize("backup_left", [True, False], ids=["changed backup", "no backup"])
+def test_a_failed_recovery_discards_nothing(
+    run: Run, skills: Path, tmp_path: Path, backup_left: bool
+) -> None:
+    shutil.rmtree(skills / "callboard")
+    (store,) = (tmp_path / "data-home" / "callboard-skill").iterdir()
+    (backup,) = store.rglob("SKILL.md")
+    if backup_left:
+        backup.write_bytes(b"only copy\n")
+    else:
+        shutil.rmtree(backup.parent)
+    before = _files(store)
+    for command in ("update", "remove"):
+        result = run(command, skills)
+        assert result.code == 1
+        assert f"Do not delete its records in {store}" in result.err
+        assert f"its working files in {backup.parents[2]}." in result.err
+    assert _files(store) == before
+    assert _state(run) == "interrupted; run update or remove"
+
+
+@pytest.mark.usefixtures("killed_update")
+def test_a_recovery_without_permission_can_be_repeated(
+    run: Run, skills: Path, tmp_path: Path
+) -> None:
+    (store,) = (tmp_path / "data-home" / "callboard-skill").iterdir()
+    before = _files(store)
+    skills.chmod(0o500)
+    result = run("update", skills)
+    skills.chmod(0o700)
+    assert result.code == 1
+    assert "Restore any missing permission" in result.err
+    assert _files(store) == before
+    assert run("update", skills).code == 0
+    assert _state(run) == "current"
+
+
+def test_a_recovery_that_leaves_paths_behind_is_not_a_success(
+    run: Run, skills: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    run("install", skills)
+    install = installs.chosen(tmp_path / "data-home" / "callboard-skill", skills)
+    leftover = tmp_path / "leftover"
+    seen = install.observe()
+    unfinished = replace(
+        seen, resources=tuple(replace(item, recovery_paths=(leftover,)) for item in seen.resources)
+    )
+    monkeypatch.setattr(installs.Install, "observe", lambda _install: unfinished)
+    result = run("remove", skills)
+    assert result.code == 1
+    assert f"its working files in {leftover}." in result.err
+    assert _files(skills) == {"callboard/SKILL.md": SKILL}

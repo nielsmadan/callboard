@@ -86,6 +86,9 @@ the kit's fixtures.
   `tests/contract/`.
 - The agent skill lives in `skills/callboard/SKILL.md` and is bundled into the wheel as
   `callboard/_skills/`. Keep it under 150 lines.
+- `helpers/skill` is the optional `callboard-skill` package that installs that skill. It imports
+  only Flyrail's public names, never `callboard`, and is a dev dependency so that
+  `tests/test_skill_install.py` runs in the normal suite.
 - Every `$ callboard …` line and every inline `callboard …` span without `…`, `...` or `[` in
   `README.md`, `docs/app.md`, `docs/user/` and the skill must parse (`tests/test_docs.py`).
   Example output in the docs is pasted from real runs, never written by hand; a run against a

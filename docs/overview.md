@@ -27,6 +27,8 @@ App:
 For agents:
 
 - [Agent skill](../skills/callboard/SKILL.md): bundled in the wheel as `callboard/_skills/`.
+- [Skill installer](../helpers/skill/README.md): the optional `callboard-skill` package that
+  installs, updates and removes that skill.
 
 For builders:
 
@@ -83,6 +85,8 @@ For builders:
 - [0018 — Opt-in group rings through away](decisions/0018-away-group-rings.md): narrow
   `[[away.allow_group_rings]]` exceptions for exact local human group mentions at `idle`, fail-closed
   rechecks, and preserving away on startup `autojoin`.
+- [0019 — An optional installer for the bundled skill](decisions/0019-skill-installer.md): why the
+  installer is a separate package, where it takes the skill from, and what it refuses to touch.
 - [Live smoke](tests/smoke.md): the end-to-end run against real agents, and its record.
 - [Isolated OpenCode QA](tests/opencode.md): credential-free multi-root OpenCode exact-claim and delivery verification.
 - [Federation renderer tests](tests/federation.md): interpreter isolation and trust checks.
