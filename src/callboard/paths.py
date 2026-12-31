@@ -3,6 +3,7 @@ from pathlib import Path
 
 from callboard.errors import CallboardError
 from callboard.trusted_paths import (
+    UnlinkedFileError,
     checked_directory,
     checked_executable_directory,
     open_checked_file,
@@ -11,6 +12,7 @@ from callboard.trusted_paths import (
 )
 
 __all__ = [
+    "UnlinkedFileError",
     "attachments_dir",
     "checked_directory",
     "checked_executable",

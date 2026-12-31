@@ -24,6 +24,10 @@ _MAX_CONFIG_BYTES = 256 * 1024
 FEDERATION_PATH = "CALLBOARD_FEDERATION_PATH"
 
 
+class UnlinkedFileError(PermissionError):
+    pass
+
+
 def _open_directory(name: str, parent: int | None, *, create: bool) -> int:
     flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
     try:
@@ -170,8 +174,11 @@ def _open_checked_file(
                 trusted_install_uids=trusted_install_uids,
             )
         )
-        if stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and trusted:
-            return fd
+        if stat.S_ISREG(info.st_mode) and trusted:
+            if info.st_nlink == 1:
+                return fd
+            if info.st_nlink == 0:
+                raise UnlinkedFileError(f"untrusted file '{name}'")
         raise PermissionError(f"untrusted file '{name}'")
     except BaseException:
         os.close(fd)
