@@ -24,5 +24,6 @@ pre-push:
       priority: 2
     app-check:
       glob: "app/**"
-      run: just app check
+      # Git sets GIT_DIR for hooks in a linked worktree, which breaks Xcode's package checkouts.
+      run: unset $(git rev-parse --local-env-vars) && just app check
       priority: 3
