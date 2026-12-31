@@ -11,6 +11,7 @@ from callboard.models import (
     Attention,
     Conversation,
     GroupInfo,
+    GroupOpenness,
     ListedGroup,
     NewGroup,
     Participant,
@@ -35,6 +36,12 @@ _ATTENTION_SCHEMA = 17
 _NOT_RETIRED = (
     "NOT coalesce(("
     "SELECT i.retired FROM group_instances AS i"
+    " WHERE i.conversation_id = c.id ORDER BY i.version DESC LIMIT 1"
+    "), 0)"
+)
+_REMOTE_OPEN = (
+    "coalesce(("
+    "SELECT i.remote_open AND NOT i.retired FROM group_instances AS i"
     " WHERE i.conversation_id = c.id ORDER BY i.version DESC LIMIT 1"
     "), 0)"
 )
@@ -100,6 +107,26 @@ def aliases_of(
     for row in rows:
         found[row[1]].append(row[0])
     return {conversation_id: tuple(aliases) for conversation_id, aliases in found.items()}
+
+
+def openness_of(
+    conn: sqlite3.Connection, conversation_ids: Sequence[str]
+) -> dict[str, GroupOpenness]:
+    version = schema_version(conn)
+    local = "c.open" if version >= _OPEN_GROUP_SCHEMA else "NULL"
+    remote = "NULL"
+    if version >= _SHARED_GROUP_SCHEMA:
+        local, remote = f"c.open AND {_NOT_RETIRED}", _REMOTE_OPEN
+    rows = conn.execute(
+        f"SELECT c.id, {local}, {remote} FROM conversations AS c"
+        " WHERE c.kind = 'group' AND c.id IN (SELECT value FROM json_each(?)) ORDER BY c.id",
+        (json.dumps(list(conversation_ids)),),
+    )
+    return {row[0]: GroupOpenness(_known(row[1]), _known(row[2])) for row in rows}
+
+
+def _known(value: int | None) -> bool | None:
+    return None if value is None else bool(value)
 
 
 def members(conn: sqlite3.Connection, conversation_id: str) -> list[str]:

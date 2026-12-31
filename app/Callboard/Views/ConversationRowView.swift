@@ -1,6 +1,16 @@
 import CallboardKit
 import SwiftUI
 
+private extension GroupJoining.Access {
+    var symbol: String {
+        switch self {
+        case .open: "lock.open"
+        case .closed: "lock"
+        case .unknown: "questionmark.circle"
+        }
+    }
+}
+
 struct ConversationRowView: View {
     let row: ConversationRow
     let mode: ListMode
@@ -25,6 +35,12 @@ struct ConversationRowView: View {
                 }
             }
             Spacer(minLength: 4)
+            if let joining = row.joining {
+                Image(systemName: joining.overall.symbol)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .help(joining.label)
+            }
             VStack(alignment: .trailing, spacing: 2) {
                 if mode == .recent, let lastAt = row.lastAt {
                     TimelineView(.everyMinute) { context in
@@ -61,6 +77,7 @@ struct ConversationRowView: View {
 
     private var accessibilityText: String {
         let count = row.newCount > 0 ? "\(row.newCount) new" : nil
-        return [row.title, row.machine, count, previewLine].compactMap(\.self).joined(separator: ", ")
+        return [row.title, row.machine, row.joining?.label, count, previewLine].compactMap(\.self)
+            .joined(separator: ", ")
     }
 }

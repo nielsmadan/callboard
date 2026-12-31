@@ -10,7 +10,7 @@ from callboard.cli import main
 from callboard.models import ADMIN_BODY_LIMIT, ADMIN_STATUS_LIMIT
 from callboard.observe import MAX_BODY_BYTES, MAX_DELIVERIES
 from callboard.observe import page as observe_page
-from callboard.paths import store_path
+from callboard.paths import config_path, store_path
 from callboard.store import MIGRATIONS, connect, migrate, open_readonly, schema_version
 from helpers import CLOCK, Callboard, FakeBellhop, chat_scenario, load_golden, rows, seed
 
@@ -46,6 +46,76 @@ def page(cb: Callboard, *argv: str) -> dict[str, Any]:
 @pytest.mark.usefixtures("scenario")
 def test_conversations_json_matches_the_golden(cb: Callboard) -> None:
     assert cb("admin", "conversations", "--json").json() == golden("admin-conversations.json")
+
+
+@pytest.mark.parametrize(
+    ("flags", "expected"),
+    [
+        pytest.param((), (False, False), id="closed"),
+        pytest.param(("--open",), (True, False), id="local"),
+        pytest.param(("--remote-open",), (False, True), id="paired machines"),
+        pytest.param(("--open", "--remote-open"), (True, True), id="both"),
+    ],
+)
+@pytest.mark.usefixtures("scenario")
+def test_group_summaries_say_who_may_join(
+    cb: Callboard, flags: tuple[str, ...], expected: tuple[bool, bool]
+) -> None:
+    config = config_path(os.environ)
+    config.parent.mkdir(parents=True, exist_ok=True)
+    config.write_text('[federation]\nmachine = "laptop"\n', encoding="utf-8")
+    created = cb("--as", "enki", "group", "create", "crew", "--members", "nanna", *flags)
+    assert (created.code, created.err) == (0, "")
+    listed = next(item for item in summaries(cb) if item["id"] == "group:crew")
+    shown = page(cb, "group:crew")["conversation"]
+    info = cb("--as", "enki", "group", "info", "crew", "--json").json()["group"]
+    assert (listed["open"], listed["remote_open"]) == expected
+    assert (shown["open"], shown["remote_open"]) == expected
+    assert listed["open"] == info["open"]
+
+
+@pytest.mark.usefixtures("scenario")
+def test_only_groups_carry_joining_fields(cb: Callboard) -> None:
+    mail = ("mail", "send", "--to", "nanna", "--subject", "plan", "draft")
+    assert cb("--as", "enki", *mail).code == 0
+    joining = {"open", "remote_open"}
+    assert {item["kind"]: joining & item.keys() for item in summaries(cb)} == {
+        "group": joining,
+        "dm": set(),
+        "mail": set(),
+    }
+
+
+@pytest.mark.parametrize(
+    ("version", "expected"),
+    [
+        pytest.param(2, (None, None), id="before open groups"),
+        pytest.param(3, (True, None), id="open groups"),
+        pytest.param(9, (True, None), id="last before shared groups"),
+        pytest.param(10, (True, False), id="shared groups"),
+    ],
+)
+def test_joining_an_older_store_does_not_record_is_null(
+    cb: Callboard, version: int, expected: tuple[bool | None, bool | None]
+) -> None:
+    path = Path(store())
+    path.parent.mkdir(parents=True)
+    with closing(connect(path)) as conn:
+        migrate(conn, MIGRATIONS[:version])
+        conn.execute(
+            "INSERT INTO participants (handle, kind, created_at) VALUES ('enki', 'human', ?)",
+            (CLOCK,),
+        )
+        conn.execute(
+            "INSERT INTO conversations (id, kind, name, created_by, created_at)"
+            " VALUES ('group:ops', 'group', 'ops', 'enki', ?)",
+            (CLOCK,),
+        )
+        conn.execute("INSERT INTO members VALUES ('group:ops', 'enki', 'member', ?)", (CLOCK,))
+        if version >= 3:
+            conn.execute("UPDATE conversations SET open = 1")
+    (ops,) = summaries(cb)
+    assert (ops["open"], ops["remote_open"]) == expected
 
 
 @pytest.mark.usefixtures("scenario")

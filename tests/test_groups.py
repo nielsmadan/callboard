@@ -4754,6 +4754,47 @@ def test_replica_group_conflict_reports_metadata_rejection_without_description_t
     assert (info["name"], info["description"]) == ("laptop/ops-free", canary_two)
 
 
+def _joining(machine: Machine, conversation_id: str) -> tuple[bool | None, bool | None]:
+    found = next(
+        item
+        for item in machine.ok("admin", "conversations")["conversations"]
+        if item["id"] == conversation_id
+    )
+    return found["open"], found["remote_open"]
+
+
+def test_a_replica_reports_the_remote_joining_its_home_announced(
+    nodes: tuple[Network, Machine, Machine, Machine],
+) -> None:
+    _, home, studio, _ = nodes
+    home.as_("sam", "group", "create", "ops", "--open", "--remote-open", "--members", "studio/sam")
+    home.as_("sam", "group", "create", "private", "--members", "studio/sam")
+    home.ok("federation", "sync")
+    assert (_joining(home, LOCAL), _joining(home, "group:private")) == (
+        (True, True),
+        (False, False),
+    )
+    assert (_joining(studio, REMOTE), _joining(studio, "group:laptop/private")) == (
+        (False, True),
+        (False, False),
+    )
+    assert studio.as_("sam", "group", "info", "laptop/ops")["group"]["open"] is False
+
+
+def test_a_retired_group_is_closed_until_a_new_generation_opens(
+    nodes: tuple[Network, Machine, Machine, Machine],
+) -> None:
+    _, home, _, _ = nodes
+    home.as_("sam", "group", "create", "ops", "--open", "--remote-open")
+    _send(home, "kept in history")
+    home.as_("sam", "group", "leave", "ops")
+    with closing(open_store(home.store)) as conn:
+        conn.execute("UPDATE conversations SET open = 1")
+    assert _joining(home, LOCAL) == (False, False)
+    home.as_("sam", "group", "create", "ops", "--remote-open")
+    assert _joining(home, LOCAL) == (False, True)
+
+
 def test_retired_open_shared_and_formerly_shared_groups_are_not_joinable_or_listed(
     nodes: tuple[Network, Machine, Machine, Machine],
 ) -> None:

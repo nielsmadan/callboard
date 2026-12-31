@@ -159,6 +159,12 @@ class ListedGroup:
 
 
 @dataclass(frozen=True)
+class GroupOpenness:
+    local: bool | None
+    remote: bool | None
+
+
+@dataclass(frozen=True)
 class NewGroup:
     name: str
     project: str | None
@@ -404,6 +410,7 @@ class ConversationSummary:
     first_seq: int | None
     last: Sequenced | None
     aliases: tuple[str, ...] = ()
+    openness: GroupOpenness | None = None
 
 
 @dataclass(frozen=True)

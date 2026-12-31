@@ -1096,7 +1096,7 @@ Shared group history is scoped to messages admitted to local participants.
 {"schema_version": 1, "status": "ok", "warnings": [],
  "store": "/home/u/.local/share/callboard/callboard.sqlite", "cursor": 5, "conversations": [
   {"id": "group:ops", "kind": "group", "name": "ops", "subject": null, "description": "release train", "project": "bellhop",
-   "archived": false, "created_by": "enki", "created_at": "2026-12-30T09:19:37Z", "members": ["enki", "nanna", "robin"], "aliases": ["group:deploys"],
+   "archived": false, "open": false, "remote_open": false, "created_by": "enki", "created_at": "2026-12-30T09:19:37Z", "members": ["enki", "nanna", "robin"], "aliases": ["group:deploys"],
    "messages": 3, "first_seq": 3,
    "last": {"seq": 5, "id": "cb_e392939f30af", "sender": "robin",
             "created_at": "2026-12-30T09:19:38Z", "preview": "on it"}},
@@ -1106,7 +1106,7 @@ Shared group history is scoped to messages admitted to local participants.
    "last": {"seq": 2, "id": "cb_5183d77f904a", "sender": "nanna",
             "created_at": "2026-12-30T09:19:38Z", "preview": "rebased, tests pass"}},
   {"id": "group:release", "kind": "group", "name": "release", "subject": null, "description": null, "project": null,
-   "archived": false, "created_by": "enki", "created_at": "2026-12-30T09:19:37Z", "members": ["enki", "robin"], "aliases": [],
+   "archived": false, "open": false, "remote_open": false, "created_by": "enki", "created_at": "2026-12-30T09:19:37Z", "members": ["enki", "robin"], "aliases": [],
    "messages": 0, "first_seq": null, "last": null}
 ], "status_cursor": 0}
 ```
@@ -1118,7 +1118,15 @@ created. Each conversation summary has the conversation's fields, its sorted `me
 message count `messages`, the `seq` of its first message `first_seq`, and its latest message
 `last`, both `null` without messages. `archived` is `true` for an archived conversation, which
 `admin conversations` leaves out unless `--include-archived`; `admin history` and `admin watch`
-always include it. `kind` is `dm`, `group`, `mail` or `topic`. `preview` is the
+always include it. Groups also carry `open` and `remote_open`; other kinds leave both out.
+`open` says whether participants on this machine can join by themselves, as in `group info`.
+`remote_open` says whether participants on paired machines can request to join (`--remote-open`).
+Both are `false` for a group retired on this machine. On a machine other than the group's home, `open`
+is `false` and `remote_open` is what the home last announced. A home does not announce that a group
+has ended, so a join can still be refused with `group_closed`. Either is `null` when the store is
+too old to record it, and output from an older callboard has neither key; treat both cases as
+unknown, not as closed.
+`kind` is `dm`, `group`, `mail` or `topic`. `preview` is the
 body on one line (control characters escaped), cut to 140 characters. A flagged latest message
 has `last.flagged: true` and a warning as its preview. A deleted latest message has
 `last.deleted: true`. Flagged mail subjects use the same
@@ -1194,7 +1202,7 @@ missing store, returns `conversation_not_found` (exit 3).
 {"schema_version": 1, "status": "ok", "warnings": [], "event": "snapshot",
  "store": "/home/u/.local/share/callboard/callboard.sqlite", "cursor": 1, "conversations": [
   {"id": "group:ops", "kind": "group", "name": "ops", "subject": null, "description": null, "project": null,
-   "archived": false, "created_by": "enki", "created_at": "2026-12-30T09:19:37Z", "members": ["enki", "nanna", "robin"], "aliases": [],
+   "archived": false, "open": false, "remote_open": false, "created_by": "enki", "created_at": "2026-12-30T09:19:37Z", "members": ["enki", "nanna", "robin"], "aliases": [],
    "messages": 1, "first_seq": 1,
    "last": {"seq": 1, "id": "cb_34344ad623af", "sender": "enki",
             "created_at": "2026-12-30T09:19:37Z", "preview": "@nanna please review the release notes"}}
@@ -1206,7 +1214,7 @@ missing store, returns `conversation_not_found` (exit 3).
    "attachments": [], "body_truncated": false}
  ], "conversations": [
   {"id": "group:ops", "kind": "group", "name": "ops", "subject": null, "description": null, "project": null,
-   "archived": false, "created_by": "enki", "created_at": "2026-12-30T09:19:37Z", "members": ["enki", "nanna", "robin"], "aliases": [],
+   "archived": false, "open": false, "remote_open": false, "created_by": "enki", "created_at": "2026-12-30T09:19:37Z", "members": ["enki", "nanna", "robin"], "aliases": [],
    "messages": 2, "first_seq": 1,
    "last": {"seq": 2, "id": "cb_c4c20f9bff4c", "sender": "nanna",
             "created_at": "2026-12-30T09:19:38Z", "preview": "two typos, otherwise fine"}}
@@ -1220,7 +1228,7 @@ missing store, returns `conversation_not_found` (exit 3).
   file is replaced at the same path. It is null when there is no readable store.
   A missing store, or one with no schema yet, is a snapshot with `cursor` 0 and no
   conversations. A fresh snapshot follows whenever a conversation is created or dropped or gets its first message, a group is renamed or
-  its description changes, its members change, a message is deleted, or the store file
+  its description changes, its members or who may join change, a message is deleted, or the store file
   appears, disappears or is replaced. It covers the messages read with it, which do not appear in a `messages` line,
   and the status changes read with it, which do not appear in a `message_status` line.
 - A `messages` line has 0 to 200 new messages (0 only on an archive change), oldest first, whose

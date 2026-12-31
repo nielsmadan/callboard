@@ -20,7 +20,7 @@ struct FleetTests {
         let right = try #require(await studio.source.feed(0))
         left.yield(Make.snapshot([
             Make.conversation("dm:nanna"),
-            Make.conversation(sharedID, name: "release", seqs: [100])
+            Make.conversation(sharedID, name: "release", seqs: [100], joining: ["open": true, "remote_open": false])
         ]))
         right.yield(Make.snapshot([
             Make.conversation(sharedID, name: "release", seqs: [2], lastAt: "2026-11-15T09:00:00Z"),
@@ -37,6 +37,8 @@ struct FleetTests {
         let recent = fleet.sections(mode: .recent).flatMap(\.rows)
         #expect(recent.map(\.id) == ["host:studio|group:release", "local|group:release", "local|dm:nanna"])
         #expect(recent.map(\.machine) == ["studio", "This Mac", "This Mac"])
+        #expect(recent.map(\.joining?.local) == [.unknown, .open, nil])
+        #expect(recent.map(\.joining?.pairedMachines) == [.unknown, .closed, nil])
         fleet.show(.archive)
         #expect(fleet.sections(mode: .grouped).flatMap(\.rows).map(\.id) == ["host:studio|group:archive"])
     }

@@ -34,6 +34,7 @@ struct ModelsTests {
         #expect(snapshot.conversations.map(\.isArchived) == [false, false])
         #expect(snapshot.conversations.map(\.description) == [nil, nil])
         #expect(snapshot.conversations.map(\.formerIds) == [[], []])
+        #expect(snapshot.conversations.map(\.joining) == [GroupJoining(local: .closed, pairedMachines: .closed), nil])
     }
 
     @Test func aDeletionUpdateReplacesTheLoadedBody() throws {
@@ -93,6 +94,27 @@ struct ModelsTests {
         let summary = try decoder.decode(ConversationSummary.self, from: Data(summaryJSON(kind: "group").utf8))
         #expect(summary.description == nil)
         #expect(summary.formerIds == [])
+    }
+
+    @Test(arguments: [
+        (#""open": true, "remote_open": true,"#, GroupJoining(local: .open, pairedMachines: .open)),
+        (#""open": true, "remote_open": false,"#, GroupJoining(local: .open, pairedMachines: .closed)),
+        (#""open": false, "remote_open": true,"#, GroupJoining(local: .closed, pairedMachines: .open)),
+        (#""open": false, "remote_open": false,"#, GroupJoining(local: .closed, pairedMachines: .closed)),
+        (#""open": false, "remote_open": null,"#, GroupJoining(local: .closed, pairedMachines: .unknown)),
+        (#""open": null, "remote_open": null,"#, GroupJoining(local: .unknown, pairedMachines: .unknown)),
+        ("", GroupJoining(local: .unknown, pairedMachines: .unknown))
+    ])
+    func groupJoiningDecodesEachScopeAndKeepsMissingValuesUnknown(fields: String, joining: GroupJoining) throws {
+        let json = summaryJSON(kind: "group", fields: fields)
+        let summary = try decoder.decode(ConversationSummary.self, from: Data(json.utf8))
+        #expect(summary.joining == joining)
+    }
+
+    @Test(arguments: ["dm", "mail", "topic", "carrier-pigeon"])
+    func onlyGroupsHaveJoining(kind: String) throws {
+        let summary = try decoder.decode(ConversationSummary.self, from: Data(summaryJSON(kind: kind).utf8))
+        #expect(summary.joining == nil)
     }
 
     @Test func historyFixtureDecodes() throws {
@@ -201,10 +223,10 @@ struct ModelsTests {
         #expect(attachment.path == "/tmp/log.txt")
     }
 
-    private func summaryJSON(kind: String, archived: String? = nil) -> String {
+    private func summaryJSON(kind: String, archived: String? = nil, fields: String = "") -> String {
         let archivedField = archived.map { #""archived": \#($0), "# } ?? ""
         return """
-        {"id": "x", "kind": "\(kind)", "name": null, "subject": null, "project": null, \(archivedField)
+        {"id": "x", "kind": "\(kind)", "name": null, "subject": null, "project": null, \(archivedField)\(fields)
          "created_by": "a", "created_at": "2026-11-14T09:00:00Z", "members": ["a"],
          "messages": 0, "first_seq": null, "last": null}
         """

@@ -7,7 +7,7 @@ from contextlib import closing
 from dataclasses import dataclass
 
 from callboard.attachments import attachments_of
-from callboard.conversations import aliases_of, canonical_id, conversation_of
+from callboard.conversations import aliases_of, canonical_id, conversation_of, openness_of
 from callboard.group_store import GROUP_POST_JOINS
 from callboard.messages import message_of
 from callboard.models import (
@@ -246,6 +246,7 @@ def _summaries(
     ).fetchall()
     lasts = {item.message.conversation_id: item for item in _sequenced(conn, scope, last_rows)}
     aliases = aliases_of(conn, [item.id for item in conversations])
+    openness = openness_of(conn, [item.id for item in conversations])
     return [
         ConversationSummary(
             item,
@@ -254,6 +255,7 @@ def _summaries(
             stats[item.id][1] if item.id in stats else None,
             lasts.get(item.id),
             aliases[item.id],
+            openness.get(item.id),
         )
         for item in conversations
     ]
@@ -382,7 +384,9 @@ def _fingerprint(conn: sqlite3.Connection) -> str:
         else ()
     )
     deleted = conn.execute("SELECT count(*) FROM message_deletions") if has_deletions(conn) else ()
-    for rows in (conversations, firsts, members, aliases, deleted):
+    joining = openness_of(conn, [row["id"] for row in conversations])
+    openness = [(group_id, item.local, item.remote) for group_id, item in joining.items()]
+    for rows in (conversations, firsts, members, aliases, deleted, openness):
         digest.update(json.dumps([[*row] for row in rows]).encode())
     return digest.hexdigest()
 

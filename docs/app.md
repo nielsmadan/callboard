@@ -136,6 +136,23 @@ track different events.
   is closed if it was open.
 - Renaming, describing and deleting stay in the CLI; the app only shows them.
 
+## Who may join a group
+
+The header of a group's conversation says who can join without being added, for example
+"Local joining: open, paired machines: closed".
+
+- **Local joining** covers participants on the machine the feed comes from (`group create --open`).
+  **Paired machines** covers requests to join from machines paired with the group's home
+  (`--remote-open`).
+- On a machine other than the group's home, local joining shows as closed, because joining goes
+  through the home. Paired machines then shows what the home last announced; the home may still
+  refuse, for example after the group has ended there.
+- In the list, an open lock marks a group that is open in either way, a closed lock one that is
+  closed in both, and a question mark one the app cannot tell. The tooltip and VoiceOver give the full text.
+- "Unknown" means that the machine's callboard or its store is too old to report it. Install a
+  current callboard there. An old store is upgraded the next time someone there joins or sends a
+  message, not by the app, which only reads. The app never shows missing information as closed.
+
 ## Chats and Archive
 
 A picker above the list switches between two tabs. **Chats** holds the conversations that are
@@ -185,7 +202,8 @@ kit's JSON fixtures match the Python goldens and run the demo script.
 `app/scripts/demo.py` on the repository's Python through `uv run`, which wipes
 `app/build/demo-data` and fills it with six local human participants, four groups, five
 direct-message conversations and 70 messages, including a reply, an attachment and a multi-line
-Markdown message. It archives the `design` group (`--small` archives nothing). The remote DM with
+Markdown message. It archives the `design` group (`--small` archives nothing). The `release` group is open to
+local participants and `studio/handoff` to paired machines. The remote DM with
 `studio/alex` and the `studio/handoff` group show simulated
 queued, received, failed and unconfirmed deliveries and a pending group submission. Every callboard it runs gets `HOME`,
 `XDG_DATA_HOME`, `XDG_CONFIG_HOME` and `XDG_STATE_HOME` inside the target, and the config sets

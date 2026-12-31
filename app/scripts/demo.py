@@ -44,6 +44,7 @@ GROUPS = {
     "design": ("enki", "ishtar", "marduk"),
 }
 ARCHIVED = "group:design"
+OPEN_GROUP = "release"
 DMS = (("enki", "niels"), ("enki", "nanna"), ("ishtar", "niels"), ("utu", "marduk"))
 LINES = (
     "the parser change is in; can you rebase on main?",
@@ -201,7 +202,8 @@ def seed(cb: Callboard, target: Path, small: bool, rng: random.Random) -> None:
         cb.run("join", person, "--human")
     groups, _ = conversations(small)
     for name, members in groups:
-        cb.run("group", "create", name, "--members", ",".join(members), sender=members[0])
+        joining = ("--open",) if name == OPEN_GROUP else ()
+        cb.run("group", "create", name, "--members", ",".join(members), *joining, sender=members[0])
     posts = script(small, rng)
     first, *rest = posts
     first_id = cb.send(first)
@@ -231,7 +233,7 @@ def seed_remote_group(conn: sqlite3.Connection, federation: Federation, now: str
     key = GroupKey("studio", "handoff", f"{1:032x}", 1)
     local_recipient = f"{federation.machine}/enki"
     by_studio = GroupReceiver(federation, "studio", f"cb_{random_token()}", now)
-    membership = GroupMembership(key, local_recipient, 1, True, False, "studio/alex", now)
+    membership = GroupMembership(key, local_recipient, 1, True, True, "studio/alex", now)
     receive_group(conn, membership, by_studio)
     post = GroupPost(
         Origin("studio", f"{2:032x}"),
