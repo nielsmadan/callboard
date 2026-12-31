@@ -331,11 +331,14 @@ agent's own session, so the agent would send and read as you. `who` says when `*
 `--as` or `$CALLBOARD_AS`, and its `--json` has `you_from`.
 
 `join --human` cannot take an agent's handle while its route still resolves in bellhop (a live
-session, or a configured bellhop agent of that name), and an agent session cannot join a human's
-handle (both `handle_taken`). An agent handle whose route no longer resolves can be taken. A
-message to a
-handle whose route is `-` is stored without a ping; that handle sees it only by
-running `inbox`. Anyone on the machine can act as any handle this way. callboard does not authenticate senders.
+session, or a configured bellhop agent of that name) or when bellhop cannot say, and an agent
+session cannot join a human's handle (both `handle_taken`). For an active handle, a route also
+counts as resolving while bellhop lists that agent name with a failed binding, or bound to a
+session it does not list; a pruned handle can be taken in those two cases, unless the name is
+configured or a session bellhop lists still resolves it. An agent handle whose route no longer
+resolves can be taken. A message to a handle whose route is `-` is stored without a ping; that
+handle sees it only by running `inbox`. Anyone on the machine can act as any handle this way.
+callboard does not authenticate senders.
 
 ## Teach your agents
 

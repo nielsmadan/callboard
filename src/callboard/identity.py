@@ -16,12 +16,10 @@ from callboard.bellhop_client import (
     error_code,
     listed_agent_bindings,
     parse_agent_inventory,
-    parse_agents,
     parse_configured_agent,
     parse_configured_agents,
     parse_live_sessions,
     parse_session_inventory,
-    parse_sessions,
     parse_verified_agent_inventory,
     parse_verified_session_inventory,
     parse_whoami,
@@ -77,7 +75,6 @@ __all__ = [
     "identity_source",
     "join_agent",
     "join_whoami",
-    "live_routes",
     "live_sessions",
     "native_route",
     "participant_for_session",
@@ -92,7 +89,6 @@ __all__ = [
     "validate_handle",
     "validate_target",
     "verified_inventory",
-    "verified_routes",
     "whoami",
 ]
 
@@ -105,6 +101,7 @@ NATIVE_CLAIM_HARNESSES = NATIVE_HARNESSES | frozenset({OPENCODE_HARNESS})
 class VerifiedInventory:
     routes: frozenset[str]
     configured: frozenset[str]
+    agent_names: frozenset[str]
 
 
 @dataclass(frozen=True)
@@ -288,10 +285,6 @@ def join_agent(path: Path, handle: str, request: AgentJoin) -> JoinOutcome:
             preserve_away=request.preserve_away,
         )
         return join_participant(conn, handle, "agent", route, request.now, checked)
-
-
-def live_routes(caller: Caller) -> frozenset[str]:
-    return parse_sessions(_bellhop("sessions", caller)) | parse_agents(_bellhop("agents", caller))
 
 
 def configured_agent(caller: Caller, handle: str) -> ConfiguredAgent | None:
@@ -508,11 +501,7 @@ def verified_inventory(caller: Caller) -> VerifiedInventory:
         | aliases
         | frozenset(route for session in sessions for route in session_routes(session))
     )
-    return VerifiedInventory(routes=routes, configured=agents.configured)
-
-
-def verified_routes(caller: Caller) -> frozenset[str]:
-    return verified_inventory(caller).routes
+    return VerifiedInventory(routes=routes, configured=agents.configured, agent_names=agents.names)
 
 
 def _live_sessions_reply(
