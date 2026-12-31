@@ -1,6 +1,6 @@
 import argparse
 import re
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Collection, Sequence
 from datetime import UTC, date, datetime, timedelta
 from itertools import pairwise, takewhile
 from pathlib import Path
@@ -891,6 +891,42 @@ def reclaim_inspection(argv: Sequence[str]) -> bool:
 
 def contacts_inspection(argv: Sequence[str]) -> bool:
     return _operation(argv, (("contacts",),)) is not None
+
+
+NEGATIVE_NUMBER = re.compile(r"-(?:\d+|\d*\.\d+)")
+
+
+def _is_option(argument: str) -> bool:
+    if argument.startswith("--as="):
+        return True
+    if NEGATIVE_NUMBER.fullmatch(argument):
+        return False
+    return len(argument) > 1 and argument.startswith("-") and " " not in argument
+
+
+def _next_word(argv: Sequence[str]) -> tuple[str, Sequence[str]]:
+    rest = argv
+    while rest:
+        word, rest = rest[0], rest[1:]
+        if word == "--" and rest:
+            return rest[0], rest[1:]
+        if word == "--as" and rest and not _is_option(rest[0]):
+            rest = rest[1:]
+        elif not _is_option(word):
+            return word, rest
+    return "", ()
+
+
+def _previews(argv: Sequence[str]) -> bool:
+    flags = takewhile(lambda argument: argument != "--", argv)
+    return any(flag.split("=", 1)[0] == "--dry-run" for flag in flags)
+
+
+def attempts_untraced(argv: Sequence[str], untraced: Collection[tuple[str, ...]]) -> bool:
+    name, rest = _next_word(argv)
+    if name == "prune":
+        return _previews(argv) or _previews(rest)
+    return (name,) in untraced or (name, _next_word(rest)[0]) in untraced
 
 
 def text_operation(argv: Sequence[str]) -> tuple[str, ...] | None:

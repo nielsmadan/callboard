@@ -92,6 +92,68 @@ def test_prune_preview_does_not_write_a_trace(traced: Callboard) -> None:
     assert events(traced, "command") == []
 
 
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ("log", "--bogus"),
+        ("log", "-n", "0"),
+        ("log", "\udcff"),
+        ("--as", "who", "log", "--bogus"),
+        ("--", "log", "--bogus"),
+        ("prune", "--dry-run", "--bogus"),
+        ("prune", "--dry-run=yes"),
+        ("--dry-run", "prune"),
+        ("--", "prune", "--dry-run", "--bogus"),
+        ("autojoin", "--bogus"),
+        ("autojoin", "--wait", "x"),
+        ("federation", "worker"),
+        ("federation", "worker", "--as", "alex"),
+        ("federation", "--as", "sync", "worker"),
+        ("federation", "receive"),
+        ("federation", "service", "--bogus"),
+        ("federation", "authorized-key", "peer"),
+    ],
+)
+def test_a_malformed_untraced_command_leaves_no_trace(
+    traced: Callboard, argv: tuple[str, ...]
+) -> None:
+    result = traced(*argv, "--json") if "--" not in argv else traced(*argv)
+
+    assert result.code == 2
+    assert not trace_path(os.environ).exists()
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ("who", "--bogus"),
+        ("who", "log"),
+        ("--as", "log", "who", "--bogus"),
+        ("--as=a log", "who", "--bogus"),
+        ("dm", "nanna", "--bogus", "--", "log"),
+        ("-a note", "log"),
+        ("-1", "log"),
+        ("federation", "-1", "worker"),
+        ("--", "--as", "who", "log"),
+        ("prune", "--bogus"),
+        ("prune", "--", "--dry-run"),
+        ("prune", "--as", "--", "--dry-run"),
+        ("federation", "sync", "--bogus"),
+        ("federation", "bogus", "worker"),
+        ("federation", "--as", "worker", "sync", "--bogus"),
+        ("--bogus",),
+    ],
+)
+def test_a_malformed_traced_command_leaves_only_its_result(
+    traced: Callboard, argv: tuple[str, ...]
+) -> None:
+    assert traced(*argv).code == 2
+
+    [event] = events(traced, "command")
+    assert set(event) - {"argv"} == {"at", "pid", "event", "exit", "code", "ms"}
+    assert event.get("argv") in (None, ["dm"])
+
+
 def test_redaction_commands_do_not_write_or_echo_to_trace(
     traced: Callboard, bellhop: FakeBellhop
 ) -> None:

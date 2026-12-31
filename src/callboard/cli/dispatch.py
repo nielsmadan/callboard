@@ -16,6 +16,7 @@ from callboard.cli.invitations import invite
 from callboard.cli.log import log
 from callboard.cli.parsing import (
     PRIVATE_COMMANDS,
+    attempts_untraced,
     contacts_inspection,
     json_requested,
     parse,
@@ -166,12 +167,14 @@ def run(argv: Sequence[str], runtime: Runtime) -> int:
     command, outcome = _run(argv, runtime)
     preview = command == ("prune",) and "--dry-run" in argv
     inspection = reclaim_inspection(argv)
+    refused = not command and isinstance(outcome, CallboardError) and outcome.code == "usage"
     if (
         argv
         and command not in UNTRACED
         and not preview
         and not inspection
         and not contacts_inspection(argv)
+        and not (refused and attempts_untraced(argv, UNTRACED))
     ):
         fields = command_fields(command, argv, runtime.env, outcome, time.monotonic() - started)
         runtime.trace("command", **fields)
