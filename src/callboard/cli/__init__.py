@@ -5,7 +5,7 @@ from collections.abc import Sequence
 from datetime import UTC, datetime
 
 from callboard.cli.dispatch import run
-from callboard.cli.parsing import json_requested
+from callboard.cli.parsing import json_requested, worker_requested
 from callboard.cli.presentation import report_error, silence_stdout
 from callboard.codes import FAILURE_EXIT
 from callboard.errors import CallboardError
@@ -38,12 +38,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         return FAILURE_EXIT
     except KeyboardInterrupt:
         interrupted = CallboardError("interrupted", code="interrupted")
-        report_error(interrupted, json_mode=json_requested(arguments))
+        stamp = runtime.clock() if worker_requested(arguments) else None
+        report_error(interrupted, json_mode=json_requested(arguments), stamp=stamp)
         return interrupted.exit_code
     except Exception as error:
         unexpected = CallboardError(
             f"internal error: {type(error).__name__}: {error}", code="internal_error"
         )
-        report_error(unexpected, json_mode=json_requested(arguments))
+        stamp = runtime.clock() if worker_requested(arguments) else None
+        report_error(unexpected, json_mode=json_requested(arguments), stamp=stamp)
         return unexpected.exit_code
     return exit_code

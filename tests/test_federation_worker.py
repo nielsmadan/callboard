@@ -3,13 +3,16 @@ import grp
 import json
 import os
 import plistlib
+import re
 import shlex
 import shutil
+import sqlite3
 import subprocess
 import sys
 import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import closing, contextmanager
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -17,11 +20,13 @@ import pytest
 
 from callboard.bellhop_client import BellhopNotStarted, Caller, Reply, call
 from callboard.cli import federation as cli
+from callboard.cli import main
+from callboard.cli.dispatch import run
 from callboard.config import Peer
 from callboard.deletion import delete_message
 from callboard.federation import receive_direct
-from callboard.federation_wire import DELIVER_DM, READ_ACK, accepted, decode_direct
-from callboard.models import Away, Notification
+from callboard.federation_wire import DELIVER_DM, READ_ACK, TIMESTAMP, accepted, decode_direct
+from callboard.models import STAMP, Away, Notification, Runtime
 from callboard.paths import config_path, store_path
 from callboard.receipts import mark_read
 from callboard.store import durable_write, open_store, pin_machine, set_away
@@ -600,9 +605,10 @@ def test_one_worker_per_store_and_a_clean_restart(tmp_path: Path) -> None:
     args = _worker_args(config, store, _executable(tmp_path.resolve() / "bellhop"))
     with _worker_process(args, tmp_path / "first.log"):
         duplicate = _worker_result(args)
-        assert (duplicate.returncode, duplicate.stderr) == (
-            1,
-            "callboard: a federation worker already holds this store\n",
+        assert duplicate.returncode == 1
+        assert re.fullmatch(
+            rf"callboard: {TIMESTAMP.pattern} a federation worker already holds this store\n",
+            duplicate.stderr,
         )
     with _worker_process(args, tmp_path / "second.log"):
         assert store.is_file()
@@ -614,7 +620,8 @@ def test_worker_fixture_reports_a_premature_exit_after_readiness(tmp_path: Path)
     with (
         pytest.raises(
             pytest.fail.Exception,
-            match=r"worker exited before teardown \(status 0\)\ncallboard: federation worker started",
+            match=r"worker exited before teardown \(status 0\)\n"
+            rf"callboard: {TIMESTAMP.pattern} federation worker started",
         ),
         _worker_process(args, tmp_path / "worker.log") as process,
     ):
@@ -1116,8 +1123,8 @@ def test_worker_deduplicates_notice_warnings_and_backs_off_with_fake_clock(
     assert sorted(sent_keys) == sorted(
         [f"delete:{first}:sam", f"delete:{first}:tara", f"delete:{second}:sam"]
     )
-    warning_first = f"callboard: a deletion notice for {first} is pending; callboard admin deletion {first} lists it"
-    warning_second = f"callboard: a deletion notice for {second} is pending; callboard admin deletion {second} lists it"
+    warning_first = f"callboard: {CLOCK} a deletion notice for {first} is pending; callboard admin deletion {first} lists it"
+    warning_second = f"callboard: {CLOCK} a deletion notice for {second} is pending; callboard admin deletion {second} lists it"
     assert err_lines.count(warning_first) == 6
     assert err_lines.count(warning_second) == 1
     assert rows(
@@ -1281,3 +1288,193 @@ def test_worker_continues_peer_scheduling_during_notice_backoff_and_delivers_aft
         ("sent",)
     ]
     assert rows("SELECT notice FROM deletion_recipients WHERE recipient = 'tara'") == [("pending",)]
+
+
+def _stamp(seconds: float) -> str:
+    return (datetime(2026, 11, 14, 9, tzinfo=UTC) + timedelta(seconds=seconds)).strftime(STAMP)
+
+
+def _directory_log(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    root: Path,
+    respond: Callable[[Peer, float], str | None],
+    until: float,
+) -> list[str]:
+    config = _set_config(
+        '[federation]\nmachine = "laptop"\n'
+        + _peer_config("studio", root)
+        + _peer_config("shed", root)
+    ).resolve()
+    now = 0.0
+
+    def advance(seconds: float) -> None:
+        nonlocal now
+        now += seconds
+        if now >= until:
+            raise KeyboardInterrupt
+
+    def exchange(peer: Peer, *_args: object, **_options: object) -> dict[str, object]:
+        error = respond(peer, now)
+        if error is not None:
+            raise ExchangeError("dial", error)
+        return {"roster": []}
+
+    monkeypatch.setattr(cli, "exchange", exchange)
+    monkeypatch.setattr(cli, "time", SimpleNamespace(monotonic=lambda: now, sleep=advance))
+    args = _worker_args(config, store_path(os.environ).resolve(), _executable(root / "bellhop"))
+    runtime = Runtime(os.environ, lambda: _stamp(now), lambda: "token", lambda: "")
+    with pytest.raises(KeyboardInterrupt):
+        run(args, runtime)
+    return capsys.readouterr().err.splitlines()
+
+
+def test_worker_reports_each_directory_outage_without_repeating_every_retry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    def respond(peer: Peer, now: float) -> str | None:
+        if peer.name == "shed":
+            return "shed unreachable" if now >= 1200 else None
+        if 2000 <= now < 2500:
+            return None
+        return "connection refused" if now < 1500 else "timed out"
+
+    assert _directory_log(monkeypatch, capsys, tmp_path.resolve(), respond, 3000) == [
+        f"callboard: {_stamp(0)} federation worker started",
+        f"callboard: {_stamp(0)} studio directory: connection refused",
+        f"callboard: {_stamp(900)} studio directory: connection refused; failing since {_stamp(0)}",
+        f"callboard: {_stamp(1200)} shed directory: shed unreachable",
+        f"callboard: {_stamp(1500)} studio directory: timed out; failing since {_stamp(0)}",
+        f"callboard: {_stamp(2040)} studio directory: recovered; had failed since {_stamp(0)}",
+        f"callboard: {_stamp(2100)} shed directory: shed unreachable; failing since {_stamp(1200)}",
+        f"callboard: {_stamp(2520)} studio directory: timed out",
+    ]
+
+
+@pytest.mark.parametrize(
+    ("elapsed", "line"),
+    [
+        pytest.param(899.9, None, id="before-the-interval"),
+        pytest.param(900.0, f"refused; failing since {CLOCK}", id="at-the-interval"),
+    ],
+)
+def test_an_identical_directory_failure_waits_for_the_reminder(
+    elapsed: float, line: str | None
+) -> None:
+    outage, _ = cli._directory_failed(None, "refused", 100.0, CLOCK)
+    assert cli._directory_failed(outage, "refused", 100.0 + elapsed, _stamp(elapsed))[1] == line
+
+
+@pytest.mark.parametrize(
+    ("after_change", "lines"),
+    [
+        pytest.param("refused", ["refused"], id="still-failing"),
+        pytest.param(None, [], id="healthy"),
+    ],
+)
+def test_a_changed_peer_starts_without_the_earlier_outage(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    after_change: str | None,
+    lines: list[str],
+) -> None:
+    root = tmp_path.resolve()
+
+    def respond(peer: Peer, now: float) -> str | None:
+        if peer.name == "shed":
+            return None
+        if now >= 60 and peer.addresses == ("127.0.0.1",):
+            _set_config(
+                '[federation]\nmachine = "laptop"\n'
+                + _peer_config("studio", root, "127.0.0.2")
+                + _peer_config("shed", root)
+            )
+        return "refused" if peer.addresses == ("127.0.0.1",) else after_change
+
+    assert _directory_log(monkeypatch, capsys, root, respond, 100) == [
+        f"callboard: {_stamp(0)} federation worker started",
+        f"callboard: {_stamp(0)} studio directory: refused",
+        *(f"callboard: {_stamp(60)} studio directory: {line}" for line in lines),
+    ]
+
+
+@pytest.mark.parametrize("sinks", [(), ("--syslog",)], ids=["stderr", "syslog"])
+@pytest.mark.parametrize(
+    ("error", "messages"),
+    [
+        pytest.param(
+            OSError("disk gone"),
+            (
+                "cannot start federation worker: disk gone",
+                "cannot start federation worker: disk gone",
+            ),
+            id="os",
+        ),
+        pytest.param(
+            sqlite3.OperationalError("disk I/O error"),
+            ("store error: disk I/O error", "disk I/O error"),
+            id="store",
+        ),
+    ],
+)
+def test_a_terminal_worker_error_reaches_each_sink_once(
+    cb: Callboard,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    sinks: tuple[str, ...],
+    error: Exception,
+    messages: tuple[str, str],
+) -> None:
+    printed, noticed = messages
+    logged: list[str] = []
+
+    def fail(*_args: object) -> None:
+        raise error
+
+    monkeypatch.setattr(cli, "_worker_loop", fail)
+    monkeypatch.setattr("syslog.syslog", lambda _level, line: logged.append(line))
+    config, store = _set_config().resolve(), store_path(os.environ).resolve()
+    result = cb(*_worker_args(config, store, _executable(tmp_path.resolve() / "bellhop")), *sinks)
+    assert result.code == 1
+    assert result.err.splitlines() == [
+        f"callboard: {CLOCK} federation worker started",
+        f"callboard: {CLOCK} {printed}",
+    ]
+    assert logged == (
+        [
+            "callboard federation worker: federation worker started",
+            f"callboard federation worker: {noticed}",
+        ]
+        if sinks
+        else []
+    )
+
+
+@pytest.mark.parametrize(
+    ("error", "code", "lines"),
+    [
+        pytest.param(RuntimeError("bug"), 1, ["internal error: RuntimeError: bug"], id="internal"),
+        pytest.param(
+            RuntimeError("bug\nmore"),
+            1,
+            ["internal error: RuntimeError: bug", "more"],
+            id="multiline",
+        ),
+        pytest.param(KeyboardInterrupt(), 130, ["interrupted"], id="interrupt"),
+    ],
+)
+def test_worker_errors_outside_dispatch_carry_the_time(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    error: BaseException,
+    code: int,
+    lines: list[str],
+) -> None:
+    def fail(*_args: object) -> int:
+        raise error
+
+    monkeypatch.setattr("callboard.cli.run", fail)
+    monkeypatch.setattr("callboard.cli.utc_now", lambda: CLOCK)
+    assert main(["federation", "worker"]) == code
+    assert capsys.readouterr().err.splitlines() == [f"callboard: {CLOCK} {line}" for line in lines]

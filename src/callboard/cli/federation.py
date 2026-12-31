@@ -127,6 +127,7 @@ ROSTER_SECONDS = 30.0
 DIRECTORY_REFRESH_SECONDS = 30.0
 MAX_CACHED_ROSTER_ENTRIES = 16_384
 MAX_BACKOFF_SECONDS = 60.0
+OUTAGE_REMINDER_SECONDS = 900.0
 OUTBOX_SECONDS = 18.0
 WORKER_BATCH = 4
 MIN_INTAKE_DISK_BYTES = 512 * 1024 * 1024
@@ -427,6 +428,24 @@ def _sync(args: argparse.Namespace, runtime: Runtime) -> int:
 
 
 @dataclass(frozen=True)
+class DirectoryOutage:
+    error: str
+    since: str
+    remind_at: float
+
+
+def _directory_failed(
+    outage: DirectoryOutage | None, error: str, now: float, stamp: str
+) -> tuple[DirectoryOutage, str | None]:
+    remind_at = now + OUTAGE_REMINDER_SECONDS
+    if outage is None:
+        return DirectoryOutage(error, stamp, remind_at), error
+    if error == outage.error and now < outage.remind_at:
+        return outage, None
+    return DirectoryOutage(error, outage.since, remind_at), f"{error}; failing since {outage.since}"
+
+
+@dataclass(frozen=True)
 class PeerSchedule:
     peer: Peer
     due: float = 0
@@ -435,6 +454,7 @@ class PeerSchedule:
     roster_backoff: float = 0
     receipts_next: bool = False
     cooldown_until: tuple[tuple[str, float], ...] = ()
+    outage: DirectoryOutage | None = None
 
     @property
     def next_due(self) -> float:
@@ -472,17 +492,25 @@ def _worker_peer(
         lambda: _configured_federation(paths.config), now=now, check_credentials=True
     )
     if scheduled.roster_due <= scheduled.due:
+        outage: DirectoryOutage | None = None
         try:
             refresh_peer(conn, machine, peer, clock, store=paths.store, send=send)
         except (CallboardError, sqlite3.Error, ExchangeError) as error:
-            report(f"{peer.name} directory: {error}")
+            outage, line = _directory_failed(scheduled.outage, str(error), now(), clock())
+            if line is not None:
+                report(f"{peer.name} directory: {line}")
             roster_backoff = _backoff(scheduled.roster_backoff)
         else:
+            if scheduled.outage is not None:
+                report(
+                    f"{peer.name} directory: recovered; had failed since {scheduled.outage.since}"
+                )
             roster_backoff = 0.0
         return replace(
             scheduled,
             roster_due=now() + (roster_backoff or ROSTER_SECONDS),
             roster_backoff=roster_backoff,
+            outage=outage,
         )
 
     receipts_next = scheduled.receipts_next
@@ -630,10 +658,13 @@ def _stop_worker(_signum: int, _frame: object) -> None:
 
 
 def _worker(args: argparse.Namespace, runtime: Runtime) -> int:
-    def report(message: str) -> None:
+    def notice(message: str) -> None:
         if args.syslog:
             syslog.syslog(syslog.LOG_NOTICE, f"callboard federation worker: {message}")
-        diagnostic(message)
+
+    def report(message: str) -> None:
+        notice(message)
+        diagnostic(message, stamp=runtime.clock())
 
     old_sigterm = signal.signal(signal.SIGTERM, _stop_worker)
     try:
@@ -652,12 +683,10 @@ def _worker(args: argparse.Namespace, runtime: Runtime) -> int:
             _worker_loop(WorkerPaths(config, store, args.bellhop), runtime, report)
     except (OSError, ValueError) as error:
         message = f"cannot start federation worker: {error}"
-        if args.syslog:
-            report(message)
+        notice(message)
         raise CallboardError(message, code="federation_failed") from error
     except (CallboardError, sqlite3.Error) as error:
-        if args.syslog:
-            report(str(error))
+        notice(str(error))
         raise
     finally:
         signal.signal(signal.SIGTERM, old_sigterm)
