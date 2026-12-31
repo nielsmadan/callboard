@@ -82,7 +82,7 @@ struct MessageView: View {
         } label: {
             Label {
                 Text(
-                    verbatim: "\(AttachmentOpener.filename(of: attachment)) (\(attachment.size.formatted(.byteCount(style: .file))))"
+                    verbatim: "\(AttachmentNaming.filename(of: attachment)) (\(attachment.size.formatted(.byteCount(style: .file))))"
                 )
             } icon: {
                 Image(systemName: "paperclip")
