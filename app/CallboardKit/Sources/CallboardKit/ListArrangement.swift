@@ -10,11 +10,12 @@ public struct ConversationRow: Identifiable, Equatable, Sendable {
     public let lastAt: Date?
     public let newCount: Int
     public let machine: String?
+    public let joining: GroupJoining?
 
     func scoped(id: String, machine: String?) -> ConversationRow {
         ConversationRow(
             id: id, kind: kind, title: title, sender: sender, preview: preview, flagged: flagged,
-            lastAt: lastAt, newCount: newCount, machine: machine
+            lastAt: lastAt, newCount: newCount, machine: machine, joining: joining
         )
     }
 }
@@ -108,7 +109,8 @@ public enum ListArrangement {
             flagged: flagged,
             lastAt: conversation.last?.createdAt,
             newCount: newCount,
-            machine: nil
+            machine: nil,
+            joining: conversation.joining
         )
     }
 

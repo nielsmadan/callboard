@@ -86,6 +86,14 @@ def test_full_demo_seeds_local_and_federated_conversations(tmp_path: Path) -> No
     assert sum(int(str(conversation["messages"])) for conversation in conversations) == 70
     archived = [str(c["id"]) for c in conversations if c["archived"]]
     assert archived == ["group:design"]
+    assert {
+        c["id"]: (c["open"], c["remote_open"]) for c in conversations if c["kind"] == "group"
+    } == {
+        "group:ops": (False, False),
+        "group:release": (True, False),
+        "group:design": (False, False),
+        "group:studio/handoff": (False, True),
+    }
     assert f"callboard path: {shlex.quote(sys.executable)} -m callboard" in done.stdout
     dm = admin_reply(target, "history", "dm:enki:studio/alex")["messages"]
     assert [message["sender"] for message in dm] == ["studio/alex", "enki", "enki", "enki"]

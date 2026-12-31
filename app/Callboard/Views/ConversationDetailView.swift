@@ -66,6 +66,11 @@ struct ConversationDetailView: View {
                 .font(.callout)
                 .foregroundStyle(.secondary)
                 .lineLimit(1)
+            if let joining = conversation.joining {
+                Text(verbatim: joining.label)
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+            }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(.horizontal, 16)

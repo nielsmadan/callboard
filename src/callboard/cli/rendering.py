@@ -14,6 +14,7 @@ from callboard.models import (
     ConversationSummary,
     Delivery,
     GroupInfo,
+    GroupOpenness,
     InboxEntry,
     ListedGroup,
     Message,
@@ -400,6 +401,10 @@ def _subject_fields(found: Conversation) -> dict[str, object]:
     return {"subject": found.subject}
 
 
+def _openness_fields(found: GroupOpenness | None) -> dict[str, object]:
+    return {} if found is None else {"open": found.local, "remote_open": found.remote}
+
+
 def summary_json(summary: ConversationSummary) -> dict[str, object]:
     found = summary.conversation
     return {
@@ -410,6 +415,7 @@ def summary_json(summary: ConversationSummary) -> dict[str, object]:
         "description": found.description,
         "project": found.project,
         "archived": found.archived,
+        **_openness_fields(summary.openness),
         "created_by": found.created_by,
         "created_at": found.created_at,
         "members": list(summary.members),

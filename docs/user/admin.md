@@ -288,7 +288,7 @@ watching /home/u/.local/share/callboard/callboard.sqlite: 3 conversations, curso
 - `watch` first prints a snapshot line: the store, how many conversations it holds, and its
   message cursor. Then it prints each new message as `#SEQ  CONVERSATION  SENDER: first line`.
   A flagged message shows its message ID and a warning.
-- A new conversation, the first message in an empty one, a membership change, or a store that
+- A new conversation, the first message in an empty one, a change to the members or to who may join, or a store that
   appears, disappears or is replaced prints a fresh snapshot line, followed by any messages read with it. Above, sam's first direct
   message (`#4`) started `dm:enki:sam`, so the snapshot line comes first. Its cursor is the last
   message read with it (`#5`); `#6` arrived a moment later.
@@ -305,6 +305,9 @@ watching /home/u/.local/share/callboard/callboard.sqlite: 3 conversations, curso
   snapshot. With `--json`, a client that keeps loaded messages must also
   [refresh their status](json.md#callboard-admin-watch---json) when a snapshot's `status_cursor`
   has changed; the snapshot does not say which message was deleted.
+- Every group summary in `--json` also says who may join: `open` for participants on this machine
+  and `remote_open` for those on paired machines
+  ([JSON output](json.md#callboard-admin-conversations---json)).
 - `watch` does not hide archived conversations: it carries their summaries, with `archived` set,
   so a viewer can show them in their own tab. Archiving or restoring prints nothing in text
   mode; with `--json` it sends a `messages` event whose `messages` list is empty and whose

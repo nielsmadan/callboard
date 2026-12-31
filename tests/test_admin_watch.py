@@ -455,6 +455,41 @@ def test_a_membership_change_emits_a_snapshot(cb: Callboard) -> None:
     assert events[0]["store_identity"] == events[1]["store_identity"]
 
 
+@pytest.mark.usefixtures("scenario")
+@pytest.mark.parametrize(
+    ("change", "expected"),
+    [
+        pytest.param("UPDATE conversations SET open = 1", (True, False), id="local"),
+        pytest.param("UPDATE group_instances SET remote_open = 1", (False, True), id="paired"),
+    ],
+)
+def test_a_joining_change_emits_a_snapshot_and_reaches_message_lines(
+    cb: Callboard, change: str, expected: tuple[bool, bool]
+) -> None:
+    def execute(statement: str) -> None:
+        with closing(sqlite3.connect(store())) as conn, conn:
+            conn.execute(statement)
+
+    execute(
+        "INSERT INTO group_instances (id, conversation_id, home, name, version, shared, remote_open)"
+        " VALUES ('instance', 'group:ops', 'laptop', 'ops', 1, 1, 0)"
+    )
+    events, _ = watched(
+        lambda: execute(change), ok(cb, "--as", "nanna", "dm", "enki", "hi"), lambda: None
+    )
+    archived, _ = watched(archiving(cb, "archive", "group:ops"))
+    assert [event["event"] for event in events] == ["snapshot", "snapshot", "messages"]
+    assert [
+        (found["open"], found["remote_open"])
+        for found in (summary(events[0], "group:ops"), summary(events[1], "group:ops"))
+    ] == [(False, False), expected]
+    changed = summary(archived[1], "group:ops")
+    assert (archived[1]["event"], changed["open"], changed["remote_open"]) == (
+        "messages",
+        *expected,
+    )
+
+
 @pytest.mark.usefixtures("ringing")
 def test_a_missing_store_streams_once_it_is_created(cb: Callboard) -> None:
     def empty_file() -> None:

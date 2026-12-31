@@ -18,18 +18,20 @@ enum Make {
         archived: Bool = false,
         aliases: [String] = [],
         lastAt: String = createdAt,
-        messages: Int? = nil
+        messages: Int? = nil,
+        joining: JSONObject = [:]
     ) -> JSONObject {
         let last: Any = seqs.last.map { seq -> JSONObject in
             ["seq": seq, "id": "cb_\(seq)", "sender": sender, "created_at": lastAt, "preview": preview]
         } ?? NSNull()
-        return [
+        let summary: JSONObject = [
             "id": id, "kind": String(id.prefix { $0 != ":" }), "name": name ?? NSNull(), "subject": NSNull(),
             "project": NSNull(), "archived": archived, "created_by": "enki", "created_at": createdAt,
             "members": members, "aliases": aliases,
             "messages": messages ?? seqs.count, "first_seq": (firstSeq ?? seqs.first).map { $0 as Any } ?? NSNull(),
             "last": last
         ]
+        return summary.merging(joining) { $1 }
     }
 
     static func message(_ seq: Int64, in conversationId: String, body: String = "body", parent: String? = nil)

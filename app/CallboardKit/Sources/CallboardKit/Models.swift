@@ -38,6 +38,8 @@ public struct ConversationSummary: Decodable, Sendable, Equatable, Identifiable 
     public let description: String?
     private let archived: Bool?
     private let aliases: [String]?
+    private let open: Bool?
+    private let remoteOpen: Bool?
 
     public var isArchived: Bool {
         archived ?? false
@@ -45,6 +47,11 @@ public struct ConversationSummary: Decodable, Sendable, Equatable, Identifiable 
 
     public var formerIds: [String] {
         aliases ?? []
+    }
+
+    public var joining: GroupJoining? {
+        guard kind == .group else { return nil }
+        return GroupJoining(local: .init(open), pairedMachines: .init(remoteOpen))
     }
 }
 
