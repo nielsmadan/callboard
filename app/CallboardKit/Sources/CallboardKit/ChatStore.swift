@@ -247,7 +247,11 @@ public struct ThreadState: Equatable, Sendable {
         statusCursor = snapshot.statusCursor
         snapshotStatusCursor = snapshot.statusCursor
         conversations = snapshot.conversations
-        tracker.begin(store: snapshot.store, snapshot: snapshot.conversations)
+        tracker.begin(
+            store: snapshot.store,
+            snapshot: snapshot.conversations,
+            otherConversations: snapshot.otherConversations ?? false
+        )
         state = .live
         refreshCounts()
         followRename()

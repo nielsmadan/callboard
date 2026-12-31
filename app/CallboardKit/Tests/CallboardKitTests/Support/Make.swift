@@ -52,11 +52,12 @@ enum Make {
 
     static func snapshot(
         _ conversations: [JSONObject], store: String = Make.store, statusCursor: Int64? = nil,
-        storeIdentity: String? = nil
+        storeIdentity: String? = nil, otherConversations: Bool? = nil
     ) -> WatchEvent {
         var payload: JSONObject = ["store": store, "cursor": 0, "conversations": conversations]
         payload["status_cursor"] = statusCursor
         payload["store_identity"] = storeIdentity
+        payload["other_conversations"] = otherConversations
         return .snapshot(decode(payload))
     }
 

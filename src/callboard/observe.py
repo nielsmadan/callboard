@@ -72,6 +72,12 @@ _LEGACY_LOCAL_MEMBER = """EXISTS (
     SELECT 1 FROM group_legacy_members WHERE instance_id = i.id AND instr(handle, '/') = 0
 )"""
 
+_CHAT_KINDS = "('dm', 'group')"
+_CHAT_MESSAGE = f"""EXISTS (
+    SELECT 1 FROM conversations AS chat
+    WHERE chat.id = m.conversation_id AND chat.kind IN {_CHAT_KINDS}
+)"""
+
 
 @dataclass(frozen=True)
 class FeedRevision:
@@ -104,7 +110,8 @@ def audit(conn: sqlite3.Connection, limit: int) -> list[AuditEvent]:
 
 
 class _Scope:
-    def __init__(self, conn: sqlite3.Connection) -> None:
+    def __init__(self, conn: sqlite3.Connection, *, chats_only: bool = False) -> None:
+        self.chats_only = chats_only
         self.version = schema_version(conn)
         if self.version > len(MIGRATIONS):
             raise too_new(self.version, len(MIGRATIONS))
@@ -150,6 +157,19 @@ class _Scope:
         return f"(CASE WHEN i.shared THEN ({audience}) ELSE ({local}) END)"
 
     @property
+    def fed_message(self) -> str:
+        return (
+            f"{self.visible_message} AND {_CHAT_MESSAGE}"
+            if self.chats_only
+            else self.visible_message
+        )
+
+    @property
+    def fed_conversation(self) -> str:
+        visible = self.visible_conversation
+        return f"c.kind IN {_CHAT_KINDS} AND {visible}" if self.chats_only else visible
+
+    @property
     def visible_conversation(self) -> str:
         if not self.peer_participants:
             return "1"
@@ -177,7 +197,7 @@ class _Scope:
                               WHERE g.instance_id = i.id AND g.position <= i.legacy_through)
             ) OR {history}"""
         local = _LOCAL_MEMBER.format(conversation="c.id")
-        return f"(c.kind NOT IN ('dm', 'group') OR {local} OR {history})"
+        return f"(c.kind NOT IN {_CHAT_KINDS} OR {local} OR {history})"
 
 
 def _cursor(conn: sqlite3.Connection, table: str) -> int:
@@ -267,8 +287,19 @@ def _recency(summary: ConversationSummary) -> tuple[int, int, str]:
     return (0, -summary.last.seq, summary.conversation.id)
 
 
-def _snapshot(conn: sqlite3.Connection, *, include_archived: bool = True) -> Snapshot:
-    scope = _Scope(conn)
+def _other_conversations(conn: sqlite3.Connection, scope: _Scope) -> bool | None:
+    if not scope.chats_only:
+        return None
+    found = conn.execute(
+        f"SELECT EXISTS (SELECT 1 FROM conversations WHERE kind NOT IN {_CHAT_KINDS})"
+    ).fetchone()
+    return bool(found[0])
+
+
+def _snapshot(
+    conn: sqlite3.Connection, *, include_archived: bool = True, chats_only: bool = False
+) -> Snapshot:
+    scope = _Scope(conn, chats_only=chats_only)
     cursor = _cursor(conn, "messages")
     status_cursor = _cursor(conn, "observer_messages") if scope.revisioned else None
     conversations = [
@@ -276,23 +307,32 @@ def _snapshot(conn: sqlite3.Connection, *, include_archived: bool = True) -> Sna
         for found in (
             conversation_of(row)
             for row in conn.execute(
-                f"SELECT c.* FROM conversations AS c WHERE {scope.visible_conversation}"
+                f"SELECT c.* FROM conversations AS c WHERE {scope.fed_conversation}"
             )
         )
         if include_archived or not found.archived
     ]
     summaries = _summaries(conn, scope, conversations)
-    return Snapshot(cursor, tuple(sorted(summaries, key=_recency)), status_cursor)
+    return Snapshot(
+        cursor,
+        tuple(sorted(summaries, key=_recency)),
+        status_cursor,
+        _other_conversations(conn, scope),
+    )
 
 
-def snapshot(conn: sqlite3.Connection, *, include_archived: bool = True) -> Snapshot:
+def snapshot(
+    conn: sqlite3.Connection, *, include_archived: bool = True, chats_only: bool = False
+) -> Snapshot:
     with read_transaction(conn):
-        return _snapshot(conn, include_archived=include_archived)
+        return _snapshot(conn, include_archived=include_archived, chats_only=chats_only)
 
 
-def snapshot_with_fingerprint(conn: sqlite3.Connection) -> tuple[Snapshot, FeedRevision]:
+def snapshot_with_fingerprint(
+    conn: sqlite3.Connection, *, chats_only: bool = False
+) -> tuple[Snapshot, FeedRevision]:
     with read_transaction(conn):
-        return _snapshot(conn), _revision(conn)
+        return _snapshot(conn, chats_only=chats_only), _revision(conn, chats_only=chats_only)
 
 
 def _visible_conversation(
@@ -358,14 +398,27 @@ def message_statuses(
         return _updates(conn, scope, selected)
 
 
-def _fingerprint(conn: sqlite3.Connection) -> str:
-    scope = _Scope(conn)
+def _deletion_count(conn: sqlite3.Connection, scope: _Scope) -> Iterable[sqlite3.Row]:
+    if not has_deletions(conn):
+        return ()
+    chats = (
+        " WHERE conversation_id NOT IN"
+        f" (SELECT id FROM conversations WHERE kind NOT IN {_CHAT_KINDS})"
+        if scope.chats_only
+        else ""
+    )
+    return conn.execute(f"SELECT count(*) FROM message_deletions{chats}")
+
+
+def _fingerprint(conn: sqlite3.Connection, *, chats_only: bool = False) -> str:
+    scope = _Scope(conn, chats_only=chats_only)
     digest = hashlib.sha256()
     digest.update(str(scope.version).encode())
+    digest.update(str(_other_conversations(conn, scope)).encode())
     description = "c.description" if has_description(conn) else "NULL"
     conversations = conn.execute(
         f"SELECT c.id, c.created_at, {description} FROM conversations AS c"
-        f" WHERE {scope.visible_conversation} ORDER BY c.id"
+        f" WHERE {scope.fed_conversation} ORDER BY c.id"
     ).fetchall()
     firsts = conn.execute(
         "SELECT c.id, (SELECT min(m.seq) FROM messages m WHERE m.conversation_id = c.id)"
@@ -383,9 +436,9 @@ def _fingerprint(conn: sqlite3.Connection) -> str:
         if has_aliases(conn)
         else ()
     )
-    deleted = conn.execute("SELECT count(*) FROM message_deletions") if has_deletions(conn) else ()
     joining = openness_of(conn, [row["id"] for row in conversations])
     openness = [(group_id, item.local, item.remote) for group_id, item in joining.items()]
+    deleted = _deletion_count(conn, scope)
     for rows in (conversations, firsts, members, aliases, deleted, openness):
         digest.update(json.dumps([[*row] for row in rows]).encode())
     return digest.hexdigest()
@@ -399,8 +452,8 @@ def _archived_ids(conn: sqlite3.Connection) -> frozenset[str]:
     )
 
 
-def _revision(conn: sqlite3.Connection) -> FeedRevision:
-    return FeedRevision(_fingerprint(conn), _archived_ids(conn))
+def _revision(conn: sqlite3.Connection, *, chats_only: bool) -> FeedRevision:
+    return FeedRevision(_fingerprint(conn, chats_only=chats_only), _archived_ids(conn))
 
 
 def fingerprint(conn: sqlite3.Connection) -> str:
@@ -426,28 +479,32 @@ def _capped(rows: Iterable[sqlite3.Row], limit: int) -> tuple[list[sqlite3.Row],
 
 
 def batch(
-    conn: sqlite3.Connection, cursor: int, *, known_archived: frozenset[str] = frozenset()
+    conn: sqlite3.Connection,
+    cursor: int,
+    *,
+    known_archived: frozenset[str] = frozenset(),
+    chats_only: bool = False,
 ) -> tuple[Batch, FeedRevision]:
     with read_transaction(conn):
-        scope = _Scope(conn)
+        scope = _Scope(conn, chats_only=chats_only)
         with closing(
             conn.execute(
                 f"""SELECT m.* {scope.message_fields} FROM messages AS m {scope.message_joins}
-                    WHERE m.seq > ? AND {scope.visible_message} ORDER BY m.seq LIMIT ?""",
+                    WHERE m.seq > ? AND {scope.fed_message} ORDER BY m.seq LIMIT ?""",
                 (cursor, MAX_BATCH + 1),
             )
         ) as rows:
             selected, full = _capped(rows, MAX_BATCH)
         items = _sequenced(conn, scope, selected)
         last = items[-1].seq if items else cursor
-        revision = _revision(conn)
+        revision = _revision(conn, chats_only=chats_only)
         changed = revision.archived_ids ^ known_archived
         ids = {item.message.conversation_id for item in items} | changed
         touched = [
             conversation_of(row)
             for row in conn.execute(
                 "SELECT c.* FROM conversations AS c"
-                f" WHERE c.id IN (SELECT value FROM json_each(?)) AND {scope.visible_conversation}",
+                f" WHERE c.id IN (SELECT value FROM json_each(?)) AND {scope.fed_conversation}",
                 (json.dumps(sorted(ids)),),
             )
         ]
@@ -480,16 +537,18 @@ def _updates(
     )
 
 
-def status_changes(conn: sqlite3.Connection, revision: int, found: Batch) -> StatusBatch:
+def status_changes(
+    conn: sqlite3.Connection, revision: int, found: Batch, *, chats_only: bool = False
+) -> StatusBatch:
     with read_transaction(conn):
-        scope = _Scope(conn)
+        scope = _Scope(conn, chats_only=chats_only)
         if not scope.revisioned:
             return StatusBatch(revision, ())
         rows = conn.execute(
             f"""SELECT m.id, m.seq, m.conversation_id, m.parent_id {scope.message_fields}
                 FROM observer_messages AS j JOIN messages AS m ON m.id = j.message_id
                 {scope.group_placement}
-                WHERE j.revision > ? AND m.seq <= ? AND {scope.visible_message}
+                WHERE j.revision > ? AND m.seq <= ? AND {scope.fed_message}
                 ORDER BY j.revision LIMIT ?""",
             (revision, found.scanned, MAX_BATCH + 1),
         ).fetchall()

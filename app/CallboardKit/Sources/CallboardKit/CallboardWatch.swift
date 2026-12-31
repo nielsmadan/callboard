@@ -25,19 +25,79 @@ public struct CallboardWatch: EventSource {
             throwing: Error.self,
             bufferingPolicy: command.host == nil ? .unbounded : .bufferingOldest(Self.maxRemoteEvents)
         )
-        let session = WatchSession(
-            invocation: command.invocation(["admin", "watch", "--json", "--interval", String(interval)]),
-            lineLimit: Self.maxLineBytes,
-            isRemote: command.host != nil,
+        let run = WatchRun(
+            command: command,
+            interval: interval,
+            startupDeadline: command.host == nil ? nil : ContinuousClock.now + startupTimeout,
             continuation: continuation
         )
         continuation.onTermination = { termination in
             Task {
-                if case .cancelled = termination { session.cancel() } else { session.stop() }
+                if case .cancelled = termination { run.end { $0.cancel() } } else { run.end { $0.stop() } }
             }
         }
-        session.start(startupTimeout: command.host == nil ? nil : startupTimeout)
+        run.start(chatsOnly: true)
         return stream
+    }
+}
+
+private final class WatchRun: Sendable {
+    private struct State {
+        var session: WatchSession?
+        var ended = false
+    }
+
+    private static let chatsOnlyFlag = "--chats-only"
+
+    private let state = Mutex(State())
+    private let command: CallboardCommand
+    private let interval: Double
+    private let startupDeadline: ContinuousClock.Instant?
+    private let continuation: AsyncThrowingStream<WatchEvent, Error>.Continuation
+
+    init(
+        command: CallboardCommand,
+        interval: Double,
+        startupDeadline: ContinuousClock.Instant?,
+        continuation: AsyncThrowingStream<WatchEvent, Error>.Continuation
+    ) {
+        self.command = command
+        self.interval = interval
+        self.startupDeadline = startupDeadline
+        self.continuation = continuation
+    }
+
+    func start(chatsOnly: Bool) {
+        let arguments = ["admin", "watch", "--json", "--interval", String(interval)]
+        let session = WatchSession(
+            invocation: command.invocation(chatsOnly ? arguments + [Self.chatsOnlyFlag] : arguments),
+            lineLimit: CallboardWatch.maxLineBytes,
+            isRemote: command.host != nil,
+            continuation: continuation,
+            recover: { [weak self] error in
+                guard chatsOnly, let self, Self.rejectsChatsOnly(error) else { return false }
+                start(chatsOnly: false)
+                return true
+            }
+        )
+        let ended = state.withLock { state -> Bool in
+            state.session = session
+            return state.ended
+        }
+        if !ended { session.start(startupDeadline: startupDeadline) }
+    }
+
+    func end(_ stop: (WatchSession) -> Void) {
+        let session = state.withLock { state -> WatchSession? in
+            state.ended = true
+            return state.session
+        }
+        if let session { stop(session) }
+    }
+
+    private static func rejectsChatsOnly(_ error: any Error) -> Bool {
+        guard case let .commandFailed(_, _, code, message) = error as? CallboardError else { return false }
+        return code == "usage" && message == "unrecognized arguments: \(chatsOnlyFlag)"
     }
 }
 
@@ -104,23 +164,26 @@ private final class WatchSession: Sendable {
     private let stderrPipe = Pipe()
     private let continuation: AsyncThrowingStream<WatchEvent, Error>.Continuation
     private let isRemote: Bool
+    private let recover: @Sendable (any Error) -> Bool
 
     init(
         invocation: CommandInvocation,
         lineLimit: Int,
         isRemote: Bool,
-        continuation: AsyncThrowingStream<WatchEvent, Error>.Continuation
+        continuation: AsyncThrowingStream<WatchEvent, Error>.Continuation,
+        recover: @escaping @Sendable (any Error) -> Bool
     ) {
         state = Mutex(State(splitter: LineSplitter(limit: lineLimit)))
         self.isRemote = isRemote
         self.continuation = continuation
+        self.recover = recover
         invocation.configure(process)
         process.standardInput = stdinPipe
         process.standardOutput = stdoutPipe
         process.standardError = stderrPipe
     }
 
-    func start(startupTimeout: Duration?) {
+    func start(startupDeadline: ContinuousClock.Instant?) {
         process.terminationHandler = { [self] finished in
             exited(finished.terminationStatus)
         }
@@ -150,9 +213,9 @@ private final class WatchSession: Sendable {
         }
         if stoppedWhileLaunching {
             escalate()
-        } else if let startupTimeout {
+        } else if let startupDeadline {
             Task { [weak self] in
-                guard await (try? Task.sleep(for: startupTimeout)) != nil else { return }
+                guard await (try? Task.sleep(until: startupDeadline, clock: .continuous)) != nil else { return }
                 self?.checkStartupDeadline()
             }
         }
@@ -324,7 +387,7 @@ private final class WatchSession: Sendable {
         }
         guard let ending else { return }
         stopReading()
-        continuation.finish(throwing: ending)
+        if !recover(ending) { continuation.finish(throwing: ending) }
     }
 
     private func ending(of state: State) -> any Error {

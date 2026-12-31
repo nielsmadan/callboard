@@ -13,7 +13,15 @@ struct WatchStub {
     }
 
     var status: [String] {
-        let text = (try? String(contentsOf: stub.directory.appending(path: "status"), encoding: .utf8)) ?? ""
+        logged("status")
+    }
+
+    var runs: [String] {
+        logged("runs")
+    }
+
+    private func logged(_ name: String) -> [String] {
+        let text = (try? String(contentsOf: stub.directory.appending(path: name), encoding: .utf8)) ?? ""
         return text.split(separator: "\n").map(String.init)
     }
 
@@ -69,6 +77,14 @@ enum WatchLine {
         let object = base.merging(fields) { $1 }
         let data = try JSONSerialization.data(withJSONObject: object, options: [.sortedKeys, .withoutEscapingSlashes])
         return String(decoding: data, as: UTF8.self)
+    }
+
+    static func failure(code: String, message: String) throws -> String {
+        try envelope(["status": "error", "error": ["code": code, "message": message]])
+    }
+
+    static func chatsOnlyRefusal() throws -> String {
+        try failure(code: "usage", message: "unrecognized arguments: --chats-only") + "\n"
     }
 
     static func snapshot() throws -> String {

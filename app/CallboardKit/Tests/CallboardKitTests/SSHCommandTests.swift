@@ -99,6 +99,51 @@ struct SSHCommandTests {
         }
     }
 
+    @Test func anOlderRemoteCallboardIsWatchedWithoutTheFilter() async throws {
+        try await SSHStub.with { ssh in
+            try WatchLine.chatsOnlyRefusal().write(
+                to: ssh.directory.appending(path: "refusal"), atomically: true, encoding: .utf8
+            )
+            try WatchLine.snapshot().appending("\n").write(
+                to: ssh.directory.appending(path: "snapshot"), atomically: true, encoding: .utf8
+            )
+            try ssh.install("""
+            case "$*" in *--chats-only*) cat refusal; exit 2;; esac
+            cat snapshot
+            exec cat > /dev/null
+            """, at: ".local/bin/callboard")
+            let command = try ssh.command(RemoteHost(destination: "studio"))
+            var iterator = CallboardWatch(command: command).events().makeAsyncIterator()
+            guard case .snapshot = try await iterator.next() else {
+                Issue.record("expected a snapshot")
+                return
+            }
+            #expect(ssh.destinations == ["studio", "studio"])
+        }
+    }
+
+    @Test func theUnfilteredRemoteWatchKeepsTheFirstStartupDeadline() async throws {
+        try await SSHStub.with { ssh in
+            try WatchLine.chatsOnlyRefusal().write(
+                to: ssh.directory.appending(path: "refusal"), atomically: true, encoding: .utf8
+            )
+            try ssh.install("""
+            case "$*" in *--chats-only*) sleep 2; cat refusal; exit 2;; esac
+            exec cat > /dev/null
+            """, at: ".local/bin/callboard")
+            let command = try ssh.command(RemoteHost(destination: "studio"))
+            let watch = CallboardWatch(command: command, startupTimeout: .seconds(5))
+            let clock = ContinuousClock()
+            let elapsed = await clock.measure {
+                await #expect(throws: CallboardError.timedOut(command: "admin watch")) {
+                    for try await _ in watch.events() {}
+                }
+            }
+            #expect(ssh.destinations == ["studio", "studio"])
+            #expect(elapsed < .milliseconds(6900))
+        }
+    }
+
     @Test func aRemoteWatchCanDeliverEventsAfterItsStartupDeadline() async throws {
         try await SSHStub.with { ssh in
             try WatchLine.snapshot().appending("\n").write(

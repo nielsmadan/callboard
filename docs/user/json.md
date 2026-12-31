@@ -1250,6 +1250,15 @@ missing store, returns `conversation_not_found` (exit 3).
   after reconnecting, and whenever a `snapshot` has a different `status_cursor` from the last one
   it received, in a `snapshot` or a `message_status` line. This is how it learns which loaded
   message was deleted. When `store_identity` changes, load the messages again instead.
+- With `--chats-only`, every line is about `dm` and `group` conversations only, archived ones
+  included. Mail, its summaries and its status updates are left out of the first snapshot, of
+  later lines and of every fresh snapshot, and a change to mail alone sends no line, with the one
+  exception below. Each `snapshot` then has `other_conversations`: `true` when the store also holds
+  conversations of another kind, `false` when it holds none or is missing. When it changes, a fresh
+  `snapshot` follows, so the first mail in a store without any sends one. The snapshot's `cursor`
+  and `status_cursor` still count the whole store, so `seq` numbers and cursors can skip values.
+  The flag sets no limit on size: a snapshot grows with the number of chats. A callboard without
+  the flag answers with the `usage` error `unrecognized arguments: --chats-only` and exit 2.
 - The stream ends with exit 0 when standard input closes. A store that stays busy (locked) for
   30 seconds ends it with a `store_unavailable` error object and exit 1; a store written by a
   newer callboard ends it with `schema_too_new` and exit 1. Ctrl-C prints the `interrupted`

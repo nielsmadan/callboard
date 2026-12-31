@@ -418,6 +418,7 @@ class Snapshot:
     cursor: int
     conversations: tuple[ConversationSummary, ...]
     status_cursor: int | None = None
+    other_conversations: bool | None = None
 
 
 @dataclass(frozen=True)

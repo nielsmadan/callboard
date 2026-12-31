@@ -78,7 +78,91 @@ struct CallboardWatchTests {
                 return
             }
             #expect(snapshot.store == "/marked/store")
-            #expect(stub.arguments == ["admin", "watch", "--json", "--interval", "0.5"])
+            #expect(stub.arguments == ["admin", "watch", "--json", "--interval", "0.5", "--chats-only"])
+        }
+    }
+
+    private static let olderCallboard = """
+    printf '%s\\n' "$*" >> "$DIR/runs"
+    if [ ! -e "$DIR/upgraded" ] && [[ "$*" == *--chats-only* ]]; then cat "$DIR/refusal"; exit 2; fi
+    cat "$DIR/lines"
+    while read -r _; do :; done
+    """
+    private static let filtered = "admin watch --json --interval 0.25 --chats-only"
+    private static let unfiltered = "admin watch --json --interval 0.25"
+
+    private func withOlderCallboard(_ body: (WatchStub) async throws -> Void) async throws {
+        try await WatchStub.with(lines: [WatchLine.snapshot()], script: Self.olderCallboard) { stub in
+            try WatchLine.chatsOnlyRefusal().write(
+                to: stub.stub.directory.appending(path: "refusal"), atomically: true, encoding: .utf8
+            )
+            try await body(stub)
+        }
+    }
+
+    @Test func anOlderCallboardIsWatchedWithoutTheFilter() async throws {
+        try await withOlderCallboard { stub in
+            let events = try await first(1, of: CallboardWatch(command: stub.command).events())
+            #expect(Outcome(events: events).cursors == [3])
+            #expect(stub.runs == [Self.filtered, Self.unfiltered])
+        }
+    }
+
+    @Test func aReconnectAsksForTheFilterAgain() async throws {
+        try await withOlderCallboard { stub in
+            let watch = CallboardWatch(command: stub.command)
+            _ = try await first(1, of: watch.events())
+            try Data().write(to: stub.stub.directory.appending(path: "upgraded"))
+            _ = try await first(1, of: watch.events())
+            #expect(stub.runs == [Self.filtered, Self.unfiltered, Self.filtered])
+        }
+    }
+
+    @Test func cancellingAnUnfilteredWatchClosesItsLifeline() async throws {
+        try await withOlderCallboard { stub in
+            let stream = CallboardWatch(command: stub.command).events()
+            let (arrived, signal) = AsyncStream<Void>.makeStream()
+            let consumer = Task { await drain(stream) { signal.yield() } }
+            var waiter = arrived.makeAsyncIterator()
+            _ = await waiter.next()
+            #expect(stub.isAlive)
+            consumer.cancel()
+            #expect(await WatchStub.until(.seconds(10)) { !stub.isAlive })
+        }
+    }
+
+    struct Refusal: CustomTestStringConvertible {
+        let testDescription: String
+        let code: String
+        let message: String
+    }
+
+    @Test(arguments: [
+        Refusal(
+            testDescription: "another unknown option",
+            code: "usage",
+            message: "unrecognized arguments: --json --chats-only"
+        ),
+        Refusal(
+            testDescription: "no admin command",
+            code: "usage",
+            message: "argument COMMAND: invalid choice: 'admin'"
+        ),
+        Refusal(
+            testDescription: "the same words with another code",
+            code: "store_unavailable",
+            message: "unrecognized arguments: --chats-only"
+        )
+    ])
+    func anyOtherFailureEndsTheFilteredWatch(_ refusal: Refusal) async throws {
+        let error = try WatchLine.failure(code: refusal.code, message: refusal.message)
+        let script = "printf '%s\\n' \"$*\" >> \"$DIR/runs\"\n" + Self.serveThenExit + "\nexit 2"
+        try await WatchStub.with(lines: [error], script: script) { stub in
+            let outcome = await drain(CallboardWatch(command: stub.command).events())
+            #expect(outcome.failure == .commandFailed(
+                command: "admin watch", exitCode: 2, code: refusal.code, message: refusal.message
+            ))
+            #expect(stub.runs == [Self.filtered])
         }
     }
 
@@ -200,6 +284,19 @@ struct CallboardWatchTests {
             #expect(reply.attachments.isEmpty)
             #expect(batch.conversations.map(\.messages) == [3])
             #expect(batch.conversations.first?.last?.id == "cb_000000000004")
+        }
+    }
+
+    @Test func theGoldenChatsOnlySnapshotSaysTheStoreHoldsMore() async throws {
+        let line = try WatchLine.golden("admin-watch-chats-snapshot")
+        try await WatchStub.with(lines: [line], script: Self.serveThenWait) { stub in
+            let events = try await first(1, of: CallboardWatch(command: stub.command).events())
+            guard case let .snapshot(snapshot) = events.first else {
+                Issue.record("expected a snapshot, got \(events)")
+                return
+            }
+            #expect(snapshot.conversations.map(\.kind) == [.group, .dm])
+            #expect(snapshot.otherConversations == true)
         }
     }
 

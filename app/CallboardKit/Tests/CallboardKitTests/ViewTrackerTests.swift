@@ -35,6 +35,14 @@ struct ViewTrackerTests {
         }
     }
 
+    @Test func aStoreThatHoldsOnlyOtherConversationsSetsTheBaseline() throws {
+        try withDefaults { defaults, _ in
+            let tracker = LocalViewTracker(defaults: defaults)
+            tracker.begin(store: store, snapshot: [], otherConversations: true)
+            #expect(tracker.newCount(for: summary([1, 2])) == 2)
+        }
+    }
+
     @Test func baselineCountsUnseenConversationsInFull() throws {
         try withDefaults { defaults, _ in
             let tracker = LocalViewTracker(defaults: defaults)

@@ -687,6 +687,9 @@ def _add_admin(commands: "argparse._SubParsersAction[_Parser]") -> None:
         metavar="SECONDS",
         help=f"how often to look for changes, {MIN_INTERVAL} to {MAX_INTERVAL:g} seconds",
     )
+    watch.add_argument(
+        "--chats-only", action="store_true", help="leave out mail; show direct and group chats"
+    )
     watch.add_argument("--json", action="store_true", help="print one JSON object per line")
     recovery = actions.add_parser(
         "recovery-candidates",

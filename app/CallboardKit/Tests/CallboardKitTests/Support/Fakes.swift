@@ -132,8 +132,8 @@ final class FakeSource: EventSource {
         self.inner = inner
     }
 
-    func begin(store: String, snapshot: [ConversationSummary]) {
-        inner.begin(store: store, snapshot: snapshot)
+    func begin(store: String, snapshot: [ConversationSummary], otherConversations: Bool) {
+        inner.begin(store: store, snapshot: snapshot, otherConversations: otherConversations)
     }
 
     func newCount(for conversation: ConversationSummary) -> Int {
