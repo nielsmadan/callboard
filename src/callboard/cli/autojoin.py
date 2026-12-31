@@ -37,7 +37,7 @@ def _result_payload(result: AutojoinResult) -> dict[str, object]:
 
 
 def autojoin(args: argparse.Namespace, runtime: Runtime) -> int:
-    if args.as_handle:
+    if args.as_handle is not None:
         raise CallboardError(
             "autojoin does not take --as; it joins the session it runs in", code="usage"
         )

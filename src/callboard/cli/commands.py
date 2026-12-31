@@ -13,6 +13,7 @@ from callboard.cli.context import (
     screen_text,
     settings,
 )
+from callboard.cli.parsing import AS_REFUSED
 from callboard.cli.presentation import diagnostic, emit
 from callboard.cli.rendering import (
     LISTED_TEXT_LIMIT,
@@ -123,10 +124,8 @@ def _claim_native(args: argparse.Namespace, runtime: Runtime, handle: str) -> in
 
 
 def join(args: argparse.Namespace, runtime: Runtime) -> int:
-    if args.as_handle:
-        raise CallboardError(
-            "join does not take --as; it joins the session it runs in", code="usage"
-        )
+    if args.as_handle is not None:
+        raise CallboardError(AS_REFUSED["join"], code="usage")
     env = runtime.env
     handle = validate_handle(args.handle)
     if args.native_session is not None:

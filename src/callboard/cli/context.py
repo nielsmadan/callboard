@@ -188,7 +188,7 @@ def draft_of(
 
 
 def session_route(args: argparse.Namespace, runtime: Runtime, caller: Participant) -> str | None:
-    named = args.as_handle or runtime.env.get("CALLBOARD_AS")
+    named = args.as_handle is not None or runtime.env.get("CALLBOARD_AS")
     return None if named else caller.route
 
 

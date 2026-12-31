@@ -547,6 +547,11 @@ def test_as_rejected_callboard_as_ignored_and_malformed_config_handling(
     rejected_before = cb("--as", "enki", "autojoin")
     assert rejected_before.code == 2
 
+    for empty in (("autojoin", "--as", ""), ("--as", "", "autojoin")):
+        refused = cb(*empty)
+        assert refused.code == 2
+        assert "does not take --as" in refused.err
+
     repo = _init_repo(tmp_path / "app")
     seed(("human-user", None))
     monkeypatch.setenv("CALLBOARD_AS", "human-user")

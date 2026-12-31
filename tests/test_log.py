@@ -165,6 +165,25 @@ def test_rejected_and_invalid_sends_trace_only_operation_and_result(
     assert set(unknown) == {"at", "pid", "event", "exit", "code", "ms"}
 
 
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ("join", "enki", "--as", "SyntheticTraceMarker"),
+        ("federation", "sync", "--as", "SyntheticTraceMarker"),
+        ("federation", "--as", "SyntheticTraceMarker", "sync"),
+    ],
+)
+def test_a_refused_as_after_the_command_traces_only_the_result(
+    traced: Callboard, argv: tuple[str, ...], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("CALLBOARD_AS", "SyntheticTraceMarker")
+    assert "does not take --as" in traced(*argv).err
+
+    [event] = events(traced, "command")
+    assert set(event) == {"at", "pid", "event", "exit", "code", "ms"}
+    assert (event["exit"], event["code"]) == (2, "usage")
+
+
 def test_sent_trace_records_warning_count_without_bellhop_warning_text(
     traced: Callboard,
     ringing: FakeBellhop,

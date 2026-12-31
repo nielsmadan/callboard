@@ -14,6 +14,7 @@ from typing import Protocol, assert_never
 from callboard.bellhop_client import Caller, caller_for
 from callboard.cli.context import bellhop, settings
 from callboard.cli.federation_setup import authorize_key, render_service
+from callboard.cli.parsing import AS_REFUSED
 from callboard.cli.presentation import diagnostic, emit
 from callboard.config import Config, Federation, Peer, load_receiver_config
 from callboard.errors import CallboardError
@@ -1098,7 +1099,7 @@ def _receive(args: argparse.Namespace, runtime: Runtime) -> int:
 
 def federation(args: argparse.Namespace, runtime: Runtime) -> int:
     if args.as_handle is not None:
-        raise CallboardError("federation does not take --as", code="usage")
+        raise CallboardError(AS_REFUSED["federation"], code="usage")
     actions = {
         "receive": _receive,
         "sync": _sync,

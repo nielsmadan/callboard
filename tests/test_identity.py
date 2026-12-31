@@ -183,6 +183,18 @@ def test_as_flag_wins_over_env_and_session(
     assert bellhop.calls() == [["whoami", "--json"]]
 
 
+def test_an_empty_as_flag_is_refused_but_an_empty_callboard_as_is_absent(
+    conn: sqlite3.Connection, bellhop: FakeBellhop, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    join_participant(conn, "enki", "agent", "enki", "t")
+    bellhop.replay("whoami", "whoami.json")
+    monkeypatch.setenv("CALLBOARD_AS", "")
+    assert resolve_caller(conn, None, _bell(os.environ)).handle == "enki"
+    with pytest.raises(CallboardError) as caught:
+        resolve_caller(conn, "", _bell(os.environ))
+    assert caught.value.code == "usage"
+
+
 def test_session_is_matched_by_agent_name_before_session_id(
     conn: sqlite3.Connection, bellhop: FakeBellhop
 ) -> None:

@@ -716,7 +716,7 @@ def session_handles(
 
 
 def identity_source(as_handle: str | None, env: Mapping[str, str]) -> str:
-    if as_handle:
+    if as_handle is not None:
         return "--as"
     return "CALLBOARD_AS" if env.get("CALLBOARD_AS") else "session"
 
@@ -743,7 +743,7 @@ def resolve_caller(
     *,
     strict_deadline: bool = False,
 ) -> Participant:
-    if as_handle:
+    if as_handle is not None:
         return _explicit(conn, as_handle, "--as")
     if caller.env.get("CALLBOARD_AS"):
         return _explicit(conn, caller.env["CALLBOARD_AS"], "CALLBOARD_AS")
