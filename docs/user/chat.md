@@ -832,7 +832,8 @@ trace-copy.log
   Ctrl-C after the last byte is written can leave the complete copy; a killed process can leave a
   partial one. A file left at that path must be moved or deleted before you run the command again.
 - `callboard doctor --prune` deletes stored files no message refers to, once they are an hour
-  old.
+  old. On its own it does not upgrade a store with an older schema: it prints
+  `prune skipped; the store is not ok` and deletes nothing.
 
 ## What the recipient sees
 

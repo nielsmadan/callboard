@@ -596,7 +596,8 @@ The `store` check's `detail` reports the store's schema version (version-depende
 
 With `--prune`, the object also has
 `"pruned": {"blobs": 1, "blob_bytes": 2304, "temp_files": 0, "wal_truncated": true}`, or
-`"pruned": null` when the store check is not `ok` and nothing was pruned. With `--reping`, it has
+`"pruned": null` when the store check is not `ok` and nothing was pruned. `--prune` alone does not
+upgrade an older store, so its store check is `warn` and `pruned` is `null`. With `--reping`, it has
 `"repinged": 2`, the number of receipts bellhop accepted or refused when rung again. Retries use
 pending receipts of unread messages with a ping level, an active recipient with a route, and no
 `bellhop_id`, plus pending unread invitations with no `bellhop_id`.

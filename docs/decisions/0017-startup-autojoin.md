@@ -30,6 +30,8 @@ Add a generic, opt-in `callboard autojoin` subcommand and optional `[autojoin]` 
 - **Shared guarded join semantics.** `callboard join` and `callboard autojoin` share
   `callboard.identity.join_agent`, preserving `auto_reclaim_handles`, native-route provenance and
   route-conflict behavior without duplicating logic or shelling out.
+- Amended 2026-12-30 by [0018](0018-away-group-rings.md): `callboard autojoin` keeps the away state
+  of a handle that is a configured `[[away.allow_group_rings]]` recipient instead of ending it.
 - **Advisory hook exit behavior.** Startup outcomes exit `0` so harnesses display the note instead
   of dropping stdout as a hook error. Malformed or unreadable `config.toml` fails closed before any
   lookups or writes: in hook mode it emits the selected harness-shaped advisory and exits `0`; with
