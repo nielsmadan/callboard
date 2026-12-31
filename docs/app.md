@@ -78,8 +78,8 @@ remote machine. History uses the same machine as its watch.
 - **Reading history.** Opening a conversation runs `callboard admin history <id> --limit 50
   --messages-only --json`. "Load Older Messages" pages further with `--before`. Live messages
   are appended to the open thread, which keeps at least as many messages as the user has
-  loaded. After reconnecting, the app refreshes the status of retained messages by ID in batches
-  of up to 200. With an older executable it refreshes those statuses by paging through history.
+  loaded. After reconnecting, or when a new snapshot has a different `status_cursor`, the app
+  refreshes the status of retained messages by ID in batches of up to 200. With an older executable it refreshes those statuses by paging through history.
   If the store file is replaced at the same path, the app reloads the thread from the replacement.
 - **The local store folder.** A folder set in General settings becomes `XDG_DATA_HOME` for the child process.
   A leading `~` stands for your home folder (in the executable path too); a folder that is still

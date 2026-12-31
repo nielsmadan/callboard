@@ -760,14 +760,14 @@ def next_line(lines: "queue.Queue[str]", deadline: float) -> dict[str, Any]:
     return event
 
 
-@pytest.mark.usefixtures("scenario")
-def test_watch_end_to_end(cb: Callboard) -> None:
+@contextmanager
+def running_watch() -> Iterator[tuple[subprocess.Popen[str], "queue.Queue[str]"]]:
     command = [sys.executable, "-m", "callboard", "admin", "watch", "--json", "--interval", "0.05"]
     lines: queue.Queue[str] = queue.Queue()
     with subprocess.Popen(
         command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
     ) as process:
-        assert process.stdin is not None and process.stdout is not None
+        assert process.stdout is not None
         output = process.stdout
 
         def pump() -> None:
@@ -777,19 +777,182 @@ def test_watch_end_to_end(cb: Callboard) -> None:
         reader = threading.Thread(target=pump)
         reader.start()
         try:
-            deadline = time.monotonic() + 10
-            first = next_line(lines, deadline)
-            ok(cb, "--as", "nanna", "group", "send", "ops", "lgtm")()
-            event = next_line(lines, deadline)
-            while event["event"] != "messages":
-                event = next_line(lines, deadline)
-            process.stdin.close()
-            assert process.wait(timeout=5) == 0
+            yield process, lines
         finally:
             process.kill()
             reader.join(timeout=5)
+
+
+@pytest.mark.usefixtures("scenario")
+def test_watch_end_to_end(cb: Callboard) -> None:
+    with running_watch() as (process, lines):
+        deadline = time.monotonic() + 10
+        first = next_line(lines, deadline)
+        ok(cb, "--as", "nanna", "group", "send", "ops", "lgtm")()
+        event = next_line(lines, deadline)
+        while event["event"] != "messages":
+            event = next_line(lines, deadline)
+        assert process.stdin is not None
+        process.stdin.close()
+        assert process.wait(timeout=5) == 0
     assert (first["event"], first["cursor"]) == ("snapshot", 3)
     assert [(item["seq"], item["body"]) for item in event["messages"]] == [(4, "lgtm")]
+
+
+def set_schema_version(version: int) -> None:
+    with closing(sqlite3.connect(store())) as conn, conn:
+        conn.execute("UPDATE meta SET value = ? WHERE key = 'schema_version'", (str(version),))
+
+
+@pytest.mark.usefixtures("scenario")
+def test_a_running_watch_fails_like_a_fresh_one_after_an_upgrade_in_place(cb: Callboard) -> None:
+    with running_watch() as (process, lines):
+        deadline = time.monotonic() + 10
+        assert next_line(lines, deadline)["event"] == "snapshot"
+        set_schema_version(len(MIGRATIONS) + 1)
+        ended = next_line(lines, deadline)
+        code = process.wait(timeout=5)
+    fresh = cb("admin", "watch", "--json")
+    assert (code, ended) == (fresh.code, fresh.json())
+    assert (code, ended["error"]["code"]) == (1, "schema_too_new")
+
+
+@pytest.mark.usefixtures("scenario")
+@pytest.mark.parametrize("mode", ["json", "text"])
+def test_an_upgrade_past_the_supported_schema_prints_nothing_more(mode: str) -> None:
+    lines: list[str] = []
+    script = Script(lambda: set_schema_version(len(MIGRATIONS) + 1), lambda: None)
+    seams = Seams(script, lines.append, file_identity, open_watched)
+    formats = {
+        "json": json_formats(store(), attachments_dir(os.environ)),
+        "text": text_formats(store()),
+    }[mode]
+    with pytest.raises(CallboardError) as raised:
+        stream(store(), 0.25, formats, seams)
+    assert raised.value.code == "schema_too_new"
+    assert len(lines) == 1
+
+
+def test_a_supported_upgrade_in_place_sends_a_snapshot_and_goes_on() -> None:
+    path = store()
+    path.parent.mkdir(parents=True)
+    with closing(connect(path)) as conn:
+        migrate(conn, MIGRATIONS[:-1])
+        join_participant(conn, "enki", "human", None, CLOCK)
+        join_participant(conn, "nanna", "human", None, CLOCK)
+        ensure_dm(conn, "enki", "nanna", CLOCK)
+    insert("dm:enki:nanna", "enki", ["before"])
+    events, _ = watched(
+        lambda: open_store(path).close(), lambda: insert("dm:enki:nanna", "enki", ["after"])
+    )
+    assert [(event["event"], event["cursor"]) for event in events] == [
+        ("snapshot", 1),
+        ("snapshot", 1),
+        ("messages", 2),
+    ]
+
+
+def relay_group() -> None:
+    with closing(sqlite3.connect(store())) as conn, conn:
+        conn.execute(
+            "INSERT INTO participants (handle, kind, created_at, peer, direct_attested)"
+            " VALUES ('studio/alex', 'human', ?, 'studio', 1)",
+            (CLOCK,),
+        )
+        conn.execute(
+            "INSERT INTO conversations (id, kind, name, created_by, created_at)"
+            " VALUES ('group:relay', 'group', 'relay', 'studio/alex', ?)",
+            (CLOCK,),
+        )
+        conn.execute(
+            "INSERT INTO group_instances"
+            " (id, conversation_id, home, name, version, shared, remote_open)"
+            " VALUES ('relay', 'group:relay', 'studio', 'relay', 1, 1, 0)"
+        )
+
+
+def relay_hidden_post(position: int) -> None:
+    message_id = f"cb_relay{position:07d}"
+    with closing(sqlite3.connect(store())) as conn, conn:
+        conn.execute(
+            "INSERT INTO messages (id, conversation_id, sender, body, created_at)"
+            " VALUES (?, 'group:relay', 'studio/alex', 'not for this machine', ?)",
+            (message_id, CLOCK),
+        )
+        conn.execute(
+            "INSERT INTO group_posts (message_id, instance_id, position) VALUES (?, 'relay', ?)",
+            (message_id, position),
+        )
+        conn.execute("INSERT INTO group_audience VALUES (?, 'studio/alex', 1)", (message_id,))
+
+
+def queue_to_studio(message_id: str) -> Step:
+    def step() -> None:
+        with closing(open_store(store())) as conn:
+            draft = Message(message_id, "dm:enki:studio/alex", "enki", "logs", None, CLOCK)
+            queue_direct(conn, "laptop", draft, "studio/alex", ping="none")
+
+    return step
+
+
+@pytest.mark.usefixtures("scenario")
+def test_an_archive_event_after_hidden_posts_keeps_the_cursor(cb: Callboard) -> None:
+    with closing(open_store(store())) as conn:
+        pin_machine(conn, "laptop")
+    relay_group()
+    queue_to_studio("cb_00000000000a")()
+    events, _ = watched(
+        lambda: relay_hidden_post(1),
+        lambda: relay_hidden_post(2),
+        archiving(cb, "archive", "group:ops"),
+        settle_studio_delivery,
+        archiving(cb, "restore", "group:ops"),
+        ok(cb, "--as", "nanna", "group", "send", "ops", "lgtm"),
+        lambda: None,
+    )
+    assert [(event["event"], event["cursor"]) for event in events] == [
+        ("snapshot", 4),
+        ("messages", 4),
+        ("message_status", 4),
+        ("messages", 4),
+        ("messages", 7),
+    ]
+    assert seqs(events) == [[], [], [7]]
+    assert [archived(event) for event in (events[1], events[3])] == [
+        [("group:ops", True)],
+        [("group:ops", False)],
+    ]
+    assert events[0]["status_cursor"] < events[2]["status_cursor"]
+    assert [item["id"] for item in events[2]["updates"]] == ["cb_00000000000a"]
+
+
+@pytest.mark.usefixtures("scenario")
+def test_a_deletion_sends_a_snapshot_with_a_later_status_cursor(cb: Callboard) -> None:
+    deleted = "cb_000000000002"
+    events, _ = watched(
+        ok(cb, "admin", "delete", deleted, "--no-reason", "--acknowledge-operator"), lambda: None
+    )
+    assert [event["event"] for event in events] == ["snapshot", "snapshot"]
+    assert events[0]["status_cursor"] < events[1]["status_cursor"]
+    (update,) = cb("admin", "message-status", "group:ops", deleted, "--json").json()["updates"]
+    assert update["deleted"] is True
+
+
+@pytest.mark.usefixtures("scenario")
+def test_a_snapshot_replaces_a_delivery_change_read_with_it(cb: Callboard) -> None:
+    seed(("utu", None))
+    with closing(open_store(store())) as conn:
+        pin_machine(conn, "laptop")
+    relay_group()
+    queue_to_studio("cb_00000000000a")()
+
+    def both() -> None:
+        settle_studio_delivery()
+        ok(cb, "--as", "enki", "group", "add", "ops", "utu")()
+
+    events, _ = watched(both, lambda: None)
+    assert [event["event"] for event in events] == ["snapshot", "snapshot"]
+    assert events[0]["status_cursor"] < events[1]["status_cursor"]
 
 
 def archiving(cb: Callboard, verb: str, *conversation_ids: str) -> Step:

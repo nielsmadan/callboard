@@ -28,6 +28,7 @@ from callboard.models import (
 from callboard.receipts import delivery_details
 from callboard.store import (
     DELETION_SCHEMA_VERSION,
+    MIGRATIONS,
     has_aliases,
     has_archive,
     has_deletions,
@@ -35,6 +36,7 @@ from callboard.store import (
     has_screening_audit,
     read_transaction,
     schema_version,
+    too_new,
 )
 
 MAX_BATCH = 200
@@ -104,6 +106,8 @@ def audit(conn: sqlite3.Connection, limit: int) -> list[AuditEvent]:
 class _Scope:
     def __init__(self, conn: sqlite3.Connection) -> None:
         self.version = schema_version(conn)
+        if self.version > len(MIGRATIONS):
+            raise too_new(self.version, len(MIGRATIONS))
         self.peer_participants = self.version >= PARTICIPANT_PEERS_SCHEMA
         self.deliveries = self.version >= DELIVERY_SCHEMA
         self.shared_groups = self.version >= SHARED_GROUP_SCHEMA
