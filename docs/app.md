@@ -162,6 +162,7 @@ From the repository root, `just app <recipe>` runs a recipe of `app/Justfile`:
 |---|---|
 | `just app setup` | resolves packages and checks that swiftformat, swiftlint, xcodebuild and periphery are installed |
 | `just app check` | format check, lint, a warning-free build, the kit tests and the unused-code scans |
+| `just app check-unused` | a fresh warning-free build in this checkout, then the unused-code scans of the app and the kit |
 | `just app build` | builds the app into `app/build` |
 | `just app run` | builds and launches the app |
 | `just app demo` | seeds a demo store, see below |

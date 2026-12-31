@@ -86,8 +86,13 @@ lint-fix *files:
 format *files:
     @swiftformat {{ if files == "" { "." } else { files } }}
 
-check-unused:
-    @periphery scan --project {{project}} --schemes {{scheme}} --retain-public --strict
+# Scan the app and the kit for unused code.
+check-unused: build-strict scan-unused
+
+# Periphery's default index is shared by every checkout; this one is build-strict's own.
+[private]
+scan-unused:
+    @periphery scan --project {{project}} --schemes {{scheme}} --retain-public --strict --skip-build --index-store-path {{strict_dir}}/Index.noindex/DataStore
     @cd CallboardKit && periphery scan --strict -- --build-system native
 
 # Format check, lint, strict build, tests and unused-code scans.
@@ -96,7 +101,7 @@ check:
     @swiftlint --strict .
     @just build-strict
     @just test
-    @just check-unused
+    @just scan-unused
 
 # Build and launch the app.
 run: build
