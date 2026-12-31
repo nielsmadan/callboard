@@ -13,7 +13,9 @@ public struct ThreadState: Equatable, Sendable {
     public var messages: [ChatMessage]
     public var more: Bool
     public var loading: Bool
+    public var refreshing = false
     public var error: String?
+    public var olderError: String?
 
     static let empty = ThreadState(messages: [], more: false, loading: false, error: nil)
 }
@@ -46,8 +48,8 @@ public struct ThreadState: Equatable, Sendable {
 
     private var newCounts: [String: Int] = [:]
 
-    @ObservationIgnored private let reader: any CallboardReading
-    @ObservationIgnored private let source: any EventSource
+    @ObservationIgnored private var reader: any CallboardReading
+    @ObservationIgnored private var source: any EventSource
     @ObservationIgnored private let tracker: any ViewTracker
     @ObservationIgnored private let backoff: @Sendable (Int) -> Duration
     @ObservationIgnored private let threadLimit: Int
@@ -104,7 +106,6 @@ public struct ThreadState: Equatable, Sendable {
     public func show(_ tab: ConversationTab) {
         guard tab != self.tab else { return }
         self.tab = tab
-        reload?.cancel()
         clearSelection()
     }
 
@@ -112,7 +113,7 @@ public struct ThreadState: Equatable, Sendable {
         if case .failed = state { state = .starting }
         let clock = ContinuousClock()
         var attempt = 0
-        defer { reload?.cancel() }
+        defer { cancelReload() }
         while !Task.isCancelled {
             var liveSince: ContinuousClock.Instant?
             let reason: String
@@ -143,7 +144,7 @@ public struct ThreadState: Equatable, Sendable {
 
     public func select(_ conversationId: String?) async {
         guard !Task.isCancelled, conversationId.map(isEligible) ?? true else { return }
-        reload?.cancel()
+        cancelReload()
         reconcileOlder = false
         reloadBoundary = nil
         statusDuringHistory.removeAll()
@@ -173,7 +174,9 @@ public struct ThreadState: Equatable, Sendable {
             if isViewing { markSelectedViewed() }
             if revision != snapshotStatusCursor {
                 _ = try await refreshStatuses(page.messages.map(\.id), in: conversationId, token: token)
+                guard token == generation, epoch == pagingEpoch else { return }
             }
+            if reloadBoundary == nil { thread.error = nil }
         } catch {
             guard token == generation, epoch == pagingEpoch else { return }
             loadingSelection = false
@@ -182,13 +185,23 @@ public struct ThreadState: Equatable, Sendable {
         }
     }
 
+    public func retryHistory() {
+        guard let selectedId, thread.error != nil, !thread.refreshing else { return }
+        startReload(selectedId)
+    }
+
+    func connect(reader: any CallboardReading, source: any EventSource) {
+        self.reader = reader
+        self.source = source
+    }
+
     public func loadOlder() async {
         guard let selectedId, thread.more, !thread.loading, let first = thread.messages.first else { return }
         let token = generation
         let epoch = pagingEpoch
         let revision = snapshotStatusCursor
         thread.loading = true
-        thread.error = nil
+        thread.olderError = nil
         historyRequests += 1
         defer { finishPage(generation: token, epoch: epoch) }
         do {
@@ -207,7 +220,7 @@ public struct ThreadState: Equatable, Sendable {
             }
         } catch {
             guard token == generation, epoch == pagingEpoch else { return }
-            thread.error = error.localizedDescription
+            thread.olderError = error.localizedDescription
         }
     }
 
@@ -264,9 +277,22 @@ public struct ThreadState: Equatable, Sendable {
             snapshotEnd = end
             if (reloadBoundary ?? .min) == .min { reloadBoundary = threadEnd }
         }
-        reload?.cancel()
+        startReload(selectedId)
+    }
+
+    private func startReload(_ conversationId: String) {
+        cancelReload()
+        thread.refreshing = true
         let token = generation
-        reload = Task { await reloadThread(selectedId, token: token) }
+        reload = Task {
+            await reloadThread(conversationId, token: token)
+            if !Task.isCancelled { thread.refreshing = false }
+        }
+    }
+
+    private func cancelReload() {
+        reload?.cancel()
+        thread.refreshing = false
     }
 
     private func apply(_ batch: MessageBatch) {
@@ -370,6 +396,7 @@ public struct ThreadState: Equatable, Sendable {
             let gap = Self.skips(thread, to: page, after: reloadBoundary)
             reloadBoundary = nil
             let finishesSelection = loadingSelection
+            let recovers = thread.error != nil
             if gap || finishesSelection {
                 pagingEpoch += 1
                 loadingSelection = false
@@ -377,8 +404,8 @@ public struct ThreadState: Equatable, Sendable {
             }
             thread = Self.merging(withCurrentStatus(page), into: thread, gap: gap)
             if !thread.loading { thread = Self.trimmed(thread, limit: loadedLimit) }
-            thread.error = nil
-            if finishesSelection, isViewing { markSelectedViewed() }
+            thread.olderError = nil
+            if finishesSelection || recovers, isViewing { markSelectedViewed() }
             if !gap, reconcileOlder {
                 let latestIds = Set(page.messages.map(\.id))
                 let older = thread.messages.map(\.id).filter { !latestIds.contains($0) }
@@ -388,6 +415,7 @@ public struct ThreadState: Equatable, Sendable {
             }
             guard token == generation, !Task.isCancelled else { return }
             reconcileOlder = false
+            thread.error = nil
         } catch {
             guard isCurrent(conversationId, token: token) else { return }
             thread.error = error.localizedDescription
@@ -411,7 +439,7 @@ public struct ThreadState: Equatable, Sendable {
 
     func clearSelection() {
         generation += 1
-        reload?.cancel()
+        cancelReload()
         loadingSelection = false
         reconcileOlder = false
         reloadBoundary = nil

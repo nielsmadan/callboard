@@ -57,8 +57,11 @@ The app runs `callboard admin watch --json` directly for This Mac and through SS
 remote machine. History uses the same machine as its watch.
 
 - **Resolving the local executable.** The path from General settings, if set, or else the first executable of
-  `~/.local/bin/callboard`, `/opt/homebrew/bin/callboard` and `/usr/local/bin/callboard`. While
-  none is found, the app looks again every 5 seconds.
+  `~/.local/bin/callboard`, `/opt/homebrew/bin/callboard` and `/usr/local/bin/callboard`. If none
+  is found when the feed is set up, the app looks again every 5 seconds until one appears. After
+  that it looks again when the settings or the selected machines change, and when you choose
+  **Retry** for This Mac's stopped feed or for a conversation on This Mac. If the executable has
+  moved, Retry continues with the new path and keeps the open conversation.
 - **The watch.** It starts `callboard admin watch --json --interval 0.25` and reads one JSON
   object per line. The first line is a `snapshot` of the conversations. The `messages` lines
   carry new messages and their updated conversation summaries, or no messages and the summary of
@@ -81,6 +84,12 @@ remote machine. History uses the same machine as its watch.
   loaded. After reconnecting, or when a new snapshot has a different `status_cursor`, the app
   refreshes the status of retained messages by ID in batches of up to 200. With an older executable it refreshes those statuses by paging through history.
   If the store file is replaced at the same path, the app reloads the thread from the replacement.
+- **A failed refresh.** If the open conversation cannot be read or refreshed, the error stays
+  above its messages with a **Retry** button, and the messages already loaded stay. Retry reads the
+  newest page again, and the older statuses if the failed refresh still had to read them. If more
+  than a page was missed, the thread restarts at the newest page and "Load Older Messages" reads
+  back from there. The app does not repeat the read by itself, but the next snapshot refreshes the
+  conversation too.
 - **The local store folder.** A folder set in General settings becomes `XDG_DATA_HOME` for the child process.
   A leading `~` stands for your home folder (in the executable path too); a folder that is still
   not absolute shows a failure instead of starting the watch. Changing the folder, or the
@@ -211,11 +220,14 @@ Options, passed after the recipe name:
 ## Troubleshooting
 
 - **"callboard was not found".** The status lists where the app looked. Install callboard
-  (`just install-editable` puts it in `~/.local/bin`), or choose the executable in Settings. The
-  app looks again every 5 seconds, so a fresh install needs no restart.
+  (`just install-editable` puts it in `~/.local/bin`), or choose the executable in Settings. A
+  restart is not needed: if the app has not found callboard since the feed was set up, it looks
+  again every 5 seconds. If callboard has moved since, choose **Retry**. When "Load Older Messages"
+  reports this and no Retry is shown, open another conversation on This Mac and choose Retry there.
 - **A usage error from `admin watch`, or "schema".** The callboard on the path is older than the
   app and has no `admin` commands (or a newer one speaks a newer schema). Install the matching
-  callboard and choose **Retry**. If it is at a different path, choose it in Settings.
+  callboard and choose **Retry**, which uses the first executable in the search order above. If the
+  matching one is elsewhere or later in that order, choose it in Settings.
 - **"No chats yet".** The feed is live (or reconnecting, which the status bar says) but the store
   holds no direct or group conversations. The message names the store file the app watches; check that the Settings store folder is the
   `XDG_DATA_HOME` your agents use. Run `callboard admin conversations` with the same

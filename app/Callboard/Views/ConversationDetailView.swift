@@ -17,7 +17,37 @@ struct ConversationDetailView: View {
             header
             Divider()
             messages
+                .safeAreaInset(edge: .top, spacing: 0) {
+                    if let error = thread.error { refreshFailure(error) }
+                }
         }
+    }
+
+    private func refreshFailure(_ error: String) -> some View {
+        HStack(alignment: .firstTextBaseline) {
+            Label {
+                Text("This conversation could not be \(thread.messages.isEmpty ? "loaded" : "refreshed"): \(error)")
+                    .lineLimit(2)
+                    .textSelection(.enabled)
+                    .help(error)
+            } icon: {
+                Image(systemName: "exclamationmark.triangle.fill")
+            }
+            .foregroundStyle(.red)
+            Spacer()
+            if thread.refreshing {
+                ProgressView()
+                    .controlSize(.small)
+                    .accessibilityLabel("Refreshing the conversation")
+            }
+            Button("Retry", action: retry)
+                .disabled(thread.refreshing)
+        }
+        .font(.callout)
+        .padding(.horizontal, 16)
+        .padding(.vertical, 6)
+        .background(.background)
+        .overlay(alignment: .bottom) { Divider() }
     }
 
     private var header: some View {
@@ -55,14 +85,11 @@ struct ConversationDetailView: View {
                         .disabled(thread.loading)
                         .frame(maxWidth: .infinity)
                 }
-                if let error = thread.error {
+                if let error = thread.olderError {
                     Text(verbatim: error)
                         .font(.caption)
                         .foregroundStyle(.red)
                         .textSelection(.enabled)
-                    if thread.messages.isEmpty {
-                        Button("Try Again", action: retry)
-                    }
                 }
                 ForEach(thread.messages) { message in
                     MessageView(

@@ -61,7 +61,7 @@ struct ChatsView: View {
             executablePath: model.executablePath,
             showsInstallHint: model.showsInstallHint,
             canRetry: model.fleet?.canRetry ?? false,
-            retry: { model.fleet?.retryFailed() },
+            retry: model.retryFeeds,
             content: {
                 if let fleet = model.fleet {
                     split(fleet)
@@ -124,7 +124,7 @@ struct ChatsView: View {
                     machine: selected.machine,
                     attachmentSource: selected.attachments,
                     loadOlder: { Task { await fleet.loadOlder() } },
-                    retry: { select(selected.id, in: fleet, retry: true) }
+                    retry: model.retryHistory
                 )
                 .id(selected.id)
             } else {
@@ -150,8 +150,8 @@ struct ChatsView: View {
         fleet.show(tab)
     }
 
-    private func select(_ conversationId: String?, in fleet: Fleet, retry: Bool = false) {
-        guard retry || conversationId != fleet.selectedId else { return }
+    private func select(_ conversationId: String?, in fleet: Fleet) {
+        guard conversationId != fleet.selectedId else { return }
         Task { await fleet.select(conversationId) }
     }
 
