@@ -395,7 +395,7 @@ Bellhop inventories list the claimant, do not list the old ID, and identify no r
 agent. OpenCode bindings are not eligible for automatic reclaim (`doctor --reclaim-handle` reports
 them as `unverified` and `ineligible`). A listed but unreachable old session still blocks reclaim. Partial, unavailable or unsupported
 inventories and ambiguous identities refuse the join; any binding change during the check is refused,
-even if the earlier route is restored.
+even if the earlier route is restored, and so is a join by the old session during the check.
 The absence of a session does not authenticate continuity. Explicit `--replace-route` remains available
 to an operator after verifying the intended session. Do not list fleet-managed handles.
 Use the same Bellhop and Hooklinesinker inventory scope for every session sharing a Callboard store;

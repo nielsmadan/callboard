@@ -2391,9 +2391,9 @@ def claim_native_session(
                 )
             ):
                 conn.execute(
-                    "UPDATE binding_guard SET revision = revision + 1, native_route = ? "
-                    "WHERE handle = ? AND native_route IS NOT ?",
-                    (route, handle, route),
+                    "UPDATE binding_guard SET revision = revision + 1, native_route = ?"
+                    " WHERE handle = ?",
+                    (route, handle),
                 )
                 conn.execute(
                     "UPDATE participants SET last_active_at = max(coalesce(last_active_at, created_at), ?) WHERE handle = ?",
@@ -2565,9 +2565,9 @@ def join_participant(
         )
         if binding_guard(conn, handle)[0] is not None:
             conn.execute(
-                "UPDATE binding_guard SET revision = revision + 1, native_route = ? "
-                "WHERE handle = ? AND native_route IS NOT ?",
-                (session.native_route, handle, session.native_route),
+                "UPDATE binding_guard SET revision = revision + 1, native_route = ?"
+                " WHERE handle = ?",
+                (session.native_route, handle),
             )
         if session.session_id is not None:
             conn.execute(

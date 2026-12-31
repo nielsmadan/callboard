@@ -36,10 +36,14 @@ def _opencode_whoami(
 def test_exact_claim_and_retry(cb: Callboard, bellhop: FakeBellhop) -> None:
     bellhop.replay("whoami", "whoami-no-agent.json")
     first = cb("join", "worker", "--native-session", ROUTE, "--json")
-    guard = rows("SELECT handle, revision, native_route FROM binding_guard")
+    assert rows("SELECT handle, revision, native_route FROM binding_guard") == [
+        ("worker", 2, ROUTE)
+    ]
     binding = rows("SELECT handle, kind, route, created_at, pruned_at FROM participants")
     retry = cb("join", "worker", "--native-session", ROUTE, "--json", clock="2026-11-21T09:00:00Z")
-    assert rows("SELECT handle, revision, native_route FROM binding_guard") == guard
+    assert rows("SELECT handle, revision, native_route FROM binding_guard") == [
+        ("worker", 3, ROUTE)
+    ]
     assert rows("SELECT handle, kind, route, created_at, pruned_at FROM participants") == binding
     assert first.code == retry.code == 0
     assert first.json() == retry.json()
@@ -334,7 +338,9 @@ def test_opencode_exact_claim_and_idempotent_retry(cb: Callboard, bellhop: FakeB
         "created_at": "2026-11-14T09:00:00Z",
     }
     assert guard == [("worker", 2, OPENCODE_A)]
-    assert rows("SELECT handle, revision, native_route FROM binding_guard") == guard
+    assert rows("SELECT handle, revision, native_route FROM binding_guard") == [
+        ("worker", 3, OPENCODE_A)
+    ]
     assert rows("SELECT handle, kind, route, created_at, pruned_at FROM participants") == binding
     assert rows("SELECT last_active_at FROM participants") == [("2026-11-21T09:00:00Z",)]
 

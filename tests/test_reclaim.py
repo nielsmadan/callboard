@@ -426,6 +426,33 @@ def test_reclaim_rejects_binding_changed_then_restored(
     assert rows("SELECT route FROM participants WHERE handle = 'desk'") == [(OLD,)]
 
 
+def test_reclaim_refuses_when_the_holder_renews_in_the_same_second_during_the_check(
+    cb: Callboard, inventory: FakeBellhop, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    configure()
+    enroll("desk", OLD)
+
+    def renew(*_args: object) -> bool:
+        enroll("desk", OLD)
+        return True
+
+    monkeypatch.setattr("callboard.cli.commands.reclaimable", renew)
+    result = cb("join", "desk", "--json")
+    assert (result.code, result.json()["error"]["code"]) == (1, "handle_taken")
+    assert (result.json()["current_route"], result.json()["expected_route"]) == (OLD, OLD)
+    assert rows("SELECT route FROM participants WHERE handle = 'desk'") == [(OLD,)]
+
+
+def test_reclaim_works_after_an_earlier_renewal_of_the_same_route(
+    cb: Callboard, inventory: FakeBellhop
+) -> None:
+    configure()
+    enroll("desk", OLD)
+    enroll("desk", OLD)
+    result = cb("join", "desk", "--json")
+    assert (result.code, result.json()["participant"]["route"]) == (0, NEW)
+
+
 def test_unrelated_activity_does_not_invalidate_reclaim(
     cb: Callboard, inventory: FakeBellhop, monkeypatch: pytest.MonkeyPatch
 ) -> None:

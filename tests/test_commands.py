@@ -3,7 +3,7 @@ import os
 import sqlite3
 import subprocess
 import sys
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import closing, contextmanager
 from datetime import datetime
 from pathlib import Path
@@ -17,6 +17,8 @@ from callboard.models import RosterEntry
 from callboard.paths import attachments_dir, config_path, store_path
 from callboard.store import (
     MIGRATIONS,
+    Session,
+    claim_native_session,
     connect,
     join_participant,
     migrate,
@@ -735,8 +737,12 @@ def test_join_human_refuses_when_the_agent_rejoins_during_the_check(
     assert rows("SELECT kind, route, pruned_at FROM participants") == [("agent", route, None)]
 
 
+@pytest.mark.parametrize("now", [CLOCK, NEXT_WEEK], ids=["same-second", "later"])
 def test_join_human_refuses_when_an_active_agent_confirms_its_route_during_the_check(
-    bellhop: FakeBellhop, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+    bellhop: FakeBellhop,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    now: str,
 ) -> None:
     _hold("scribe", "quiet-session", pruned=False)
     _list_inventory(bellhop)
@@ -744,7 +750,7 @@ def test_join_human_refuses_when_an_active_agent_confirms_its_route_during_the_c
     def rejoin_after_listing(caller: Caller) -> VerifiedInventory:
         inventory = verified_inventory(caller)
         with closing(open_store(store_path(os.environ))) as conn:
-            join_participant(conn, "scribe", "agent", "quiet-session", NEXT_WEEK)
+            join_participant(conn, "scribe", "agent", "quiet-session", now)
         return inventory
 
     monkeypatch.setattr("callboard.cli.commands.verified_inventory", rejoin_after_listing)
@@ -752,6 +758,63 @@ def test_join_human_refuses_when_an_active_agent_confirms_its_route_during_the_c
         capsys, "join", "scribe", "--human"
     )
     assert _rows()[0][:3] == ("scribe", "agent", "quiet-session")
+
+
+def _rejoin(conn: sqlite3.Connection, now: str) -> None:
+    join_participant(conn, "scribe", "agent", ENKI_SESSION, now, Session(native_route=ENKI_SESSION))
+
+
+def _claim_again(conn: sqlite3.Connection, now: str) -> None:
+    claim_native_session(conn, "scribe", ENKI_SESSION, now)
+
+
+@pytest.mark.parametrize("renew", [_rejoin, _claim_again], ids=["join", "native-claim"])
+@pytest.mark.parametrize(
+    "now", [CLOCK, "2026-11-14T08:59:59Z"], ids=["same-second", "earlier-clock"]
+)
+def test_join_human_refuses_when_an_agent_renewal_leaves_its_participant_row_unchanged(
+    bellhop: FakeBellhop,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    renew: Callable[[sqlite3.Connection, str], None],
+    now: str,
+) -> None:
+    with closing(open_store(store_path(os.environ))) as conn:
+        _rejoin(conn, CLOCK)
+    before = rows("SELECT * FROM participants")
+    _list_inventory(bellhop)
+
+    def renew_after_listing(caller: Caller) -> VerifiedInventory:
+        inventory = verified_inventory(caller)
+        with closing(open_store(store_path(os.environ))) as conn:
+            renew(conn, now)
+        return inventory
+
+    monkeypatch.setattr("callboard.cli.commands.verified_inventory", renew_after_listing)
+    assert "the handle changed during the check" in _handle_taken(
+        capsys, "join", "scribe", "--human"
+    )
+    assert rows("SELECT * FROM participants") == before
+
+
+@pytest.mark.parametrize("pruned", [False, True], ids=["active", "pruned"])
+def test_join_human_takes_a_gone_handle_while_another_handle_joins(
+    bellhop: FakeBellhop, monkeypatch: pytest.MonkeyPatch, pruned: bool
+) -> None:
+    _hold("scribe", "quiet-session", pruned=pruned)
+    _list_inventory(bellhop)
+
+    def join_other_after_listing(caller: Caller) -> VerifiedInventory:
+        inventory = verified_inventory(caller)
+        seed(("bystander", "other-session"))
+        return inventory
+
+    monkeypatch.setattr("callboard.cli.commands.verified_inventory", join_other_after_listing)
+    assert _callboard("join", "scribe", "--human") == 0
+    assert [row[:3] for row in _rows()] == [
+        ("bystander", "agent", "other-session"),
+        ("scribe", "human", None),
+    ]
 
 
 def test_an_agent_cannot_take_a_humans_handle(
