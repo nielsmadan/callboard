@@ -51,11 +51,13 @@ def reselect(env: Mapping[str, str], registration: Registration) -> LoadoutDesti
     _, destination = select(env, recorded.source_name, registration.harnesses)
     now = destination.location
     if now != recorded:
+        same_places = (now.root, now.source_path) == (recorded.root, recorded.source_path)
+        first = "" if same_places else "If you moved that folder, move it back first. "
         raise SkillError(
             f"Loadout now uses profile '{now.profile}' of {now.root} with source "
             f"'{now.source_name}' at {now.source_path}, but this skill was installed through "
             f"profile '{recorded.profile}' of {recorded.root} with that source at "
-            f"{recorded.source_path}; run remove, then install it again"
+            f"{recorded.source_path}. {first}Run remove, then install it again"
         )
     return destination
 

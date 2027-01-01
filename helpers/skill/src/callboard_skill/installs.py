@@ -36,7 +36,8 @@ from flyrail import (
     recover_installation,
 )
 
-from callboard_skill.loadout import Registration, decode, encode, reselect
+from callboard_skill.loadout import Registration, decode, encode, home_folder, reselect
+from callboard_skill.profiles import other_copy
 from callboard_skill.source import BUNDLE_ID, SKILL, SkillError
 
 LOCK_TIMEOUT = 5.0
@@ -316,7 +317,17 @@ def _impact(install: Install, plan: Plan) -> str:
     if not lines:
         return ""
     if isinstance(plan, LoadoutPreview):
-        return "\n".join([f"{install.registration}:", *lines, plan.scope_notice])
+        held = any(
+            _has_skill(item)
+            for item in _lifecycle(plan).resources
+            if item.resource.kind is not ResourceKind.DOCUMENT
+        )
+        moved = (
+            f"{install.skill} is not there. If you moved it, delete that copy before you sync, "
+            "or every harness that uses its source gets it"
+        )
+        notes = [moved] if verb == "remove" and not held else []
+        return "\n".join([f"{install.registration}:", *lines, *notes, plan.scope_notice])
     return "\n".join(lines)
 
 
@@ -371,6 +382,30 @@ def _destination(
     return reselect(env, install.registration)
 
 
+def _keep_other_copies_limited(install: Install, plan: Plan, env: Mapping[str, str]) -> None:
+    if install.registration is None or _lifecycle(plan).bundle is not None:
+        return
+    for item in _lifecycle(plan).resources:
+        if item.resource.kind is not ResourceKind.DOCUMENT:
+            continue
+        manifest = item.resource.destination
+        copy = other_copy(manifest, install.folder, home_folder(env))
+        if copy is not None:
+            raise SkillError(
+                f"{copy} still gets its harnesses from {ENTRY} in {manifest}; without that entry "
+                f"every harness would get it. Nothing was changed. If you moved {install.skill} "
+                "there, move it back and restore the source's path, then run remove again. "
+                "Otherwise move that copy away first"
+            )
+
+
+def _prepared(install: Install, bundle: Bundle | None, env: Mapping[str, str]) -> Plan:
+    plan = _checked_plan(install, bundle, _destination(install, bundle, env))
+    _require_applicable(install, plan)
+    _keep_other_copies_limited(install, plan, env)
+    return plan
+
+
 def _applied(plan: Plan) -> InstallationResult:
     if isinstance(plan, LoadoutPreview):
         return apply_loadout(plan, lock_timeout=LOCK_TIMEOUT).lifecycle
@@ -383,8 +418,7 @@ def change(
     store = install.store
     with store.lock(FOLDER, LOCK_TIMEOUT):
         _recover(install)
-        plan = _checked_plan(install, bundle, _destination(install, bundle, env))
-        _require_applicable(install, plan)
+        plan = _prepared(install, bundle, env)
         impact = _impact(install, plan)
         if impact and install.registration is not None:
             announce(impact)
@@ -407,9 +441,7 @@ def planned(install: Install, bundle: Bundle | None, env: Mapping[str, str]) -> 
             f"an earlier change to {install.skill} is unfinished; a dry run cannot look past it. "
             "Run update or remove"
         )
-    plan = _checked_plan(install, bundle, _destination(install, bundle, env))
-    _require_applicable(install, plan)
-    return _impact(install, plan)
+    return _impact(install, _prepared(install, bundle, env))
 
 
 def state(observation: InstallationObservation, bundle: Bundle | None) -> str:

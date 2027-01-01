@@ -1,4 +1,5 @@
 import ast
+import os
 import shutil
 import sys
 import tomllib
@@ -1078,3 +1079,208 @@ def test_a_garbled_loadout_record_does_not_stop_the_others(
     assert result.code == 1
     assert result.out == f"{skills}  1.0  current\n"
     assert "cannot read the record" in result.err
+
+
+def _outside_source(tmp_path: Path, loadout: Path) -> Path:
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    _edit(loadout / "loadout.toml", 'path = "."', f'path = "{outside}"')
+    return outside
+
+
+@pytest.mark.parametrize("registered", [True, False], ids=["registered", "no registry"])
+@pytest.mark.parametrize("extra", [(), ("--dry-run",)], ids=["remove", "dry run"])
+def test_removal_stops_while_the_source_was_moved(
+    run: Run, loadout: Path, tmp_path: Path, extra: tuple[str, ...], registered: bool
+) -> None:
+    outside = _outside_source(tmp_path, loadout)
+    assert run(*LOADOUT_INSTALL).code == 0
+    moved = outside.rename(tmp_path / "moved")
+    _edit(loadout / "loadout.toml", str(outside), str(moved))
+    if not registered:
+        shutil.rmtree(tmp_path / "config-home")
+    before = _files(tmp_path)
+    result = run("remove", outside / "skills", *extra)
+    assert result.code == 1
+    assert f"{moved}/skills/callboard still gets its harnesses from" in result.err
+    assert f"If you moved {outside}/skills/callboard there, move it back" in result.err
+    assert result.out == ""
+    assert _files(tmp_path) == before
+
+
+def test_removal_works_once_the_moved_source_is_back(
+    run: Run, loadout: Path, tmp_path: Path
+) -> None:
+    outside = _outside_source(tmp_path, loadout)
+    manifest = (loadout / "loadout.toml").read_text()
+    run(*LOADOUT_INSTALL)
+    moved = outside.rename(tmp_path / "moved")
+    _edit(loadout / "loadout.toml", str(outside), str(moved))
+    assert (
+        "If you moved that folder, move it back first. Run remove"
+        in run("update", outside / "skills").err
+    )
+    moved.rename(outside)
+    _edit(loadout / "loadout.toml", str(moved), str(outside))
+    assert run("remove", outside / "skills").code == 0
+    assert (loadout / "loadout.toml").read_text() == manifest
+    assert _files(outside) == {}
+
+
+def test_removal_stops_while_another_source_has_the_skill(
+    run: Run, loadout: Path, tmp_path: Path
+) -> None:
+    run(*LOADOUT_INSTALL)
+    team = tmp_path / "home" / "team" / "skills" / "callboard"
+    team.mkdir(parents=True)
+    (team / "SKILL.md").write_bytes(b"team\n")
+    _edit(loadout / "loadout.toml", "# kept", '[[source]]\nname = "team"\npath = "~/team"')
+    before = _files(tmp_path)
+    result = run("remove", loadout / "skills")
+    assert result.code == 1
+    assert f"{team} still gets its harnesses from" in result.err
+    assert _files(tmp_path) == before
+
+
+def test_removal_ignores_a_source_that_offers_no_skills(
+    run: Run, loadout: Path, tmp_path: Path
+) -> None:
+    run(*LOADOUT_INSTALL)
+    rules = tmp_path / "rules" / "skills" / "callboard"
+    rules.mkdir(parents=True)
+    (rules / "SKILL.md").write_bytes(b"unused\n")
+    source = f'[[source]]\nname = "rules"\npath = "{tmp_path}/rules"\nuse = ["instructions"]'
+    _edit(loadout / "loadout.toml", "# kept", source)
+    assert run("remove", loadout / "skills").code == 0
+
+
+@pytest.mark.parametrize("own_entry", [False, True], ids=["inherits the entry", "has its own"])
+def test_removal_looks_at_profiles_that_inherit_the_entry(
+    run: Run, loadout: Path, tmp_path: Path, own_entry: bool
+) -> None:
+    run(*LOADOUT_INSTALL)
+    team = tmp_path / "team" / "skills" / "callboard"
+    team.mkdir(parents=True)
+    (team / "SKILL.md").write_bytes(b"team\n")
+    entry = '[skills.callboard]\nharnesses = ["claude"]\n' if own_entry else ""
+    (loadout / "work.toml").write_text(
+        f'extends = "default"\n[[source]]\nname = "team"\npath = "{tmp_path}/team"\n{entry}'
+    )
+    assert run("remove", loadout / "skills").code == (0 if own_entry else 1)
+
+
+def test_removal_after_the_source_was_deleted_warns_about_a_moved_copy(
+    run: Run, loadout: Path, tmp_path: Path
+) -> None:
+    outside = _outside_source(tmp_path, loadout)
+    run(*LOADOUT_INSTALL)
+    shutil.rmtree(outside)
+    result = run("remove", outside / "skills")
+    assert result.code == 0, result.err
+    assert "is not there. If you moved it, delete that copy before you sync" in result.out
+    assert run("status").out == "nothing installed\n"
+
+
+def _team_source(tmp_path: Path) -> str:
+    team = tmp_path / "team" / "skills" / "callboard"
+    team.mkdir(parents=True)
+    (team / "SKILL.md").write_bytes(b"team\n")
+    return f'[[source]]\nname = "team"\npath = "{tmp_path}/team"\n'
+
+
+def test_removal_follows_a_default_profile_that_is_a_link(
+    run: Run, loadout: Path, tmp_path: Path
+) -> None:
+    (loadout / "loadout.toml").rename(loadout / "base.toml")
+    (loadout / "loadout.toml").symlink_to("base.toml")
+    assert run(*LOADOUT_INSTALL).code == 0
+    (loadout / "work.toml").write_text('extends = "default"\n' + _team_source(tmp_path))
+    assert run("remove", loadout / "skills").code == 1
+
+
+def test_removal_follows_another_spelling_of_a_profile(
+    run: Run, loadout: Path, tmp_path: Path
+) -> None:
+    if not (loadout / "LOADOUT.toml").exists():
+        pytest.skip("the file system tells upper from lower case")
+    run(*LOADOUT_INSTALL)
+    (loadout / "work.toml").write_text('extends = "LOADOUT"\n' + _team_source(tmp_path))
+    assert run("remove", loadout / "skills").code == 1
+
+
+@pytest.mark.parametrize("key", ["skills", "skills.callboard", "skills.callboard.harnesses"])
+def test_removal_ignores_profiles_that_remove_the_entry(
+    run: Run, loadout: Path, tmp_path: Path, key: str
+) -> None:
+    run(*LOADOUT_INSTALL)
+    (loadout / "work.toml").write_text(
+        f'extends = "default"\nremove = ["{key}"]\n' + _team_source(tmp_path)
+    )
+    (loadout / "late.toml").write_text('extends = "work"\n')
+    assert run("remove", loadout / "skills").code == 0
+
+
+@pytest.mark.parametrize("name", ["../outside/work", "{tmp_path}/outside/work", "linked"])
+def test_removal_reads_no_profile_outside_the_root(
+    run: Run, loadout: Path, tmp_path: Path, name: str
+) -> None:
+    run(*LOADOUT_INSTALL)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "work.toml").write_text('extends = "default"\n' + _team_source(tmp_path))
+    (loadout / "linked.toml").symlink_to(outside / "work.toml")
+    (loadout / "stray.toml").write_text(f'extends = "{name.format(tmp_path=tmp_path)}"\n')
+    assert run("remove", loadout / "skills").code == 0
+
+
+def test_removal_is_not_held_up_by_unrelated_files(run: Run, loadout: Path) -> None:
+    run(*LOADOUT_INSTALL)
+    os.mkfifo(loadout / "pipe.toml")
+    (loadout / "deep.toml").write_text("a = " + "[" * 100_000)
+    (loadout / "binary.toml").write_bytes(b"\xff\x00")
+    (loadout / "circle.toml").write_text('extends = "circle"\n')
+    (loadout / "number.toml").write_text("extends = 3\n")
+    (loadout / "folder.toml").mkdir()
+    assert run("remove", loadout / "skills").code == 0
+
+
+def test_a_source_that_cannot_be_checked_is_named(run: Run, loadout: Path) -> None:
+    run(*LOADOUT_INSTALL)
+    (loadout / "loop").symlink_to("loop")
+    (loadout / "work.toml").write_text(
+        'extends = "default"\n[[source]]\nname = "team"\npath = "loop"\n'
+    )
+    before = (loadout / "loadout.toml").read_bytes()
+    result = run("remove", loadout / "skills")
+    assert result.code == 1
+    assert f"cannot check the source 'loop' of {loadout}/work.toml" in result.err
+    assert (loadout / "loadout.toml").read_bytes() == before
+
+
+def test_a_missing_parent_profile_is_named(run: Run, loadout: Path, tmp_path: Path) -> None:
+    _use_work_profile(tmp_path, loadout)
+    assert run(*LOADOUT_INSTALL).code == 0
+    _edit(loadout / "work.toml", '"default"', '"gone"')
+    result = run("remove", loadout / "skills")
+    assert result.code == 1
+    assert f"cannot tell which sources {loadout}/work.toml uses" in result.err
+    assert f"{loadout}/gone.toml" in result.err
+
+
+def test_removal_stops_for_a_local_variant_in_the_same_source(run: Run, loadout: Path) -> None:
+    run(*LOADOUT_INSTALL)
+    variant = loadout / "skills" / "callboard.local"
+    variant.mkdir()
+    (variant / "SKILL.md").write_bytes(b"mine\n")
+    result = run("remove", loadout / "skills")
+    assert result.code == 1
+    assert f"{variant} still gets its harnesses" in result.err
+
+
+def test_removal_stops_for_a_copy_behind_a_path_with_an_accent(
+    run: Run, loadout: Path, tmp_path: Path
+) -> None:
+    run(*LOADOUT_INSTALL)
+    source = _team_source(tmp_path / "caf\u00e9")
+    _edit(loadout / "loadout.toml", "# kept", source)
+    assert run("remove", loadout / "skills").code == 1

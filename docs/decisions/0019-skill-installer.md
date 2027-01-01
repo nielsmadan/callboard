@@ -30,7 +30,10 @@ hand. Copies went stale after upgrades, and a separately kept guide drifted from
 - **A Loadout install goes through Flyrail's Loadout adapter,** which also owns the
   `[skills.callboard]` entry in the manifest. The companion shows both places before it writes, and
   refuses an entry in an extended profile rather than offer Flyrail's shared-scope override. It
-  never runs Loadout.
+  never runs Loadout. Removing the entry would widen any other `callboard` skill that it limits, so
+  removal is refused while a source of a profile that uses the entry has one. For this check alone
+  the companion reads profiles itself (`profiles.py`, read-only). That is temporary: pyflyrail 0.7.1
+  has no public call for it, and the module goes once Flyrail makes the check.
 - **Its state is its own,** under `$XDG_DATA_HOME/callboard-skill`, with one Flyrail store for each
   folder. Flyrail never forgets a path it was once asked to manage and refuses paths nested in it,
   so with a shared store one mistyped folder could block a good one for good. A Loadout install also
