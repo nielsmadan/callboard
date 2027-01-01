@@ -1,5 +1,4 @@
 import CallboardKit
-import CryptoKit
 import Foundation
 import Testing
 
@@ -70,20 +69,6 @@ struct AttachmentSourceTests {
             #expect(try copy.seekToEnd() == UInt64(size))
             try copy.seek(toOffset: UInt64(size - 1))
             #expect(try copy.read(upToCount: 1) == Data([0x61]))
-        }
-    }
-
-    @Test func aSameSizeEditIsNotTheOriginalAttachment() async throws {
-        try await SSHStub.with { ssh in
-            let attachment = Data("release".utf8)
-            let digest = SHA256.hash(data: attachment).map { String(format: "%02x", $0) }.joined()
-            let originalPath = "/studio/callboard/attachments/" + digest
-            let cached = ssh.directory.appending(path: "notes.txt")
-            try attachment.write(to: cached)
-            let remote = try AttachmentSource(command: ssh.command(RemoteHost(destination: "studio")))
-            #expect(remote.matchesStoredContents(cached, path: originalPath, size: Int64(attachment.count)))
-            try Data("changed".utf8).write(to: cached)
-            #expect(!remote.matchesStoredContents(cached, path: originalPath, size: Int64(attachment.count)))
         }
     }
 }

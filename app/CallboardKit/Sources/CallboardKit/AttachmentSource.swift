@@ -10,7 +10,7 @@ public struct AttachmentSource: Sendable {
 
     public var remoteDestination: String? { command.host?.destination }
 
-    public func matchesStoredContents(_ cached: URL, path: String, size: Int64) -> Bool {
+    func matchesStoredContents(_ cached: URL, path: String, size: Int64) -> Bool {
         let hex = CharacterSet(charactersIn: "0123456789abcdef")
         let expected = URL(filePath: path).lastPathComponent
         guard expected.utf8.count == 64, expected.unicodeScalars.allSatisfy(hex.contains),

@@ -34,9 +34,15 @@ Each stored copy of a federated conversation gets its own row. Switching scope k
 open conversation and its loaded history when its machine stays in view. The badge counts the
 active chats in the current selection of machines.
 
-History, Archive and attachments come from the machine that supplied the conversation.
-**Open** downloads a remote attachment to the app's cache and **Save As…** writes a local copy
-to the location you choose. View marks belong to the SSH destination and store path.
+History, Archive and attachments come from the machine that supplied the conversation. View marks
+belong to the SSH destination and store path.
+
+**Open** puts a read-only copy of the attachment in the app's cache and opens it, for This Mac and
+for other machines. Opening it again reuses that copy while it is read-only and still matches the
+original. Some editors can save over a read-only file. A copy that has changed, is writable or
+cannot be checked stays where it is, and the original opens from a new folder beside it. The cache
+is temporary and macOS may clear it. To edit or keep an attachment, use **Save As…**, which writes
+a copy to the location you choose.
 
 An SSH error appears with the machine's name while the other feeds keep updating. A stopped
 feed can be restarted with **Retry** after you correct the cause.
