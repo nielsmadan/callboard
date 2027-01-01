@@ -420,6 +420,7 @@ def test_verified_inventory_returns_routes_configured_names_and_starting_session
     expected = VerifiedInventory(
         routes=frozenset({"enki", ENKI_SESSION, "nanna", "scribe", "booting", "sess-starting"}),
         configured=frozenset({"enki", "nanna"}),
+        agent_names=frozenset({"enki", "nanna", "scribe", "booting", "failed"}),
     )
     observed: list[float] = []
     real_call = bellhop_client.call

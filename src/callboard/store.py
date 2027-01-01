@@ -2117,10 +2117,17 @@ def taken(
 
 
 @dataclass(frozen=True)
+class HolderMark:
+    revision: int | None
+    last_active_at: str | None
+
+
+@dataclass(frozen=True)
 class Session:
     routes: tuple[str, ...] = ()
     live_routes: frozenset[str] | None = None
     unknown: str = "not checked"
+    checked_holder: HolderMark | None = None
     session_id: str | None = None
     replace_route: str | None = None
     reclaim_route: str | None = None
@@ -2179,6 +2186,14 @@ def binding_guard(conn: sqlite3.Connection, handle: str) -> tuple[int | None, st
         "SELECT revision, native_route FROM binding_guard WHERE handle = ?", (handle,)
     ).fetchone()
     return (None, None) if row is None else (row["revision"], row["native_route"])
+
+
+def holder_mark(conn: sqlite3.Connection, handle: str) -> HolderMark:
+    row = conn.execute(
+        "SELECT coalesce(last_active_at, created_at) AS active FROM participants WHERE handle = ?",
+        (handle,),
+    ).fetchone()
+    return HolderMark(binding_guard(conn, handle)[0], None if row is None else row["active"])
 
 
 PRUNING_SCHEMA_VERSION = 4
@@ -2376,9 +2391,9 @@ def claim_native_session(
                 )
             ):
                 conn.execute(
-                    "UPDATE binding_guard SET revision = revision + 1, native_route = ? "
-                    "WHERE handle = ? AND native_route IS NOT ?",
-                    (route, handle, route),
+                    "UPDATE binding_guard SET revision = revision + 1, native_route = ?"
+                    " WHERE handle = ?",
+                    (route, handle),
                 )
                 conn.execute(
                     "UPDATE participants SET last_active_at = max(coalesce(last_active_at, created_at), ?) WHERE handle = ?",
@@ -2512,6 +2527,10 @@ def join_participant(
                     "expected_route": session.reclaim_route,
                 },
             )
+        if session.live_routes is not None and holder_mark(conn, handle) != session.checked_holder:
+            session = replace(
+                session, live_routes=None, unknown="the handle changed during the check"
+            )
         refusal = taken(handle, kind, previous, session)
         if refusal:
             raise CallboardError(refusal, code="handle_taken")
@@ -2546,9 +2565,9 @@ def join_participant(
         )
         if binding_guard(conn, handle)[0] is not None:
             conn.execute(
-                "UPDATE binding_guard SET revision = revision + 1, native_route = ? "
-                "WHERE handle = ? AND native_route IS NOT ?",
-                (session.native_route, handle, session.native_route),
+                "UPDATE binding_guard SET revision = revision + 1, native_route = ?"
+                " WHERE handle = ?",
+                (session.native_route, handle),
             )
         if session.session_id is not None:
             conn.execute(

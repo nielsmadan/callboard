@@ -30,13 +30,11 @@ from callboard.identity import (
     identity_source,
     join_agent,
     join_whoami,
-    live_routes,
     native_route,
     reclaimable,
     require_human,
     validate_handle,
     verified_inventory,
-    verified_routes,
 )
 from callboard.jsonout import ok_payload
 from callboard.mentions import BROADCASTS
@@ -54,6 +52,7 @@ from callboard.ping import refresh
 from callboard.receipts import inbox as inbox_of
 from callboard.refs import parse_conversation_id
 from callboard.store import (
+    HolderMark,
     PeerSnapshot,
     PruneCandidate,
     Session,
@@ -61,6 +60,7 @@ from callboard.store import (
     claim_native_session,
     end_away,
     exact_opencode_handles,
+    holder_mark,
     join_participant,
     open_readonly,
     open_store,
@@ -95,12 +95,16 @@ def _session(bell: Caller) -> tuple[BellhopSession, str | None]:
         ) from error
 
 
-def _checked_human(previous: Participant | None, runtime: Runtime) -> Session:
+def _checked_human(previous: Participant | None, holder: HolderMark, runtime: Runtime) -> Session:
     if previous is None or previous.kind != "agent" or not previous.route:
         return Session()
     try:
-        check = verified_routes if previous.pruned_at is not None else live_routes
-        return Session(live_routes=check(bellhop(runtime, settings(runtime))))
+        caller = bellhop(runtime, settings(runtime))
+        inventory = verified_inventory(caller)
+        routes = inventory.routes
+        if previous.pruned_at is None:
+            routes |= inventory.agent_names
+        return Session(live_routes=routes, checked_holder=holder)
     except CallboardError as error:
         return Session(unknown=str(error))
 
@@ -134,13 +138,14 @@ def join(args: argparse.Namespace, runtime: Runtime) -> int:
     path = store_path(env)
     if args.human:
         with closing(open_store(path)) as conn:
+            holder = holder_mark(conn, handle)
             previous = participant(conn, handle, include_pruned=True)
             if previous is None and handle in BROADCASTS:
                 raise CallboardError(
                     f"handle '{handle}' is reserved for @{handle} mentions; pick another handle",
                     code="usage",
                 )
-            checked = _checked_human(previous, runtime)
+            checked = _checked_human(previous, holder, runtime)
             outcome = join_participant(conn, handle, "human", None, runtime.clock(), checked)
     else:
         caller = bellhop(runtime, config)

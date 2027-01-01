@@ -3,7 +3,7 @@ import os
 import sqlite3
 import subprocess
 import sys
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import closing, contextmanager
 from datetime import datetime
 from pathlib import Path
@@ -17,6 +17,8 @@ from callboard.models import RosterEntry
 from callboard.paths import attachments_dir, config_path, store_path
 from callboard.store import (
     MIGRATIONS,
+    Session,
+    claim_native_session,
     connect,
     join_participant,
     migrate,
@@ -622,6 +624,197 @@ def test_join_human_takes_a_handle_whose_agent_session_ended(
     bellhop.replay("agents", "agents.json")
     assert _callboard("join", "scribe", "--human") == 0
     assert _rows()[0][:3] == ("scribe", "human", None)
+
+
+def _hold(handle: str, route: str, *, pruned: bool) -> None:
+    seed((handle, route))
+    if pruned:
+        with closing(sqlite3.connect(store_path(os.environ))) as conn:
+            conn.execute("UPDATE participants SET pruned_at = ?", (CLOCK,))
+            conn.commit()
+
+
+def _list_inventory(
+    bellhop: FakeBellhop,
+    *,
+    sessions: Sequence[object] = (),
+    agents: Sequence[object] = (),
+    incomplete: str | None = None,
+) -> None:
+    for name, listed in (("sessions", sessions), ("agents", agents)):
+        warnings = [f"{name} could not be read"] if name == incomplete else []
+        bellhop.respond(
+            name, {"schema_version": 1, "status": "ok", "warnings": warnings, name: list(listed)}
+        )
+
+
+@pytest.mark.parametrize("pruned", [False, True], ids=["active", "pruned"])
+@pytest.mark.parametrize("incomplete", ["sessions", "agents"])
+def test_join_human_refuses_when_the_bellhop_inventory_is_incomplete(
+    bellhop: FakeBellhop, capsys: pytest.CaptureFixture[str], incomplete: str, pruned: bool
+) -> None:
+    _hold("scribe", "quiet-session", pruned=pruned)
+    before = rows("SELECT * FROM participants")
+    _list_inventory(bellhop, incomplete=incomplete)
+    assert _handle_taken(capsys, "join", "scribe", "--human") == (
+        "handle 'scribe' is taken by agent route quiet-session, and bellhop cannot say whether"
+        f" that route still resolves (incomplete bellhop {incomplete} inventory; {incomplete}"
+        " could not be read); pick another handle"
+    )
+    assert rows("SELECT * FROM participants") == before
+
+
+def test_join_human_refuses_when_bellhop_lists_a_malformed_session(
+    bellhop: FakeBellhop, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _hold("scribe", "quiet-session", pruned=False)
+    _list_inventory(bellhop, sessions=[{"agent": None}])
+    assert "bellhop cannot say" in _handle_taken(capsys, "join", "scribe", "--human")
+    assert _rows()[0][:3] == ("scribe", "agent", "quiet-session")
+
+
+@pytest.mark.parametrize("pruned", [False, True], ids=["active", "pruned"])
+def test_join_human_refuses_when_the_session_is_live(
+    bellhop: FakeBellhop, capsys: pytest.CaptureFixture[str], pruned: bool
+) -> None:
+    _hold("scribe", "quiet-session", pruned=pruned)
+    _list_inventory(bellhop, sessions=[{"session_id": "quiet-session", "agent": None}])
+    assert "which bellhop still knows" in _handle_taken(capsys, "join", "scribe", "--human")
+    assert _rows()[0][:3] == ("scribe", "agent", "quiet-session")
+
+
+@pytest.mark.parametrize("pruned", [False, True], ids=["active", "pruned"])
+def test_join_human_takes_a_handle_absent_from_a_complete_inventory(
+    bellhop: FakeBellhop, pruned: bool
+) -> None:
+    _hold("scribe", "quiet-session", pruned=pruned)
+    _list_inventory(bellhop)
+    assert _callboard("join", "scribe", "--human") == 0
+    assert _rows()[0][:3] == ("scribe", "human", None)
+
+
+@pytest.mark.parametrize("state", ["failed", "live"])
+def test_join_human_refuses_an_active_agent_name_bound_to_an_unlisted_session(
+    bellhop: FakeBellhop, capsys: pytest.CaptureFixture[str], state: str
+) -> None:
+    _hold("scribe", "scribe", pruned=False)
+    binding = {"state": state, "session_id": "unlisted-session"}
+    _list_inventory(bellhop, agents=[{"agent": "scribe", "configured": False, "binding": binding}])
+    assert "which bellhop still knows" in _handle_taken(capsys, "join", "scribe", "--human")
+    assert _rows()[0][:3] == ("scribe", "agent", "scribe")
+    assert [call[0] for call in bellhop.calls()].count("agents") == 1
+
+
+@pytest.mark.parametrize("route", ["scribe", "new-session"], ids=["same-route", "new-route"])
+def test_join_human_refuses_when_the_agent_rejoins_during_the_check(
+    bellhop: FakeBellhop,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    route: str,
+) -> None:
+    _hold("scribe", "scribe", pruned=True)
+    _list_inventory(
+        bellhop,
+        agents=[
+            {
+                "agent": "scribe",
+                "configured": False,
+                "binding": {"state": "live", "session_id": "unlisted-session"},
+            }
+        ],
+    )
+
+    def rejoin_after_listing(caller: Caller) -> VerifiedInventory:
+        inventory = verified_inventory(caller)
+        seed(("scribe", route), replace_route="scribe")
+        return inventory
+
+    monkeypatch.setattr("callboard.cli.commands.verified_inventory", rejoin_after_listing)
+    assert _handle_taken(capsys, "join", "scribe", "--human") == (
+        f"handle 'scribe' is taken by agent route {route}, and bellhop cannot say whether that"
+        " route still resolves (the handle changed during the check); pick another handle"
+    )
+    assert rows("SELECT kind, route, pruned_at FROM participants") == [("agent", route, None)]
+
+
+@pytest.mark.parametrize("now", [CLOCK, NEXT_WEEK], ids=["same-second", "later"])
+def test_join_human_refuses_when_an_active_agent_confirms_its_route_during_the_check(
+    bellhop: FakeBellhop,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    now: str,
+) -> None:
+    _hold("scribe", "quiet-session", pruned=False)
+    _list_inventory(bellhop)
+
+    def rejoin_after_listing(caller: Caller) -> VerifiedInventory:
+        inventory = verified_inventory(caller)
+        with closing(open_store(store_path(os.environ))) as conn:
+            join_participant(conn, "scribe", "agent", "quiet-session", now)
+        return inventory
+
+    monkeypatch.setattr("callboard.cli.commands.verified_inventory", rejoin_after_listing)
+    assert "the handle changed during the check" in _handle_taken(
+        capsys, "join", "scribe", "--human"
+    )
+    assert _rows()[0][:3] == ("scribe", "agent", "quiet-session")
+
+
+def _rejoin(conn: sqlite3.Connection, now: str) -> None:
+    join_participant(conn, "scribe", "agent", ENKI_SESSION, now, Session(native_route=ENKI_SESSION))
+
+
+def _claim_again(conn: sqlite3.Connection, now: str) -> None:
+    claim_native_session(conn, "scribe", ENKI_SESSION, now)
+
+
+@pytest.mark.parametrize("renew", [_rejoin, _claim_again], ids=["join", "native-claim"])
+@pytest.mark.parametrize(
+    "now", [CLOCK, "2026-11-14T08:59:59Z"], ids=["same-second", "earlier-clock"]
+)
+def test_join_human_refuses_when_an_agent_renewal_leaves_its_participant_row_unchanged(
+    bellhop: FakeBellhop,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    renew: Callable[[sqlite3.Connection, str], None],
+    now: str,
+) -> None:
+    with closing(open_store(store_path(os.environ))) as conn:
+        _rejoin(conn, CLOCK)
+    before = rows("SELECT * FROM participants")
+    _list_inventory(bellhop)
+
+    def renew_after_listing(caller: Caller) -> VerifiedInventory:
+        inventory = verified_inventory(caller)
+        with closing(open_store(store_path(os.environ))) as conn:
+            renew(conn, now)
+        return inventory
+
+    monkeypatch.setattr("callboard.cli.commands.verified_inventory", renew_after_listing)
+    assert "the handle changed during the check" in _handle_taken(
+        capsys, "join", "scribe", "--human"
+    )
+    assert rows("SELECT * FROM participants") == before
+
+
+@pytest.mark.parametrize("pruned", [False, True], ids=["active", "pruned"])
+def test_join_human_takes_a_gone_handle_while_another_handle_joins(
+    bellhop: FakeBellhop, monkeypatch: pytest.MonkeyPatch, pruned: bool
+) -> None:
+    _hold("scribe", "quiet-session", pruned=pruned)
+    _list_inventory(bellhop)
+
+    def join_other_after_listing(caller: Caller) -> VerifiedInventory:
+        inventory = verified_inventory(caller)
+        seed(("bystander", "other-session"))
+        return inventory
+
+    monkeypatch.setattr("callboard.cli.commands.verified_inventory", join_other_after_listing)
+    assert _callboard("join", "scribe", "--human") == 0
+    assert [row[:3] for row in _rows()] == [
+        ("bystander", "agent", "other-session"),
+        ("scribe", "human", None),
+    ]
 
 
 def test_an_agent_cannot_take_a_humans_handle(

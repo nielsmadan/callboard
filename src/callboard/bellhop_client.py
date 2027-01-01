@@ -52,6 +52,7 @@ class BellhopDeadlineExpired(CallboardError):
 
 @dataclass(frozen=True)
 class AgentInventory:
+    names: frozenset[str]
     protected: frozenset[str]
     configured: frozenset[str]
     live_bindings: dict[str, str]
@@ -277,15 +278,6 @@ def _entries(payload: Mapping[str, object], key: str, name: str) -> list[dict[st
     return [entry for entry in found if isinstance(entry, dict)]
 
 
-def parse_sessions(payload: Mapping[str, object]) -> frozenset[str]:
-    return frozenset(
-        value
-        for entry in _entries(payload, "sessions", "sessions")
-        for value in (entry.get("session_id"), entry.get("agent"))
-        if isinstance(value, str)
-    )
-
-
 def _live_session(entry: Mapping[str, object]) -> LiveSession:
     identifier, harness, reachable = (
         entry.get(key) for key in ("session_id", "harness", "reachable")
@@ -310,14 +302,6 @@ def _live_session(entry: Mapping[str, object]) -> LiveSession:
 
 def parse_live_sessions(payload: Mapping[str, object]) -> list[LiveSession]:
     return [_live_session(entry) for entry in _entries(payload, "sessions", "sessions")]
-
-
-def parse_agents(payload: Mapping[str, object]) -> frozenset[str]:
-    return frozenset(
-        name
-        for entry in _entries(payload, "agents", "agents")
-        if isinstance(name := entry.get("agent"), str)
-    )
 
 
 def _session_probe_warning(warning: str) -> bool:
@@ -486,7 +470,9 @@ def parse_verified_agent_inventory(payload: Mapping[str, object]) -> AgentInvent
                     "bellhop agents returned an invalid session", code="bellhop_failed"
                 )
             live_bindings[name] = session_id
-    return AgentInventory(frozenset(protected), frozenset(configured), live_bindings)
+    return AgentInventory(
+        frozenset(seen), frozenset(protected), frozenset(configured), live_bindings
+    )
 
 
 def parse_configured_agent(payload: Mapping[str, object], name: str) -> ConfiguredAgent | None:

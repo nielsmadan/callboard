@@ -331,11 +331,14 @@ agent's own session, so the agent would send and read as you. `who` says when `*
 `--as` or `$CALLBOARD_AS`, and its `--json` has `you_from`.
 
 `join --human` cannot take an agent's handle while its route still resolves in bellhop (a live
-session, or a configured bellhop agent of that name), and an agent session cannot join a human's
-handle (both `handle_taken`). An agent handle whose route no longer resolves can be taken. A
-message to a
-handle whose route is `-` is stored without a ping; that handle sees it only by
-running `inbox`. Anyone on the machine can act as any handle this way. callboard does not authenticate senders.
+session, or a configured bellhop agent of that name) or when bellhop cannot say, and an agent
+session cannot join a human's handle (both `handle_taken`). For an active handle, a route also
+counts as resolving while bellhop lists that agent name with a failed binding, or bound to a
+session it does not list; a pruned handle can be taken in those two cases, unless the name is
+configured or a session bellhop lists still resolves it. An agent handle whose route no longer
+resolves can be taken. A message to a handle whose route is `-` is stored without a ping; that
+handle sees it only by running `inbox`. Anyone on the machine can act as any handle this way.
+callboard does not authenticate senders.
 
 ## Teach your agents
 
@@ -396,7 +399,7 @@ Bellhop inventories list the claimant, do not list the old ID, and identify no r
 agent. OpenCode bindings are not eligible for automatic reclaim (`doctor --reclaim-handle` reports
 them as `unverified` and `ineligible`). A listed but unreachable old session still blocks reclaim. Partial, unavailable or unsupported
 inventories and ambiguous identities refuse the join; any binding change during the check is refused,
-even if the earlier route is restored.
+even if the earlier route is restored, and so is a join by the old session during the check.
 The absence of a session does not authenticate continuity. Explicit `--replace-route` remains available
 to an operator after verifying the intended session. Do not list fleet-managed handles.
 Use the same Bellhop and Hooklinesinker inventory scope for every session sharing a Callboard store;

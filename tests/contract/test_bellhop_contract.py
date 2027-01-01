@@ -8,12 +8,12 @@ from callboard.bellhop_client import (
     Reply,
     arrival,
     error_code,
-    parse_agents,
     parse_configured_agent,
     parse_live_sessions,
     parse_message,
-    parse_sessions,
     parse_status,
+    parse_verified_agent_inventory,
+    parse_verified_session_inventory,
     parse_whoami,
     require_ok,
     warnings_of,
@@ -159,13 +159,12 @@ def test_a_confirmed_send_and_an_inbox_take_show_that_the_text_arrived() -> None
 
 def test_sessions_and_agents_parse() -> None:
     sessions = _load("sessions.json")
-    assert parse_sessions(sessions) == {
-        "2e2042a9-937c-4e03-ba25-74b5ba14a58f",
-        "enki",
-        "2e20ffff-0000-4000-8000-000000000002",
-        "7f00aa11-0000-4000-8000-000000000003",
-        "7f00bb22-0000-4000-8000-000000000004",
-    }
+    assert [(s.session_id, s.agent) for s in parse_verified_session_inventory(sessions)] == [
+        ("2e2042a9-937c-4e03-ba25-74b5ba14a58f", "enki"),
+        ("2e20ffff-0000-4000-8000-000000000002", None),
+        ("7f00aa11-0000-4000-8000-000000000003", None),
+        ("7f00bb22-0000-4000-8000-000000000004", None),
+    ]
     assert [
         (s.session_id, s.agent, s.reachable, s.reachability_checked)
         for s in parse_live_sessions(sessions)
@@ -175,7 +174,11 @@ def test_sessions_and_agents_parse() -> None:
         ("7f00aa11-0000-4000-8000-000000000003", None, True, True),
         ("7f00bb22-0000-4000-8000-000000000004", None, True, True),
     ]
-    assert parse_agents(_load("agents.json")) == {"enki", "nanna", "scribe"}
+    assert parse_verified_agent_inventory(_load("agents.json")).names == {
+        "enki",
+        "nanna",
+        "scribe",
+    }
 
 
 def test_degraded_and_held_sends_are_told_apart_by_urgency() -> None:
@@ -197,7 +200,11 @@ def test_malformed_messages_are_rejected(value: object) -> None:
 
 @pytest.mark.parametrize(
     ("parser", "payload"),
-    [(parse_status, {}), (parse_sessions, {"sessions": {}}), (parse_agents, {"agents": None})],
+    [
+        (parse_status, {}),
+        (parse_verified_session_inventory, {"warnings": [], "sessions": {}}),
+        (parse_verified_agent_inventory, {"warnings": [], "agents": None}),
+    ],
 )
 def test_missing_lists_are_a_bellhop_failure(
     parser: Callable[[Mapping[str, object]], object], payload: dict[str, object]
