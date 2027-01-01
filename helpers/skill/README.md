@@ -101,6 +101,9 @@ you move the Loadout folder or a source folder; if it has already moved, move it
 your installed copy in a source folder that you moved. Without the entry, Loadout would give that
 copy to every harness. `remove` names the copy and never deletes it.
 
+If another profile drops the entry with `remove = ["skills.callboard"]`, delete that line after the
+removal: Loadout refuses to sync a profile that removes something its parent does not have.
+
 Other profiles and projects that use the source may get the skill too. Other skills, links and
 instructions in the source are not touched, also not instructions called `callboard`.
 
