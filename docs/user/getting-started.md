@@ -349,7 +349,7 @@ skills folder, for example `~/.claude/skills/callboard` for Claude Code or
 Copy it again after an upgrade that changes the skill; a link stays current.
 
 The optional [skill installer](../../helpers/skill/README.md) does this for you: it puts the skill
-into a skills folder you choose, says when an upgrade made it outdated, and updates or removes it
+into a skills folder or Loadout source you choose, says when an upgrade made it outdated, and updates or removes it
 without touching a copy you made or edited.
 
 If your agent asks before it runs a command, allow `callboard` and `bellhop` in its permission

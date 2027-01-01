@@ -233,7 +233,7 @@ def test_the_skill_installer_wheel_needs_only_flyrail(skill_wheel: Path) -> None
     with zipfile.ZipFile(skill_wheel) as archive:
         (metadata,) = [name for name in archive.namelist() if name.endswith(".dist-info/METADATA")]
         parsed = message_from_bytes(archive.read(metadata))
-        assert parsed.get_all("Requires-Dist") == ["pyflyrail<0.8,>=0.7.0"]
+        assert parsed.get_all("Requires-Dist") == ["pyflyrail<0.8,>=0.7.1"]
         assert [name for name in archive.namelist() if name.endswith("SKILL.md")] == []
 
 

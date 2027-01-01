@@ -117,7 +117,7 @@ dependencies = [
 ]
 
 [package.metadata]
-requires-dist = [{ name = "pyflyrail", specifier = ">=0.7.0,<0.8" }]
+requires-dist = [{ name = "pyflyrail", specifier = ">=0.7.1,<0.8" }]
 
 [[package]]
 name = "colorama"
@@ -479,14 +479,14 @@ wheels = [
 
 [[package]]
 name = "pyflyrail"
-version = "0.7.0"
+version = "0.7.1"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "tomlkit" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/f3/ae/0e6c5f1b6f72aec0a9cc1fde459341dfdf6eabb483df38214c7c3d7b0731/pyflyrail-0.7.0.tar.gz", hash = "sha256:cd4c3e1243126795397e74743469e17271a2649c71377d74081df9e780b7cb87", size = 373208, upload-time = "2026-12-26T12:17:41.754Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/e3/87/9e5f6588d12991349ef72caaae2a658c14ee009e2a27638bc39622d21356/pyflyrail-0.7.1.tar.gz", hash = "sha256:4ae7a551a33a1c607bec671238e909c1411e898820e7e852ee38cc974f11c4e1", size = 390079, upload-time = "2027-01-01T14:28:27.941Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/43/e5/a15adab8aa0f3774a1e9cfbf1fd6f11b5014183da74ab9b14b160d963964/pyflyrail-0.7.0-py3-none-any.whl", hash = "sha256:791da16933f8108d839e259947f19812cc2662555e8d6c2fe321e9bf8704de15", size = 152744, upload-time = "2026-12-26T12:17:40.401Z" },
+    { url = "https://files.pythonhosted.org/packages/27/4a/56198e076c7d136ab95aff715ae70b44964198d262957d590b8a2b846b01/pyflyrail-0.7.1-py3-none-any.whl", hash = "sha256:43598eec453575de4d9fbf42b8e48c8f5734200b82d5452434383acfde415c00", size = 158475, upload-time = "2027-01-01T14:28:27.018Z" },
 ]
 
 [[package]]
