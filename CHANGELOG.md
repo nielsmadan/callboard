@@ -6,6 +6,26 @@ User-facing changes to callboard. While it is on `0.x`, a minor release may brea
 Don't edit this file by hand or add an `Unreleased` section; `curtains` refuses to release while
 one is present.
 
+## 0.9.0 - 2027-01-01
+
+### Features
+
+- Add an optional installer that keeps the bundled agent skill current (#71)
+- Show which groups are open to local participants and paired machines (#72)
+- Leave mail out of the app's watch feed with admin watch --chats-only (#74)
+
+### Fixes
+
+- Show missed messages when a live one arrives during a reconnect (#58)
+- Refuse an empty --as and leave no trace of mistyped untraced commands (#60)
+- Keep federation running when the last store connection closes during its file check (#62)
+- Timestamp federation worker errors and stop repeating directory failures (#63)
+- Stop admin watch on a newer schema and keep its cursor on archive events (#66)
+- Keep a clean worker stop during directory checks (#67)
+- Let Retry recover an open chat and find a moved callboard (#70)
+- Refuse to take over an agent's handle unless its route is confirmed gone (#69)
+- Keep edited copies when an attachment is opened again (#73)
+
 ## 0.8.0 - 2026-12-30
 
 ### Features
