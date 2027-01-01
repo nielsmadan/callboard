@@ -94,13 +94,17 @@ Nothing changes if the command finds one of these:
 - a Loadout setup it cannot read, which it names
 
 If you edited the `[skills.callboard]` entry, the message says what it must hold. If the setup now
-uses another profile, `update` stops: run `remove`, then install again. Run `remove` before you move
-the Loadout folder too; if it has already moved, move it back for that.
+uses another profile, `update` stops: run `remove`, then install again. Also run `remove` before
+you move the Loadout folder or a source folder; if it has already moved, move it back for that.
 
 Other profiles and projects that use the source may get the skill too. Other skills, links and
 instructions in the source are not touched, also not instructions called `callboard`.
 
 The installer needs a Loadout that reads `harnesses` in skill entries, which is 0.13 or later.
+
+On a disk that ignores case, as on most Macs, spell the folder in Loadout's `config.toml` exactly as
+it is on disk. With another spelling, pyflyrail 0.7.1 stops an install part-way with "Loadout
+routing input changed". If that happens, run `update` before you sync.
 
 ### What it leaves alone
 
