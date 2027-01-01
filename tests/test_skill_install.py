@@ -1,7 +1,8 @@
 import ast
 import shutil
 import sys
-from collections.abc import Callable
+import tomllib
+from collections.abc import Callable, Iterator
 from dataclasses import replace
 from pathlib import Path
 
@@ -16,6 +17,16 @@ from helpers import Result
 
 SKILL = b"---\nname: callboard\ndescription: Message other agents\n---\nfirst\n"
 CHANGED = SKILL.replace(b"first", b"second")
+MANIFEST = """# kept
+[[source]]
+name = "local"
+path = "."
+
+[claude]
+instructions = ["callboard"]
+[codex]
+"""
+LOADOUT_INSTALL = ("install", "--loadout", "local", "--harness", "claude")
 Run = Callable[..., Result]
 
 
@@ -184,9 +195,13 @@ def test_an_edited_copy_moved_away_after_the_check_is_not_replaced(
     observed = installs._plan
 
     def plan_then_move(
-        install: installs.Install, bundle: flyrail.Bundle | None, *, replace: bool
-    ) -> flyrail.LifecyclePreview:
-        plan = observed(install, bundle, replace=replace)
+        install: installs.Install,
+        bundle: flyrail.Bundle | None,
+        *,
+        replace: bool,
+        destination: flyrail.LoadoutDestination | None,
+    ) -> installs.Plan:
+        plan = observed(install, bundle, replace=replace, destination=destination)
         if replace:
             (skills / "callboard").rename(skills / "aside")
         return plan
@@ -612,3 +627,454 @@ def test_a_recovery_that_leaves_paths_behind_is_not_a_success(
     assert result.code == 1
     assert f"its working files in {leftover}." in result.err
     assert _files(skills) == {"callboard/SKILL.md": SKILL}
+
+
+@pytest.fixture
+def loadout(tmp_path: Path) -> Path:
+    source = tmp_path / "loadout"
+    (source / "instructions").mkdir(parents=True)
+    (source / "instructions" / "callboard.md").write_text("Local rules.\n")
+    (source / "loadout.toml").write_text(MANIFEST)
+    _register(tmp_path, source)
+    return source
+
+
+@pytest.fixture
+def read_only(loadout: Path) -> Iterator[Path]:
+    folder = loadout / "skills"
+    folder.mkdir()
+    folder.chmod(0o500)
+    yield folder
+    folder.chmod(0o700)
+
+
+def _register(tmp_path: Path, source: Path, profile: str = "default") -> None:
+    registry = tmp_path / "config-home" / "loadout" / "config.toml"
+    registry.parent.mkdir(parents=True, exist_ok=True)
+    registry.write_text(f'source = "{source}"\nprofile = "{profile}"\n')
+
+
+def _use_work_profile(tmp_path: Path, loadout: Path) -> None:
+    (loadout / "work.toml").write_text('extends = "default"\n')
+    _register(tmp_path, loadout, "work")
+
+
+def _entry(loadout: Path) -> object:
+    return tomllib.loads((loadout / "loadout.toml").read_text())["skills"]["callboard"]
+
+
+def _edit(path: Path, old: str, new: str) -> str:
+    before = path.read_text()
+    edited = before.replace(old, new)
+    assert edited != before
+    path.write_text(edited)
+    return edited
+
+
+def _identity(path: Path) -> tuple[int, int]:
+    seen = path.lstat()
+    return seen.st_ino, seen.st_mtime_ns
+
+
+def test_a_loadout_install_adds_the_skill_and_its_entry(run: Run, loadout: Path) -> None:
+    result = run(*LOADOUT_INSTALL, "--harness", "codex")
+    assert result.code == 0, result.err
+    assert _entry(loadout) == {"harnesses": ["claude", "codex"], "render": False}
+    assert (loadout / "loadout.toml").read_text().startswith(MANIFEST)
+    assert _files(loadout)["skills/callboard/SKILL.md"] == SKILL
+    assert result.out == (
+        "Loadout source 'local', profile 'default', for claude, codex:\n"
+        f"  write [skills.callboard] in {loadout}/loadout.toml\n"
+        f"  write {loadout}/skills/callboard\n"
+        "Other profiles and projects using this source may also receive its content.\n"
+        f"installed: callboard 1.0 skill at {loadout}/skills/callboard\n"
+        "next: run `loadout sync --global`; your agents see the change only after that\n"
+    )
+
+
+def test_status_names_the_loadout_source(run: Run, loadout: Path) -> None:
+    run(*LOADOUT_INSTALL)
+    assert run("status").out == (
+        f"{loadout}/skills  1.0  current  (Loadout source 'local', profile 'default', for claude)\n"
+    )
+
+
+def test_a_loadout_update_brings_changed_bytes_under_the_same_version(
+    run: Run, site: Site, loadout: Path
+) -> None:
+    run("install", "--loadout", "local", "--harness", "codex")
+    site.publish("1.0", CHANGED)
+    assert _state(run) == "differs from callboard 1.0; run update"
+    result = run("update", loadout / "skills")
+    assert result.code == 0, result.err
+    assert _files(loadout)["skills/callboard/SKILL.md"] == CHANGED
+    assert _entry(loadout) == {"harnesses": ["codex"], "render": False}
+    assert _state(run) == "current"
+    assert [line for line in result.out.splitlines() if line.startswith("  write")] == [
+        f"  write {loadout}/skills/callboard"
+    ]
+
+
+def test_installing_again_can_change_the_harnesses(run: Run, loadout: Path) -> None:
+    run(*LOADOUT_INSTALL)
+    result = run("install", "--loadout", "local", "--harness", "codex")
+    assert result.code == 0, result.err
+    assert _entry(loadout) == {"harnesses": ["codex"], "render": False}
+    assert "for codex" in run("status").out
+
+
+def test_a_refused_change_of_harnesses_names_the_installed_ones(run: Run, loadout: Path) -> None:
+    run(*LOADOUT_INSTALL)
+    _edit(loadout / "loadout.toml", "render = false", "render = true")
+    result = run("install", "--loadout", "local", "--harness", "codex")
+    assert result.code == 1
+    assert 'exactly `harnesses = ["claude"]` and `render = false`' in result.err
+    assert "for claude" in run("status").out
+
+
+def test_a_change_of_harnesses_that_fails_is_not_recorded(
+    run: Run, loadout: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    run(*LOADOUT_INSTALL)
+
+    def apply_after_an_edit(
+        plan: flyrail.LoadoutPreview, *, lock_timeout: float
+    ) -> flyrail.LoadoutResult:
+        _edit(loadout / "loadout.toml", "# kept", "# edited")
+        return flyrail.apply_loadout(plan, lock_timeout=lock_timeout)
+
+    monkeypatch.setattr("callboard_skill.installs.apply_loadout", apply_after_an_edit)
+    assert run("install", "--loadout", "local", "--harness", "codex").code == 1
+    assert _entry(loadout) == {"harnesses": ["claude"], "render": False}
+    assert "for claude" in run("status").out
+
+
+@pytest.mark.parametrize("source", [".", "sources/local"], ids=["root", "subfolder"])
+def test_an_install_whose_loadout_folder_moved_can_be_removed_after_moving_it_back(
+    run: Run, loadout: Path, tmp_path: Path, source: str
+) -> None:
+    (loadout / source).mkdir(parents=True, exist_ok=True)
+    manifest = MANIFEST.replace('path = "."', f'path = "{source}"')
+    (loadout / "loadout.toml").write_text(manifest)
+    skills = loadout / source / "skills"
+    assert run(*LOADOUT_INSTALL).code == 0
+    moved = loadout.rename(tmp_path / "moved")
+    _register(tmp_path, moved)
+    result = run("remove", skills)
+    assert result.code == 1
+    assert f"move it back to {loadout} and run remove" in result.err
+    moved.rename(loadout)
+    assert run("remove", skills).code == 0
+    assert (loadout / "loadout.toml").read_text() == manifest
+
+
+def test_an_install_whose_source_was_deleted_can_be_removed_from_its_entry(
+    run: Run, loadout: Path
+) -> None:
+    run(*LOADOUT_INSTALL)
+    shutil.rmtree(loadout)
+    result = run("remove", loadout / "skills")
+    assert result.code == 1
+    loadout.mkdir()
+    keys = [part for part in result.err.split("`") if " = " in part]
+    (loadout / "loadout.toml").write_text("\n".join(["[skills.callboard]", *keys, ""]))
+    assert run("remove", loadout / "skills").code == 0
+    assert run("status").out == "nothing installed\n"
+
+
+def test_a_loadout_removal_needs_neither_the_registration_nor_callboard(
+    run: Run, site: Site, loadout: Path, tmp_path: Path
+) -> None:
+    before = _files(loadout)
+    run(*LOADOUT_INSTALL)
+    shutil.rmtree(tmp_path / "config-home")
+    shutil.rmtree(site.path)
+    result = run("remove", loadout / "skills")
+    assert result.code == 0, result.err
+    assert "loadout sync --global" in result.out
+    assert _files(loadout) == before
+    assert run("status").out == "nothing installed\n"
+
+
+def test_neighbors_in_a_loadout_source_are_not_even_rewritten(
+    run: Run, site: Site, loadout: Path, tmp_path: Path
+) -> None:
+    other = loadout / "skills" / "other" / "SKILL.md"
+    other.parent.mkdir(parents=True)
+    other.write_bytes(b"other\n")
+    linked = tmp_path / "linked"
+    linked.mkdir()
+    link = loadout / "skills" / "linked"
+    link.symlink_to(linked)
+    kept = [other, other.parent, link, linked, loadout / "instructions" / "callboard.md"]
+    before = [_identity(path) for path in kept]
+    assert run(*LOADOUT_INSTALL).code == 0
+    site.publish("1.0", CHANGED)
+    assert run("update", loadout / "skills").code == 0
+    assert run("remove", loadout / "skills").code == 0
+    assert [_identity(path) for path in kept] == before
+
+
+@pytest.mark.parametrize("command", ["install", "update", "remove"])
+def test_an_edited_loadout_skill_is_kept(run: Run, site: Site, loadout: Path, command: str) -> None:
+    run(*LOADOUT_INSTALL)
+    (loadout / "skills" / "callboard" / "SKILL.md").write_bytes(b"mine\n")
+    site.publish("2.0", CHANGED)
+    before = _files(loadout)
+    words = LOADOUT_INSTALL if command == "install" else (command, loadout / "skills")
+    result = run(*words)
+    assert result.code == 1
+    assert f"{loadout}/skills/callboard was edited; it stays as it is" in result.err
+    assert _files(loadout) == before
+
+
+@pytest.mark.parametrize("command", ["update", "remove"])
+@pytest.mark.parametrize("skill_left", [True, False], ids=["skill left", "skill gone"])
+@pytest.mark.parametrize("entry_left", [True, False], ids=["entry changed", "entry gone"])
+def test_an_edited_loadout_entry_is_kept_until_it_is_put_back(
+    run: Run, site: Site, loadout: Path, command: str, skill_left: bool, entry_left: bool
+) -> None:
+    run(*LOADOUT_INSTALL)
+    manifest = loadout / "loadout.toml"
+    if entry_left:
+        edited = _edit(manifest, 'harnesses = ["claude"]', 'harnesses = ["codex"]')
+    else:
+        manifest.write_text(edited := MANIFEST)
+    if not skill_left:
+        shutil.rmtree(loadout / "skills" / "callboard")
+    site.publish("2.0", CHANGED)
+    before = _files(loadout)
+    result = run(command, loadout / "skills")
+    assert result.code == 1
+    assert f"[skills.callboard] in {manifest} was edited or removed" in result.err
+    assert _files(loadout) == before
+    keys = [part for part in result.err.split("`") if " = " in part]
+    manifest.write_text(edited.split("[skills")[0] + "\n".join(["[skills.callboard]", *keys, ""]))
+    assert run(command, loadout / "skills").code == 0
+
+
+@pytest.mark.parametrize("command", ["update", "remove"])
+def test_a_loadout_skill_that_was_moved_away_is_no_obstacle(
+    run: Run, loadout: Path, command: str
+) -> None:
+    run(*LOADOUT_INSTALL)
+    (loadout / "skills" / "callboard").rename(loadout / "mine")
+    assert run(command, loadout / "skills").code == 0
+    assert _files(loadout)["mine/SKILL.md"] == SKILL
+
+
+@pytest.mark.parametrize("content", [SKILL, b"adapted\n"], ids=["identical", "adapted"])
+def test_an_unowned_skill_in_the_loadout_source_is_refused(
+    run: Run, loadout: Path, content: bytes
+) -> None:
+    (loadout / "skills" / "callboard").mkdir(parents=True)
+    (loadout / "skills" / "callboard" / "SKILL.md").write_bytes(content)
+    before = _files(loadout)
+    result = run(*LOADOUT_INSTALL)
+    assert result.code == 1
+    assert "callboard-skill did not install it" in result.err
+    assert _files(loadout) == before
+    assert run("status").out == "nothing installed\n"
+
+
+def test_an_unowned_loadout_entry_is_refused(run: Run, loadout: Path) -> None:
+    manifest = loadout / "loadout.toml"
+    manifest.write_text(MANIFEST + '[skills.callboard]\nharnesses = ["claude"]\n')
+    before = _files(loadout)
+    result = run(*LOADOUT_INSTALL)
+    assert result.code == 1
+    assert f"[skills.callboard] in {manifest} exists" in result.err
+    assert _files(loadout) == before
+
+
+@pytest.mark.parametrize("command", ["install", "update"])
+def test_a_skill_in_another_participating_source_is_refused(
+    run: Run, site: Site, loadout: Path, tmp_path: Path, command: str
+) -> None:
+    if command == "update":
+        run(*LOADOUT_INSTALL)
+        site.publish("2.0", CHANGED)
+    team = tmp_path / "team" / "skills" / "callboard"
+    team.mkdir(parents=True)
+    (team / "SKILL.md").write_bytes(b"team\n")
+    manifest = loadout / "loadout.toml"
+    source = f'[[source]]\nname = "team"\npath = "{tmp_path}/team"\n'
+    manifest.write_text(source + manifest.read_text())
+    before = _files(tmp_path / "team") | _files(loadout)
+    words = LOADOUT_INSTALL if command == "install" else (command, loadout / "skills")
+    result = run(*words)
+    assert result.code == 1
+    assert "also resolves from team" in result.err
+    assert _files(tmp_path / "team") | _files(loadout) == before
+
+
+def test_an_entry_in_an_extended_profile_is_kept(run: Run, loadout: Path, tmp_path: Path) -> None:
+    manifest = loadout / "loadout.toml"
+    manifest.write_text(MANIFEST + '[skills.callboard]\nharnesses = ["claude"]\n')
+    _use_work_profile(tmp_path, loadout)
+    before = _files(loadout)
+    result = run(*LOADOUT_INSTALL)
+    assert result.code == 1
+    assert f"[skills.callboard] in {manifest} belongs to a profile that yours extends" in result.err
+    assert _files(loadout) == before
+
+
+def test_a_changed_registration_blocks_the_update(
+    run: Run, site: Site, loadout: Path, tmp_path: Path
+) -> None:
+    run(*LOADOUT_INSTALL)
+    _use_work_profile(tmp_path, loadout)
+    site.publish("2.0", CHANGED)
+    result = run("update", loadout / "skills")
+    assert result.code == 1
+    assert "Loadout now uses profile 'work'" in result.err
+    assert _files(loadout)["skills/callboard/SKILL.md"] == SKILL
+    assert run("remove", loadout / "skills").code == 0
+
+
+def test_a_second_profile_cannot_take_the_same_folder(
+    run: Run, loadout: Path, tmp_path: Path
+) -> None:
+    run(*LOADOUT_INSTALL)
+    shutil.rmtree(loadout / "skills" / "callboard")
+    _use_work_profile(tmp_path, loadout)
+    result = run(*LOADOUT_INSTALL)
+    assert result.code == 1
+    assert "is already in use through Loadout source 'local', profile 'default'" in result.err
+
+
+@pytest.mark.parametrize("first", ["plain", "loadout"])
+def test_a_folder_is_used_in_one_way_only(run: Run, loadout: Path, first: str) -> None:
+    plain = ("install", loadout / "skills")
+    order = [plain, LOADOUT_INSTALL] if first == "plain" else [LOADOUT_INSTALL, plain]
+    assert run(*order[0]).code == 0
+    before = _files(loadout)
+    result = run(*order[1])
+    assert result.code == 1
+    assert "is already in use through" in result.err
+    assert _files(loadout) == before
+
+
+def test_a_partial_loadout_install_can_be_finished(
+    run: Run, loadout: Path, read_only: Path
+) -> None:
+    result = run(*LOADOUT_INSTALL)
+    assert result.code == 1
+    assert f"write {loadout}/skills/callboard" in result.out
+    assert "Permission denied" in result.err
+    assert "run update or remove before you sync Loadout" in result.err
+    assert _state(run) == "interrupted; run update or remove"
+    read_only.chmod(0o700)
+    assert run("update", loadout / "skills").code == 0
+    assert _state(run) == "current"
+
+
+def test_a_partial_loadout_install_can_be_removed(run: Run, loadout: Path, read_only: Path) -> None:
+    run(*LOADOUT_INSTALL)
+    assert run("remove", loadout / "skills").code == 0
+    assert (loadout / "loadout.toml").read_text() == MANIFEST
+    assert run("status").out == "nothing installed\n"
+
+
+def test_a_dry_run_of_a_loadout_install_writes_nothing(
+    run: Run, loadout: Path, tmp_path: Path
+) -> None:
+    before = _files(tmp_path)
+    result = run(*LOADOUT_INSTALL, "--dry-run")
+    assert result.code == 0
+    assert f"  write {loadout}/skills/callboard\n" in result.out
+    assert result.out.endswith("dry run; nothing was changed\n")
+    assert _files(tmp_path) == before
+    assert not (tmp_path / "data-home").exists()
+
+
+@pytest.mark.parametrize(("command", "verb"), [("update", "write"), ("remove", "remove")])
+def test_a_dry_run_shows_the_change_to_an_install(
+    run: Run, site: Site, skills: Path, command: str, verb: str
+) -> None:
+    run("install", skills)
+    site.publish("2.0", CHANGED)
+    result = run(command, skills, "--dry-run")
+    assert result.out == f"  {verb} {skills}/callboard\ndry run; nothing was changed\n"
+    assert _files(skills) == {"callboard/SKILL.md": SKILL}
+
+
+def test_a_dry_run_of_a_current_install_has_nothing_to_show(run: Run, skills: Path) -> None:
+    run("install", skills)
+    result = run("update", skills, "--dry-run")
+    assert result.out == "  no file would change\ndry run; nothing was changed\n"
+
+
+def test_a_dry_run_reports_a_conflict(run: Run, skills: Path) -> None:
+    (skills / "callboard").mkdir(parents=True)
+    result = run("install", skills, "--dry-run")
+    assert result.code == 1
+    assert "callboard-skill did not install it" in result.err
+
+
+@pytest.mark.usefixtures("killed_update")
+def test_a_dry_run_leaves_an_interrupted_change_alone(run: Run, skills: Path) -> None:
+    result = run("update", skills, "--dry-run")
+    assert result.code == 1
+    assert "a dry run cannot look past it" in result.err
+    assert _state(run) == "interrupted; run update or remove"
+
+
+@pytest.mark.parametrize(
+    ("source", "harness", "message"),
+    [("other", "claude", "declared: local"), ("local", "pi", "pi is absent from the active")],
+    ids=["unknown source", "harness not in the profile"],
+)
+def test_an_unusable_loadout_choice_changes_nothing(
+    run: Run, loadout: Path, source: str, harness: str, message: str
+) -> None:
+    before = _files(loadout)
+    result = run("install", "--loadout", source, "--harness", harness)
+    assert result.code == 1
+    assert message in result.err
+    assert _files(loadout) == before
+
+
+@pytest.mark.parametrize(
+    "words",
+    [
+        ("--loadout", "local"),
+        ("somewhere", "--harness", "claude"),
+        ("somewhere", "--loadout", "local", "--harness", "claude"),
+        (),
+    ],
+    ids=["no harness", "harness without loadout", "both places", "no place"],
+)
+def test_an_incomplete_install_is_a_usage_error(run: Run, words: tuple[str, ...]) -> None:
+    with pytest.raises(SystemExit) as stopped:
+        run("install", *words)
+    assert stopped.value.code == 2
+
+
+def test_loadout_without_a_registration_is_an_error(run: Run, tmp_path: Path) -> None:
+    result = run(*LOADOUT_INSTALL)
+    registry = tmp_path / "config-home" / "loadout" / "config.toml"
+    assert (result.code, result.err) == (
+        1,
+        f"callboard-skill: no global Loadout setup; {registry} is missing\n",
+    )
+
+
+def test_an_unsupported_loadout_setup_is_named(run: Run, loadout: Path) -> None:
+    manifest = loadout / "loadout.toml"
+    manifest.write_text("[[source]]\nname = 3\n")
+    result = run(*LOADOUT_INSTALL)
+    assert result.code == 1
+    assert str(manifest) in result.err
+
+
+def test_a_garbled_loadout_record_does_not_stop_the_others(
+    run: Run, skills: Path, tmp_path: Path
+) -> None:
+    run("install", skills)
+    broken = installs.chosen(tmp_path / "data-home" / "callboard-skill", tmp_path).store
+    broken.write("loadout", b'{"root": 3}', expected=None)
+    result = run("status")
+    assert result.code == 1
+    assert result.out == f"{skills}  1.0  current\n"
+    assert "cannot read the record" in result.err
